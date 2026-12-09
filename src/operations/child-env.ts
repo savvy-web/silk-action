@@ -47,18 +47,25 @@ export const platformOf = (os: string): string => PLATFORMS.get(os) ?? "linux";
  * A command's whole environment.
  *
  * @remarks
- * `base` without {@link ChildEnv.actionPrivate}'s variables, then the four
- * runner files, then `extra` (the plan's `env`) on top. The plan wins over
- * everything, the runner files included: the plan is the bot's statement of
- * what to run. Pass the answer to the spawn as a pair; `extendEnv: false`
- * keeps the parent's own block out.
+ * One {@link ChildEnv.withhold} call: `base` without
+ * {@link ChildEnv.actionPrivate}'s variables, then the kit's `set` overlay
+ * applied after the removal and in order: the four runner files, then `extra`
+ * (the plan's `env`) on top. The plan wins over everything, the runner files
+ * included: the plan is the bot's statement of what to run, and an entry in
+ * `set` may re-grant a withheld name, so the plan can too. On `win32` the
+ * overlay matches a name in any casing and writes it under the spelling `base`
+ * already holds, so a plan's `PATH` replaces `Path` rather than sitting beside
+ * it. Pass the answer to the spawn as a pair; `extendEnv: false` keeps the
+ * parent's own block out.
  */
 export const buildChildEnv = (params: {
 	readonly base: Readonly<Record<string, string>>;
 	readonly platform: string;
 	readonly files: RunnerFiles;
 	readonly extra: Readonly<Record<string, string>>;
-}): { readonly env: Readonly<Record<string, string>>; readonly extendEnv: false } => {
-	const withheld = ChildEnv.withhold(params.base, { ...ChildEnv.actionPrivate, platform: params.platform });
-	return { env: { ...withheld.env, ...params.files, ...params.extra }, extendEnv: false };
-};
+}): { readonly env: Readonly<Record<string, string>>; readonly extendEnv: false } =>
+	ChildEnv.withhold(params.base, {
+		...ChildEnv.actionPrivate,
+		platform: params.platform,
+		set: { ...params.files, ...params.extra },
+	});

@@ -84,6 +84,30 @@ describe("buildChildEnv", () => {
 		const result = build();
 		assert.strictEqual(result.extendEnv, false);
 	});
+
+	it("replaces a differently cased variable on Windows instead of adding a second", () => {
+		const { env } = buildChildEnv({
+			base: { Path: "C:\\a" },
+			platform: "win32",
+			files,
+			extra: { PATH: "C:\\b" },
+		});
+		const spellings = Object.keys(env).filter((key) => /^path$/i.test(key));
+		assert.deepStrictEqual(spellings, ["Path"]);
+		assert.strictEqual(env.Path, "C:\\b");
+	});
+
+	it("keeps names that differ only in case apart off Windows", () => {
+		const { env } = buildChildEnv({ base: { Path: "/a" }, platform: "linux", files, extra: { PATH: "/b" } });
+		assert.strictEqual(env.Path, "/a");
+		assert.strictEqual(env.PATH, "/b");
+	});
+
+	it("lets the plan re-grant a name withheld from the action's own environment", () => {
+		const { env } = build({ INPUT_FOO: "from-action", INPUT_BAR: "y" }, { INPUT_FOO: "from-plan" });
+		assert.strictEqual(env.INPUT_FOO, "from-plan");
+		assert.notProperty(env, "INPUT_BAR");
+	});
 });
 
 describe("platformOf", () => {
