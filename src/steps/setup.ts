@@ -17,8 +17,10 @@
  * package manager), so the stub fails before any later component could be reached
  * and none of them is written yet.
  *
- * A failure message is fixed text and the names and versions the plan gave. It
- * never carries a download body or a child process's output.
+ * A failure message is fixed text and the names and versions the plan gave; a
+ * host failure also carries the runner's own `RUNNER_OS` or `RUNNER_ARCH` text,
+ * or the name of the variable it could not read. It never carries a download
+ * body or a child process's output.
  *
  * @module steps/setup
  */
@@ -107,7 +109,10 @@ interface InstalledRuntime {
  *
  * @remarks
  * The one stub in this step. The next task replaces it with the real
- * component, which answers the runtimes it installed, in plan order.
+ * component, which answers the runtimes it installed, in plan order. Nothing
+ * after this call has run in a test: the success path of `runSetup` and of the
+ * program's setup phase (the report, `pathPrepends`, the interim result) is
+ * unexercised until that task tests it.
  */
 const installRuntimes = (
 	_runtimes: ReadonlyArray<SetupRuntime>,

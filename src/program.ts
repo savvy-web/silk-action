@@ -106,9 +106,11 @@ interface Stopped<E> {
  *
  * @remarks
  * Each phase folds its result into one {@link RunState}, passed from phase to
- * phase explicitly: a phase that ends the run answers the state to publish and
- * the error, and the one `finish` ends it. After every phase but
- * the last the state is published as an interim result (`final: false`, so it
+ * phase explicitly (no variable is reassigned or closed over): a phase that
+ * ends the run answers the state to publish and the error, and the one
+ * `finish` ends it. The types do not check the wiring: every state is a
+ * `RunState`, so passing an earlier phase's state where a later one is meant
+ * compiles. After every phase but the last the state is published as an interim result (`final: false`, so it
  * says `failure`: the run is not over). A run ends in exactly one place,
  * `finish`, which publishes the final result with `emitOutputs`, tells the bot
  * through `report`, and fails the run when there is a failure to raise. Every
@@ -269,6 +271,9 @@ const runPhases = (
 					const error = attempt.outcome.failure;
 					return stop({ ...from, setup: error.report }, attempt.phase("failure"), error);
 				}
+				// UNTESTED in this build: the runtimes stub always fails, so nothing reaches here. The task
+				// that replaces the stub must test this success path: the interim result after setup, `setup`
+				// in the final result, and `pathPrepends` reaching the operations (`setUp.success` below).
 				const { report: finished, pathPrepends } = attempt.outcome.success;
 				const next: RunState = { ...withPhase(from, attempt.phase("success")), setup: finished };
 				yield* interim(next);

@@ -140,10 +140,10 @@ It first reads `RUNNER_ARCH`, with the `RUNNER_OS` it already read, and settles 
 
 | Failure | Phase | Result | Job |
 | --- | --- | --- | --- |
-| `RUNNER_ARCH` unreadable, or an OS or architecture other than the four above | `setup: failure` | `setup` is `{ "runtimes": [] }`, every operation is `skipped` | fails with a message naming the value |
+| `RUNNER_ARCH` unreadable, or an OS or architecture other than the four above | `setup: failure` | `setup` is `{ "runtimes": [] }`, every operation is `skipped` | fails with a message naming the value it could not use, or the variable it could not read |
 | A component cannot finish (in this build the runtimes component always fails: "this build cannot install runtimes yet") | `setup: failure` | `setup` holds what finished before it, every operation is `skipped` | fails with the component's message |
 
-A setup failure is the checkout's: the result is published before the job fails, and `run-finished` is sent. A message is fixed text and the names and versions the plan gave. It never carries a download body or a command's output. After a successful setup the action publishes an interim result, as after every phase that is not the last.
+A setup failure is the checkout's: the result is published before the job fails, and `run-finished` is sent. A message is fixed text and the names and versions the plan gave. A host failure also carries the runner's own `RUNNER_OS` or `RUNNER_ARCH` text, or the name of the variable it could not read. A message never carries a download body or a command's output. After a successful setup the action publishes an interim result, as after every phase that is not the last.
 
 ## Cache
 
@@ -237,7 +237,7 @@ The same document is the `result` output, the `result` field of the `run-finishe
 | `conclusion` | `success` only when every phase and every operation succeeded; otherwise `failure`. |
 | `phases` | The phases that ran, in order: `plan`, `checkout` (only when the plan has one), `setup` (only when the plan has one) and `operations`. A run that stops early lists only the phases that ran, with the failed one last. Each has a `name`, a `conclusion` (`success` or `failure`) and a `durationMs`. |
 | `checkout` | The `ref` and `sha` the checkout landed on. Absent when the plan has no checkout or the checkout did not happen. |
-| `setup` | Optional, and absent when the plan named no setup. What the setup phase finished, by name and exact version only: `runtimes` (a list of `name` and `version`), `packageManager` (`name`, `version`, and `integrity` when the plan named one) and `install` (`mode`, `ignoreScripts` and `cache`, one of `exact`, `partial`, `miss` or `off`). After a failed setup it holds what finished. Every string in it is a closed set or one of the plan's own patterns, so it cannot carry free text. This build writes only `runtimes`, and only an empty list, because it cannot install one yet. |
+| `setup` | Optional. Absent when the plan named no setup, and when the run stopped before the setup phase (a refused runner or a failed checkout). What the setup phase finished, by name and exact version only: `runtimes` (a list of `name` and `version`), `packageManager` (`name`, `version`, and `integrity` when the plan named one) and `install` (`mode`, `ignoreScripts` and `cache`, one of `exact`, `partial`, `miss` or `off`). After a failed setup it holds what finished. Every string in it is a closed set or one of the plan's own patterns, so it cannot carry free text. This build writes only `runtimes`, and only an empty list, because it cannot install one yet. |
 | `operations` | One entry per operation, in plan order: `id`, `conclusion`, `exitCode` (optional) and `durationMs`. |
 
 An operation's `conclusion` is `success`, `failure`, `timed_out` or `skipped`. `exitCode` is absent when there is none: the operation was skipped, was killed by a signal or on a timeout, or could not start.
