@@ -205,6 +205,17 @@ describe("buildRunSummary", () => {
 		assert.include(rows[2] ?? "", "`build test all`");
 		assert.notInclude(summary, "<br>");
 	});
+
+	it("renders a name with a lone carriage return on one row", () => {
+		const summary = buildRunSummary(
+			result("success", [new OperationResult({ id: "a", conclusion: "success", exitCode: 0, durationMs: 1 })]),
+			{ a: "build\rtest" },
+		);
+		// A lone carriage return is a line ending to Markdown too, so it is a space like the others.
+		assert.notInclude(summary, "\r");
+		assert.strictEqual(rowsOf(summary).length, 3);
+		assert.include(rowsOf(summary)[2] ?? "", "`build test`");
+	});
 });
 
 /**
