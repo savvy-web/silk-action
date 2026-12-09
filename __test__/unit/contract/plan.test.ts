@@ -1,0 +1,107 @@
+import { assert, describe, it } from "@effect/vitest";
+import { Effect } from "effect";
+import { PlanIdentity } from "../../../src/contract/identity.js";
+import { decodePlan } from "../../../src/contract/plan.js";
+
+/**
+ * The plan contract, spec section 7.1: every rule has a refusal below that
+ * fails without it. The decoder is strict, so an unknown key anywhere is one
+ * of those refusals.
+ */
+
+// biome-ignore lint/suspicious/noExplicitAny: fixtures are deliberately loose JSON
+type Json = any;
+
+const valid: Json = {
+	$schema: PlanIdentity.$id,
+	id: "pln_01JEXAMPLE",
+	checkout: {
+		ref: "refs/pull/128/head",
+		sha: "9f2c1e0b6c8d4a7f9e3b5d1c2a4f6e8b0d9c7a51",
+		depth: 1,
+	},
+	failFast: false,
+	operations: [
+		{
+			kind: "run",
+			id: "test-fast",
+			name: "Tests (fast tier)",
+			command: "pnpm run ci:test",
+			timeoutSeconds: 900,
+		},
+	],
+};
+
+/** Overrides fields on the first operation. */
+const withOp = (plan: Json, fields: Json): Json => ({
+	...plan,
+	operations: [{ ...plan.operations[0], ...fields }, ...plan.operations.slice(1)],
+});
+
+/** Overrides fields on the checkout. */
+const withCheckout = (plan: Json, fields: Json): Json => ({
+	...plan,
+	checkout: { ...plan.checkout, ...fields },
+});
+
+const refusals: ReadonlyArray<readonly [string, (plan: Json) => Json]> = [
+	["an unknown top-level key", (p) => ({ ...p, setup: {} })],
+	["an unknown key inside an operation", (p) => withOp(p, { output: "tail" })],
+	["an unknown key inside checkout", (p) => ({ ...p, checkout: { ...p.checkout, token: "x" } })],
+	["a $schema that is not PlanIdentity.$id", (p) => ({ ...p, $schema: "https://example.com/plan.json" })],
+	["an empty id", (p) => ({ ...p, id: "" })],
+	["a ref that is not fully qualified", (p) => withCheckout(p, { ref: "main" })],
+	["a sha of 39 characters", (p) => withCheckout(p, { sha: "9f2c1e0b6c8d4a7f9e3b5d1c2a4f6e8b0d9c7a5" })],
+	["an upper-case sha", (p) => withCheckout(p, { sha: "9F2C1E0B6C8D4A7F9E3B5D1C2A4F6E8B0D9C7A51" })],
+	["a negative depth", (p) => withCheckout(p, { depth: -1 })],
+	["a fractional depth", (p) => withCheckout(p, { depth: 1.5 })],
+	["an operation id with an upper-case letter", (p) => withOp(p, { id: "Test" })],
+	["an operation id starting with a dash", (p) => withOp(p, { id: "-x" })],
+	["two operations with the same id", (p) => ({ ...p, operations: [p.operations[0], p.operations[0]] })],
+	["an operation kind other than run", (p) => withOp(p, { kind: "sync" })],
+	["an empty command", (p) => withOp(p, { command: "" })],
+	["an absolute cwd", (p) => withOp(p, { cwd: "/etc" })],
+	["a cwd that climbs out", (p) => withOp(p, { cwd: "packages/../../x" })],
+	["a zero timeout", (p) => withOp(p, { timeoutSeconds: 0 })],
+	["a non-string env value", (p) => withOp(p, { env: { CI: true } })],
+];
+
+describe("decodePlan", () => {
+	it.effect("decodes the spec's example plan", () =>
+		Effect.gen(function* () {
+			const plan = yield* decodePlan(valid);
+			assert.strictEqual(plan.operations[0]?.id, "test-fast");
+			assert.strictEqual(plan.checkout?.ref, "refs/pull/128/head");
+			assert.strictEqual(plan.failFast, false);
+		}),
+	);
+
+	it.effect("accepts a plan with no checkout and no operations", () =>
+		Effect.gen(function* () {
+			const plan = yield* decodePlan({ $schema: PlanIdentity.$id, id: "p", operations: [] });
+			assert.strictEqual(plan.id, "p");
+			assert.isUndefined(plan.checkout);
+			assert.strictEqual(plan.operations.length, 0);
+		}),
+	);
+
+	for (const [label, mutate] of refusals) {
+		it.effect(`refuses ${label}`, () =>
+			Effect.gen(function* () {
+				const exit = yield* Effect.exit(decodePlan(mutate(valid)));
+				assert.isTrue(exit._tag === "Failure");
+			}),
+		);
+	}
+
+	it.effect("accepts depth 0, a nested relative cwd and a string env", () =>
+		Effect.gen(function* () {
+			const plan = yield* decodePlan(
+				withOp(withCheckout(valid, { depth: 0 }), { cwd: "packages/a", env: { CI: "true" } }),
+			);
+			assert.strictEqual(plan.checkout?.depth, 0);
+			assert.strictEqual(plan.operations[0]?.cwd, "packages/a");
+			assert.deepStrictEqual(plan.operations[0]?.env, { CI: "true" });
+		}),
+	);
+});
