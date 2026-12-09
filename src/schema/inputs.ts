@@ -61,14 +61,23 @@ export class InputError extends Data.TaggedError("InputError")<{
  * @remarks
  * `plan-id`, `plan` and `api-url` declare no default in `action.yml`, so the
  * runner publishes `""` when a workflow omits them, which reads as absent:
- * `Config.option` is what makes that `None`. `token` defaults to a workflow
- * expression the runner resolves, so the code has nothing to mirror; an empty
- * one is `None` as well.
+ * `Config.option` is what makes that `None`. The three are read `trimmed`, so
+ * surrounding whitespace is no part of an id or a URL and a blank value (a
+ * workflow expression that came out empty on a line of its own) is unset too.
+ * `plan` is JSON, where whitespace around the document means nothing, so it is
+ * trimmed for the same reason: a blank `plan` must not count as a second plan,
+ * or as a plan the decoder then refuses.
+ *
+ * `token` defaults to a workflow expression the runner resolves, so the code
+ * has nothing to mirror; an empty one is `None` as well. It is read
+ * `redacted`, which treats only `""` as absent: the kit offers no trimmed
+ * secret read, and trimming a secret by hand is not done here, so a
+ * whitespace-only token is still a token.
  */
 const loadInputs = Config.all({
-	planId: ActionInput.string("plan-id").pipe(Config.option),
-	plan: ActionInput.string("plan").pipe(Config.option),
-	apiUrl: ActionInput.string("api-url").pipe(Config.option),
+	planId: ActionInput.trimmed("plan-id").pipe(Config.option),
+	plan: ActionInput.trimmed("plan").pipe(Config.option),
+	apiUrl: ActionInput.trimmed("api-url").pipe(Config.option),
 	token: ActionInput.redacted("token").pipe(Config.option),
 });
 

@@ -97,6 +97,52 @@ describe("readInputs", () => {
 		}),
 	);
 
+	it.effect("a whitespace-only plan-id is unset, so it neither counts as a second plan nor as a plan", () =>
+		Effect.gen(function* () {
+			const inline = yield* readAsRunner({ "plan-id": "  \n\t ", plan: "{}" });
+			assert.strictEqual(inline.plan._tag, "Inline");
+			assert.strictEqual(yield* refusal({ "plan-id": "   " }), "no-plan");
+		}),
+	);
+
+	it.effect("surrounding whitespace is not part of the plan id or the api-url", () =>
+		Effect.gen(function* () {
+			const inputs = yield* readAsRunner({ "plan-id": "  pln_x  \n", "api-url": "\t https://bot.example/ " });
+			assert.deepStrictEqual(inputs.plan, { _tag: "Remote", planId: "pln_x", apiUrl: "https://bot.example" });
+		}),
+	);
+
+	it.effect("a whitespace-only api-url is unset", () =>
+		Effect.gen(function* () {
+			assert.strictEqual(yield* refusal({ "plan-id": "pln_1", "api-url": "  " }), "missing-api-url");
+		}),
+	);
+
+	it.effect("a whitespace-only plan is unset: the plan id decides", () =>
+		Effect.gen(function* () {
+			const inputs = yield* readAsRunner({ plan: " \n ", "plan-id": "pln_1", "api-url": "https://bot.example" });
+			assert.strictEqual(inputs.plan._tag, "Remote");
+			assert.strictEqual(yield* refusal({ plan: " \n " }), "no-plan");
+		}),
+	);
+
+	it.effect("an inline plan is the document without its surrounding whitespace", () =>
+		Effect.gen(function* () {
+			const inputs = yield* readAsRunner({ plan: '\n  {"id":"pln_1"}\n' });
+			assert.deepStrictEqual(inputs.plan, { _tag: "Inline", json: '{"id":"pln_1"}' });
+		}),
+	);
+
+	it.effect("a whitespace-only token is still a token: the kit has no trimmed redacted read", () =>
+		Effect.gen(function* () {
+			// A gap, pinned so it is noticed when the kit closes it: `ActionInput.redacted`
+			// treats only "" as absent. Delete this case, and read the token through the
+			// kit's trimmed secret read, when `ActionInput` offers one.
+			const inputs = yield* readAsRunner({ plan: "{}", token: "   " });
+			assert.isTrue(Option.isSome(inputs.token));
+		}),
+	);
+
 	it.effect("an empty token is None and a set token is Some, redacted", () =>
 		Effect.gen(function* () {
 			const none = yield* readAsRunner({ plan: "{}", token: "" });
