@@ -27,7 +27,7 @@
  * label to bump to. The response is to append that label to the identity's
  * `versions` in `src/contract/identity.ts` — the previous label becomes a
  * frozen file the command verifies on every run but never regenerates. Never
- * `--force` a schema consumers pin. See `docs/04-output-schema.md`.
+ * `--force` a schema consumers pin. See `docs/04-contract.md`.
  *
  * `name` is the config's own identity (the base name of its catalog slice).
  *

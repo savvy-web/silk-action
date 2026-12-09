@@ -5,6 +5,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      cancel-probe:
+        description: Also run the cancel-probe job. Cancel the run while it sleeps to see the action stop its command.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,61 +25,131 @@ concurrency:
 #
 # The unit suite runs src/ and the bundle-truth integration test runs dist/
 # over a simulated runner; this is the only check that the built action runs
-# on a REAL one. Each `uses:` step also registers the action's post phase,
-# which the runner executes at the end of the job ("Post Run ..." in the log);
-# post never fails the workflow by design, so its duration line is read from
-# the log rather than asserted here.
+# on a REAL one. Plans are passed inline, so no bot is involved and the job
+# needs no `id-token` permission. Each `uses:` step also registers the action's
+# post phase, which the runner executes at the end of the job ("Post Run ..."
+# in the log); post never fails the workflow by design, so its duration line is
+# read from the log rather than asserted here.
 #
 # The bundle it runs is COMMITTED, and the Test workflow's dist-freshness gate
-# is what keeps it honest — this job would otherwise smoke-test whatever was
+# is what keeps it honest; this job would otherwise smoke-test whatever was
 # last committed rather than what src/ says today.
 jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # Only to get ./.github/actions/local. persist-credentials: false keeps
+      # the checkout's `extraheader` out of the git config; the default would
+      # leave one behind and fail the credentials check below for a reason that
+      # has nothing to do with this action.
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - name: Run the local action
-        id: demo
+      # The plan checks this commit out through the action, then proves the
+      # checkout landed on it, that a command cannot see the action's own
+      # credentials, and that all three commands succeed. `github.sha` and
+      # `github.ref` are substituted by the runner before the action reads the
+      # input: on a pull request they are the merge commit and its merge ref,
+      # which resolve to each other.
+      - name: Run a plan that checks out this commit
+        id: pass
         uses: ./.github/actions/local
         with:
-          name: act
-          emphatic: "true"
+          plan: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-pass",
+              "checkout": { "ref": "${{ github.ref }}", "sha": "${{ github.sha }}" },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "workspace",
+                  "name": "The workspace holds the checkout",
+                  "command": "test -f action.yml"
+                },
+                {
+                  "kind": "run",
+                  "id": "commit",
+                  "name": "HEAD is the planned commit",
+                  "command": "test \"$(git rev-parse HEAD)\" = \"${{ github.sha }}\""
+                },
+                {
+                  "kind": "run",
+                  "id": "credentials",
+                  "name": "The action's credentials are withheld",
+                  "command": "if env | grep -q -E '^(INPUT_|STATE_|ACTIONS_RUNTIME_TOKEN=|ACTIONS_ID_TOKEN_REQUEST_)'; then exit 1; fi"
+                }
+              ]
+            }
 
-      - name: Run the local action as a rehearsal with guests
-        id: rehearsal
+      # A failing first operation must not stop the second: the job fails, and
+      # the result says so.
+      - name: Run a plan whose first command fails
+        id: fail
+        continue-on-error: true
         uses: ./.github/actions/local
         with:
-          name: act
-          guests: |
-            - Ada
-            # a comment line, ignored
-            - Grace
-          dry-run: "true"
+          plan: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-fail",
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "exits-three",
+                  "name": "Exit with status 3",
+                  "command": "exit 3"
+                },
+                {
+                  "kind": "run",
+                  "id": "still-runs",
+                  "name": "Runs after the failure",
+                  "command": "true"
+                }
+              ]
+            }
 
-      - name: Assert outputs
+      # The `result` output is JSON: assert on the parsed payload.
+      - name: Assert the results
         env:
-          GREETING: ${{ steps.demo.outputs.greeting }}
-          RESULT: ${{ steps.demo.outputs.result }}
-          REHEARSAL: ${{ steps.rehearsal.outputs.result }}
+          PASS_CONCLUSION: ${{ steps.pass.outputs.conclusion }}
+          PASS: ${{ steps.pass.outputs.result }}
+          FAIL_OUTCOME: ${{ steps.fail.outcome }}
+          FAIL_CONCLUSION: ${{ steps.fail.outputs.conclusion }}
+          FAIL: ${{ steps.fail.outputs.result }}
+          SHA: ${{ github.sha }}
         run: |
-          test "$GREETING" = "Hello, act!"
-          # The structured output is JSON: assert on the parsed payload. Until
-          # the plan executor replaces the demo it is the empty baseline.
-          for payload in "$RESULT" "$REHEARSAL"; do
-            echo "$payload" | jq -e '.planId == "" and .conclusion == "failure" and .phases == [] and .operations == []'
-          done
+          test "$PASS_CONCLUSION" = "success"
+          echo "$PASS" | jq -e --arg sha "$SHA" '
+            .conclusion == "success"
+            and .checkout.sha == $sha
+            and (.operations | length) == 3
+            and all(.operations[]; .conclusion == "success")'
+
+          # continue-on-error hides the failure from the job, not from the step.
+          test "$FAIL_OUTCOME" = "failure"
+          test "$FAIL_CONCLUSION" = "failure"
+          echo "$FAIL" | jq -e '
+            .conclusion == "failure"
+            and (has("checkout") | not)
+            and (.operations | length) == 2
+            and .operations[0].exitCode == 3
+            and .operations[1].conclusion == "success"'
+
+      - name: Check that no git credentials were left behind
+        run: "! git config --get-regexp '^http\\..*\\.extraheader$'"
 
       # Validate each payload against the document it names in `$schema`, read
-      # from THIS checkout — so a payload naming a document nobody committed,
-      # or a committed document the payload no longer satisfies, fails here.
+      # from THIS checkout, so a payload naming a document nobody committed, or
+      # a committed document the payload no longer satisfies, fails here.
       - name: Validate the result payloads against the committed schema
         env:
-          RESULT: ${{ steps.demo.outputs.result }}
-          REHEARSAL: ${{ steps.rehearsal.outputs.result }}
+          PASS: ${{ steps.pass.outputs.result }}
+          FAIL: ${{ steps.fail.outputs.result }}
         run: |
-          for payload in "$RESULT" "$REHEARSAL"; do
+          for payload in "$PASS" "$FAIL"; do
             url="$(echo "$payload" | jq -r '.["$schema"]')"
             # https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path> -> <path>
             document="$(echo "$url" | sed -E 's#^https://raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+/##')"
@@ -82,3 +157,31 @@ jobs:
             echo "$payload" > "$RUNNER_TEMP/result.json"
             pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
           done
+
+  # A manual probe: dispatch with `cancel-probe` on, then cancel the run to see the action stop its command.
+  # It is expected to be cancelled, and never runs on push or pull_request.
+  cancel-probe:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.cancel-probe }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Run a plan that sleeps until it is cancelled
+        uses: ./.github/actions/local
+        with:
+          plan: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "cancel-probe",
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "sleep",
+                  "name": "Sleep for ten minutes",
+                  "command": "sleep 600"
+                }
+              ]
+            }

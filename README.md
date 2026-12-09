@@ -1,43 +1,117 @@
-# github-action-template
+# silk-action
 
-A working template for building GitHub Marketplace actions on the [@effected](https://github.com/spencerbeggs/effected) Effect v4 kit, bundled by the `effected` tool (`effected action build`, from [@effected/plugin](https://github.com/spencerbeggs/effected/tree/main/packages/plugin)).
+A GitHub Action that carries out a plan on a runner. The Savvy Web bot dispatches a workflow with a plan id. The action fetches the plan from the bot, optionally checks out the plan's commit, runs the plan's shell commands in order, and reports the results back to the bot. It runs on the [@effected](https://github.com/spencerbeggs/effected) Effect v4 kit.
 
-The shipped action is a small, fully-tested demo — it greets, appends a job summary panel, publishes typed outputs, and reports its duration from the `post` phase. Its point is the structure: schema-mirrored inputs and outputs, one module per step with a decided failure posture, a single rendering surface, cross-phase state that provably survives the runner boundary, committed bundles with a freshness gate, and a test suite that asserts on the log stream and on the repo's own structure.
+**This action is unreleased.** There is no tag, and the contract (the plan, the events and the result) can still change. Until the first release, reference it by commit.
 
-## Quick start
+## How it runs
 
-Use this repository as a template, then:
+1. **Plan.** The action asks the bot for the plan with a GitHub Actions OIDC token, or reads a plan passed inline.
+2. **Checkout.** If the plan has a `checkout`, the action checks out that ref at that exact commit. If the ref no longer points at the commit, the checkout fails.
+3. **Operations.** Each operation runs as `bash --noprofile --norc -eo pipefail -c <command>`, in order. A failed operation does not stop the later ones unless the plan sets `failFast`.
+4. **Report.** The action writes the job summary, sets the `result` output, and posts a `run-finished` event to the bot. The job fails if any phase or operation failed.
 
-```sh
-pnpm install
-pnpm test
-pnpm build
-```
+The action also posts an `operation-started` and an `operation-finished` event around each operation, so the bot can update a check while the run is still going. Events and results carry ids, conclusions, exit codes and durations. No command output is sent to the bot.
 
-Read [docs/01-getting-started.md](./docs/01-getting-started.md) for the skeleton tour and the growth path, [docs/02-github-app-auth.md](./docs/02-github-app-auth.md) when your action needs GitHub App credentials, and [docs/03-bundler-notes.md](./docs/03-bundler-notes.md) before touching the bundler options.
+## The caller workflow
 
-## Try it
+A client repository dispatches this from `silk.yml`:
 
 ```yaml
-- uses: savvy-web/github-action-template@main
-  id: greet
-  with:
-    name: world
-    emphatic: "true"
-- run: |
-    echo "${{ steps.greet.outputs.greeting }}"
-    echo '${{ steps.greet.outputs.result }}' | jq -r .summaryWritten
+name: silk
+run-name: ${{ inputs.plan-id }}
+on:
+  workflow_dispatch:
+    inputs:
+      plan-id:
+        description: Plan id assigned by the Savvy Web App
+        required: true
+        type: string
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: savvy-web/silk-action@<tag>
+        with:
+          plan-id: ${{ inputs.plan-id }}
+          api-url: <the bot's origin>
 ```
 
-Once you have made this template your own, that `uses:` becomes your repository and your release tag.
+The job is given no secrets. `contents: read` is for the checkout. `id-token: write` is for the plan request and the events: without it the action cannot get a token and the job fails. Replace `<tag>` with a commit until a release exists.
 
-Inputs: `name`, `guests` (a list), `emphatic`, `write-summary`, `dry-run`. Outputs: `greeting` (a scalar) and `result` (a structured JSON payload). All declared — with their defaults — in [action.yml](./action.yml), which the code mirrors under test.
+## Inputs
 
-The `result` payload is a published contract, not an ad-hoc blob: it is generated from an Effect Schema into a committed, versioned JSON Schema document under [schemas/](./schemas), every payload names that document in its own `$schema` field, and `pnpm schema:check` fails CI if the committed document ever falls behind the schema. See [docs/04-output-schema.md](./docs/04-output-schema.md).
+Set exactly one of `plan-id` and `plan`.
+
+| Input | Required | Default | Description |
+| --- | --- | --- | --- |
+| `plan-id` | no | | The plan to fetch from the bot. Exactly one of `plan-id` and `plan` is set. |
+| `plan` | no | | A whole plan, inline, as JSON. For this repository's own tests, local runs, and a manual run when the bot is unreachable. Nothing is fetched and nothing is reported to a bot. |
+| `api-url` | no | | The bot's origin. Required with `plan-id`. Must be https; plain http is accepted only for localhost, 127.0.0.1 and [::1]. Ignored with `plan`. |
+| `token` | no | `${{ github.token }}` | Token for the checkout. |
+
+## Outputs
+
+| Output | Description |
+| --- | --- |
+| `conclusion` | success or failure. |
+| `result` | The run result document, as JSON. Validated by the versioned document the payload names in its own `$schema` field (`schemas/<version>/silk-result-<version>.json`); generated from the same Effect Schema the action encodes it through. |
+
+## An inline plan
+
+With `plan`, nothing is fetched from the bot and nothing is posted to it, so the job needs no `id-token` permission. This repository's own `Local Test` workflow does this.
+
+```yaml
+- uses: savvy-web/silk-action@<tag>
+  id: silk
+  with:
+    plan: |
+      {
+        "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+        "id": "example",
+        "checkout": { "ref": "${{ github.ref }}", "sha": "${{ github.sha }}" },
+        "operations": [
+          { "kind": "run", "id": "test", "name": "Tests", "command": "pnpm test" }
+        ]
+      }
+- run: echo '${{ steps.silk.outputs.result }}' | jq .conclusion
+```
+
+A plan is strict JSON: an unknown key anywhere is an error. Every field is described in [the contract](./docs/04-contract.md).
+
+To try a plan on your own machine, build the action and run it from a file. The commands run for real, in an empty temporary workspace.
+
+```sh
+pnpm build
+pnpm local --plan-file ./my-plan.json
+```
+
+## Trust
+
+A command's environment has the action's own inputs, state and credentials removed. This is hygiene, not a sandbox: a process on the same runner, as the same user, can read the action's environment by other means.
+
+A command's output goes to the runner unchanged. Workflow commands it prints, such as annotations, masks and outputs, take effect, as they do in a `run:` step.
+
+Running a plan means trusting the plan and the repository it runs in.
+
+## The contract
+
+The plan, the events and the run result are published as JSON Schema documents under [`schemas/`](./schemas), generated from the Effect Schemas in `src/contract/`. Every payload names its document in `$schema`. [docs/04-contract.md](./docs/04-contract.md) covers the three documents, the routes and headers the bot serves, and the versioning rule.
 
 ## Development
 
-Claude Code users get the [effected plugin](https://github.com/spencerbeggs/effected) enabled by default; its skills carry the kit's API depth and the action-building playbook. `CLAUDE.md`, `src/CLAUDE.md` and `__test__/CLAUDE.md` document this repo's own conventions.
+`pnpm install`, then:
+
+```sh
+pnpm test       # unit and integration; the integration suite runs the committed dist/
+pnpm build      # typecheck, regenerate the schemas, bundle into dist/
+pnpm validate   # fail if the committed bundles are stale
+```
+
+`CLAUDE.md`, `src/CLAUDE.md` and `__test__/CLAUDE.md` document this repository's conventions. The design record is a local spec, `docs/superpowers/specs/2026-12-08-silk-action-executor-design.md`, which is not committed. [docs/README.md](./docs/README.md) indexes the rest.
 
 ## License
 

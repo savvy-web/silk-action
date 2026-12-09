@@ -1,0 +1,232 @@
+# The contract
+
+Three JSON documents cross this action's boundary:
+
+- the **plan** the bot sends,
+- the **events** the action posts back while the plan runs,
+- the **result** of the run, which is also the `result` output and the body of the last event.
+
+Each is an Effect Schema in `src/contract/`, published as a JSON Schema document under `schemas/`. This page says what is in them, where the documents live, what the bot must serve, and how the contract changes. The action is unreleased and the contract can still change.
+
+## The pieces
+
+| Path | Role |
+| --- | --- |
+| `src/contract/identity.ts` | `PlanIdentity`, `EventIdentity` and `ResultIdentity` (each a `HostedSchema`: where the document lives and which version is current), and `PLAN_VERSION`. |
+| `src/contract/plan.ts` | `Plan`, and `decodePlan`, the strict decoder. |
+| `src/contract/event.ts` | `EventEnvelope`. |
+| `src/contract/result.ts` | `RunResult`, and `emptyResult`, the baseline that says nothing ran. |
+| `schemastore.config.ts` | The config `effected schema` reads: one entry per document, each `hosted` by its identity. |
+| `schemas/1.0.0/silk-plan-1.0.0.json`, `silk-event-1.0.0.json`, `silk-result-1.0.0.json` | The committed documents. Generated; never hand-edited. |
+
+## Where a payload names its document
+
+Every payload carries `$schema`, the URL of the document that validates it. For version 1.0.0 the three URLs are:
+
+```text
+https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json
+https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-event-1.0.0.json
+https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-result-1.0.0.json
+```
+
+Each identity is declared once and read twice. The payload asserts the identity's `$id` as `$schema`, as a literal, so a payload can only name the document that validates it. `schemastore.config.ts` hands the same value to the schema command as `hosted`. The document's `$id`, its path (`schemas/<version>/<name>-<version>.json`) and the URL in every payload derive from that one value.
+
+The documents are hosted from this repository for now. The stable home and URL are chosen before the first release, when the contract may move to its own package.
+
+Documents are closed: `additionalProperties` is `false` on every object, so a payload is exactly what its class encodes. A document cannot state that operation ids are unique; the decoder enforces that rule.
+
+## The plan
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+  "id": "pln_01JEXAMPLE",
+  "checkout": {
+    "ref": "refs/pull/128/head",
+    "sha": "9f2c1e0b6c8d4a7f9e3b5d1c2a4f6e8b0d9c7a51",
+    "depth": 1
+  },
+  "failFast": false,
+  "operations": [
+    {
+      "kind": "run",
+      "id": "test-fast",
+      "name": "Tests (fast tier)",
+      "command": "pnpm run ci:test",
+      "timeoutSeconds": 900
+    }
+  ]
+}
+```
+
+| Field | Required | Rule |
+| --- | --- | --- |
+| `$schema` | yes | The plan document's `$id`. Any other string is refused as an unsupported version. |
+| `id` | yes | A non-empty string. With `plan-id`, it must equal the id that was asked for. |
+| `checkout` | no | Absent means no checkout and an empty workspace. |
+| `checkout.ref` | yes | Matches `^refs/.+`: `refs/heads/...`, `refs/tags/...` or `refs/pull/<n>/head`. |
+| `checkout.sha` | yes | Forty lowercase hex characters. The ref must resolve to it, or the checkout fails: the head moved and the run is stale. |
+| `checkout.depth` | no | An integer of 0 or more. `0` is full history. Default `1`. |
+| `failFast` | no | Default `false`: every operation runs even after an earlier one failed. `true`: the rest are reported `skipped`. |
+| `operations` | yes | An ordered list, possibly empty. Ids are unique within the plan. |
+
+The only operation kind in version 1 is `run`:
+
+| Field | Required | Rule |
+| --- | --- | --- |
+| `kind` | yes | `run`. |
+| `id` | yes | Matches `^[a-z0-9][a-z0-9-]*$`. Names the operation in events and results. |
+| `name` | yes | Display name, shown in the log and the job summary. |
+| `command` | yes | A non-empty string, run as `bash --noprofile --norc -eo pipefail -c <command>`. |
+| `cwd` | no | Relative to the workspace. An absolute path, a `..` segment or a line break is refused. |
+| `env` | no | A string map added to the command's environment. It wins over everything else in it. |
+| `timeoutSeconds` | no | An integer of 1 or more. On expiry the process group is stopped and the operation concludes `timed_out`. |
+
+Decoding is strict: an unknown key anywhere in a plan is an error. A plan carrying a section this build does not know would otherwise run without it, which is worse than failing.
+
+## The events
+
+The action posts events as work happens, so the bot can move a check while the run is still going. Every event is an envelope:
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-event-1.0.0.json",
+  "planId": "pln_01JEXAMPLE",
+  "sequence": 1,
+  "at": 1765238400000,
+  "event": {
+    "type": "operation-finished",
+    "operationId": "test-fast",
+    "conclusion": "failure",
+    "exitCode": 1,
+    "durationMs": 48210
+  }
+}
+```
+
+| Field | Rule |
+| --- | --- |
+| `planId` | The plan the event belongs to. |
+| `sequence` | An integer of 0 or more. Starts at 0 and goes up by one for each event the action process emits, so the bot can order and deduplicate. A lost event leaves a gap. |
+| `at` | When the event happened, in epoch milliseconds. |
+| `event` | One of the three events below. |
+
+| `event.type` | Fields | When |
+| --- | --- | --- |
+| `operation-started` | `operationId` | Before the command is spawned. Not sent for an operation that `failFast` skips. |
+| `operation-finished` | `operationId`, `conclusion`, `exitCode` (optional), `durationMs` | When the operation ends, whatever the conclusion, and for an operation that `failFast` skips. |
+| `run-finished` | `result` (the run result) | At the end of the run. |
+
+Events are sent only for a plan fetched with `plan-id`. An inline plan reports nothing.
+
+Not every ending sends every event:
+
+- If the plan cannot be resolved, nothing is sent: there is no plan to report on. The bot sees the run fail through `workflow_run`.
+- If the checkout fails, or the operations phase cannot start (a Windows runner), no per-operation events are sent. `run-finished` is sent, and its result lists every operation as `skipped`.
+
+## The run result
+
+The same document is the `result` output, the `result` field of the `run-finished` event, and the data behind the job summary.
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-result-1.0.0.json",
+  "planId": "pln_01JEXAMPLE",
+  "conclusion": "failure",
+  "phases": [
+    { "name": "plan", "conclusion": "success", "durationMs": 310 },
+    { "name": "checkout", "conclusion": "success", "durationMs": 2140 },
+    { "name": "operations", "conclusion": "failure", "durationMs": 48260 }
+  ],
+  "checkout": { "ref": "refs/pull/128/head", "sha": "9f2c1e0b6c8d4a7f9e3b5d1c2a4f6e8b0d9c7a51" },
+  "operations": [
+    { "id": "test-fast", "conclusion": "failure", "exitCode": 1, "durationMs": 48210 }
+  ]
+}
+```
+
+| Field | Rule |
+| --- | --- |
+| `planId` | The plan the result is for. Empty when the run ended before a plan was resolved. |
+| `conclusion` | `success` only when every phase and every operation succeeded; otherwise `failure`. |
+| `phases` | The phases that ran, in order: `plan`, `checkout` (only when the plan has one) and `operations`. Each has a `name`, a `conclusion` (`success` or `failure`) and a `durationMs`. The schema also allows a `setup` phase, which version 1 never emits. |
+| `checkout` | The `ref` and `sha` the checkout landed on. Absent when the plan has no checkout or the checkout did not happen. |
+| `operations` | One entry per operation, in plan order: `id`, `conclusion`, `exitCode` (optional) and `durationMs`. |
+
+An operation's `conclusion` is `success`, `failure`, `timed_out` or `skipped`. `exitCode` is absent when there is none: the operation was skipped, was killed by a signal or on a timeout, or could not start.
+
+Before any work happens, the action publishes `emptyResult` as the `result` output: `planId` empty, `conclusion` `failure`, no phases and no operations. Every later write refines it, so the output has a value on every exit path.
+
+**No command output leaves the runner.** The runner masks secrets in its own log, but it cannot mask a body this action posts elsewhere, and the action cannot know which values the runner treats as secret. No field in the events or the result can carry output. The bot's check should link to the run for the log.
+
+## What the bot must serve
+
+Both routes live under `api-url`, which must be `https` (plain `http` only for `localhost`, `127.0.0.1` or `[::1]`). Both carry `Authorization: Bearer <token>`, a GitHub Actions OIDC token minted for the audience `api-url`. A token is minted fresh for every request, including each retry, and is never cached.
+
+| Request | Headers the action sends | Answer |
+| --- | --- | --- |
+| `GET {api-url}/plans/{plan-id}` | `Authorization`, `Accept: application/json`, `silk-plan-version: 1.0` | `200` with the plan. `404`: no such plan. `409`: the work cannot be expressed at the version the action sent. Any other non-2xx status, including `401` and `403`, is a refusal. |
+| `POST {api-url}/plans/{plan-id}/events` | `Authorization`, `Content-Type: application/json` | `204`. The action accepts any 2xx. |
+
+How the action treats the answers:
+
+- **The plan id** is URL-encoded in the path. The action never requests a plan id of `.` or `..`.
+- **Redirects** are never followed. A 3xx is a refusal, so the token does not travel to a host the action was not pointed at.
+- **Retries.** A transport failure, a `429` and any `5xx` are retried. For the plan request that is three attempts, one second then two seconds apart, inside a 30 second limit for the whole request. For an event it is three attempts, one second apart, inside 10 seconds.
+- **A plan answer** must be JSON that decodes strictly as a plan, with a `$schema` equal to the plan document the action was built with, and an `id` equal to the id requested. A `$schema` naming any other document is treated like a `409`: the job fails with a message to update the action.
+- **A refused plan request fails the job.** A failed event never does: the action logs one warning with the status (or `oidc`, `timeout`, `transport`) and goes on. The outputs and the job summary carry the same data, and the conclusion reaches the bot through `workflow_run`.
+
+What the bot must check, since the contract depends on it:
+
+- the token's signature and audience;
+- that the token's repository id matches the dispatch;
+- that the token's run id is the run the bot started for that plan;
+- that the token's workflow is `silk.yml` on the default branch.
+
+The bot reads the run id and the attempt from the token, not from a body. Every `silk.yml` run is a `workflow_dispatch` on the default branch, whatever the plan checks out, so nothing may grant trust from the ref of the token. The code a plan runs can mint the same tokens, so posted events and results are claims made by that code.
+
+## Versioning
+
+The bot and the action deploy independently, and a client's `silk.yml` pins the action by tag. So:
+
+- The action sends the highest plan version it understands with every plan request, in `silk-plan-version` (`major.minor`, currently `1.0`). The version is `PLAN_VERSION` in `src/contract/identity.ts`. It is the two-part version the two sides negotiate over HTTP; the document labels (`1.0.0`) are separate.
+- The bot answers with a plan at or below that version, or refuses with `409` when the work cannot be expressed for it. The action then fails with a message that says to update the action.
+- Adding an optional section (for example `setup` or `cache`) is a minor version. Removing or changing a field is a major version and a new hosted document.
+
+## The commands
+
+```sh
+pnpm schema:build   # effected schema build: regenerate schemas/ and commit the result
+pnpm schema:check   # effected schema check: the drift gate, no writes (CI runs it)
+```
+
+Both are the `effected schema` command from [`@effected/plugin`](https://github.com/spencerbeggs/effected/tree/main/packages/plugin), which finds `schemastore.config.ts` by walking upward from the working directory. [`@effected/schemastore`](https://github.com/spencerbeggs/effected/tree/main/packages/schemastore) generates, lints, validates under ajv strict mode, classifies the change against the file on disk, and writes only when the parsed content moved. This repository writes the identities and the config and nothing else: no generator script, no drift test.
+
+`pnpm build` runs `schema:build` first. The `Test` workflow's schema-freshness job runs `pnpm schema:check`, which exits `1` whenever a build would write anything. The `Local Test` workflow validates the action's real `result` payloads against the committed document each names.
+
+`@effected/schemastore` is a runtime `dependency`, because the action reads the identities from it. `@effected/plugin`, which carries the ajv engine, is a `devDependency`. The two must carry the same `@effected/schemastore` version (the identity is version-stamped and the tool refuses a mismatch with exit `2`), which is why `package.json` takes `@effected/plugin` from the `catalog:effected:exact` catalog. The bundle test asserts no engine reaches `dist/`.
+
+## `drift`: the lifecycle switch
+
+Each entry in `schemastore.config.ts` ships `drift: "open"`, and **it stays until the first release.** Under the open rules a schema regenerates in place through any change, contract included. That is right while no consumer has fetched the identity. While it is open, change the Effect Schemas freely: `pnpm schema:build` rewrites `schemas/1.0.0/...` and you commit it.
+
+At the first release, delete `drift: "open"` from all three entries, so each falls back to the default `"semantic"` rules, and commit. From then on a published label never changes its contract in place. A contract change (anything a validator asserts, including `default`, `examples`, `readOnly` and `writeOnly`) makes `build` and `check` exit `1` and write nothing, naming the label to bump to (`needs a version bump`). An annotation-only change, such as a `description` edit, still rewrites the file in place. The response to drift is a version bump, never `--force`:
+
+1. Append the suggested label to the identity's `versions` in `src/contract/identity.ts`, for example `versions: ["1.0.0", "1.1.0"]`. The newest label is current. The previous one becomes a **frozen** file the command verifies on every run (it exists and declares its derived `$id`) and never regenerates.
+2. Run `pnpm schema:build` and commit the new document beside the old one. Payloads now carry the new `$id`.
+
+## When the check goes red
+
+- **`would write (annotations|contract)`**: the committed document is stale. If the schema changed on purpose, run `pnpm schema:build` and commit. If it changed by accident, such as a field renamed in a refactor or a type widened, revert it.
+- **`needs a version bump`**: the contract moved on a published label. Bump the version as above.
+- **A gate failure** (a lint warning or an ajv strict-mode finding): the document would be broken for the editors it serves. `--force` does not override it; fix the schema.
+
+Never hand-edit a committed document to make the check pass. Comparison is by parsed content, so a formatter reflowing the committed JSON is not drift.
+
+## Annotations: where prose goes
+
+**Field prose** goes in each field's `description`, annotated at the definition site. A usage-site annotation on a hoisted schema reaches nothing.
+
+**The document's own `title` and `description`** go on the inner `Schema.Struct` handed to `Schema.Class`, not on the class. Core hoists a class into a `$defs` entry built from its encoded form, which is that struct, so annotations on the struct travel into the document and annotations passed as `Schema.Class`'s second argument do not. Each committed document is therefore a root `$ref` to a `$defs` entry such as `#/$defs/PlanEncoded`, and that definition carries the title and description. The description ends with a documentation URL on its own line, SchemaStore's convention, which `DocumentLint` checks as `DescriptionWithoutUrl`.
+
+**Machine-reader hints** that do not belong in `description` may use the declared `x-ai-*` family, with `x-ai-hint` (a string) the recommended key. Any other custom key is never published: annotated on a schema node it is not emitted, and admitted through `rootAnnotations` or an `includeAnnotationKey` predicate it fails the build with `UndeclaredAnnotationKeyError`.
