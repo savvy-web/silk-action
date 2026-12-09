@@ -29,8 +29,8 @@
  *   either not emitted at all or refused by the build — never published.
  *
  * `@effected/schemastore` is a runtime dependency for exactly one reason: to
- * read this identity. It is engine-free (ajv lives in
- * `@effected/schemastore-cli`, a devDependency), and the bundle-truth
+ * read this identity. It is engine-free (ajv lives in the `effected` tool,
+ * `@effected/plugin`, a devDependency), and the bundle-truth
  * integration test asserts no engine reaches `dist/`.
  *
  * @module schema/result
@@ -48,8 +48,8 @@ import type { OutputsModel } from "./outputs.js";
  * `https://raw.githubusercontent.com/<repo>/<branch>/<path>/<version>/<name>-<version>.json`
  * under the default `"versioned"` layout. Version labels are SemVer-ordered
  * (numeric, so `1.10.0` sorts above `1.9.0`); the newest in `versions` is the
- * one generated, and every other label is a frozen file the `schemastore`
- * command verifies but never regenerates.
+ * one generated, and every other label is a frozen file `effected schema`
+ * verifies but never regenerates.
  *
  * To version the contract once it is published: append the next label
  * (`versions: ["1.0.0", "1.1.0"]`) — see `docs/04-output-schema.md`.

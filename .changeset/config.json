@@ -5,7 +5,7 @@
 	"changelog": [
 		"@savvy-web/changelog",
 		{
-			"repo": "savvy-web/github-action-template"
+			"repo": "savvy-web/silk-action"
 		}
 	],
 	"commit": false,

@@ -21,7 +21,7 @@ runs:
   post: dist/post.js
 ```
 
-Also add `pre: "src/pre.ts"` to the `entries` in `action.config.ts`, and `@effected/github` to `dependencies` (`GitHubApp.layer` lives there).
+Also add `pre = "src/pre.ts"` to `[action.entries]` in `effected.toml` (absent, a conventional `src/pre.ts` is built when it exists), and `@effected/github` to `dependencies` (`GitHubApp.layer` lives there).
 
 ### 2. `src/pre.ts` — provision, verify scopes, persist
 
@@ -90,4 +90,4 @@ yield* GitHubToken.dispose().pipe(
 
 ## The remove recipe (back to token-minimal)
 
-Delete `src/pre.ts`; drop the `pre:` line from `action.yml` and `action.config.ts`; remove the two `app-*` inputs; replace `GitHubToken.clientLayer()` with a client built from a plain `github-token` input (or drop the API dependency entirely); remove the dispose block and the `GitHubApp.layer` option from `post.ts`; drop `@effected/github` if nothing else imports it (the dependency-honesty test will remind you).
+Delete `src/pre.ts`; drop the `pre:` line from `action.yml` and the `pre` key from `effected.toml`; remove the two `app-*` inputs; replace `GitHubToken.clientLayer()` with a client built from a plain `github-token` input (or drop the API dependency entirely); remove the dispose block and the `GitHubApp.layer` option from `post.ts`; drop `@effected/github` if nothing else imports it (the dependency-honesty test will remind you).

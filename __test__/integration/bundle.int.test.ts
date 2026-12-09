@@ -6,6 +6,10 @@ import { readManifest, runnerInputs } from "../utils/manifest.js";
 import { runBundle } from "../utils/runner.js";
 
 /**
+ * @module-tag int
+ */
+
+/**
  * Bundle truth: the COMMITTED `dist/` — what the runner actually executes —
  * run end to end as two real Node processes, `main` then `post`.
  *
@@ -93,7 +97,7 @@ describe("dist/ run as the runner runs it", () => {
 
 describe("dist/ carries no heavy engine", () => {
 	// Each is confined upstream to modules this action never imports: ajv to
-	// `@effected/schemastore-cli` (a devDependency), Azure to the cache/artifact
+	// the `effected` tool in `@effected/plugin` (a devDependency), Azure to the cache/artifact
 	// tier, Sigstore to `@effected/sbom`, octokit to `@effected/github`.
 	const forbidden = ["ajv", "@azure", "sigstore", "octokit"];
 

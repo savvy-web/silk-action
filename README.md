@@ -1,6 +1,6 @@
 # github-action-template
 
-A working template for building GitHub Marketplace actions on the [@effected](https://github.com/spencerbeggs/effected) Effect v4 kit, bundled by [@savvy-web/github-action-builder](https://github.com/savvy-web/github-action-builder).
+A working template for building GitHub Marketplace actions on the [@effected](https://github.com/spencerbeggs/effected) Effect v4 kit, bundled by the `effected` tool (`effected action build`, from [@effected/plugin](https://github.com/spencerbeggs/effected/tree/main/packages/plugin)).
 
 The shipped action is a small, fully-tested demo — it greets, appends a job summary panel, publishes typed outputs, and reports its duration from the `post` phase. Its point is the structure: schema-mirrored inputs and outputs, one module per step with a decided failure posture, a single rendering surface, cross-phase state that provably survives the runner boundary, committed bundles with a freshness gate, and a test suite that asserts on the log stream and on the repo's own structure.
 

@@ -1,5 +1,5 @@
 name: GitHub Action Template
-description: Template for building a GitHub Marketplace action on the @effected Effect v4 kit with @savvy-web/github-action-builder
+description: Template for building a GitHub Marketplace action on the @effected Effect v4 kit with the effected tool
 branding:
   icon: package
   color: blue

@@ -1,0 +1,23 @@
+#:schema https://raw.githubusercontent.com/spencerbeggs/effected/main/schemas/1.0/config.json
+
+# `effected action build` (from @effected/plugin) reads the [action] tables.
+# A key left out takes its default.
+
+[action.entries]
+main = "src/main.ts"
+post = "src/post.ts"
+
+# [action.build] is absent on purpose: every key takes its default (minify on,
+# importCheck on). `ignore` and `externals` are added PER-NEED, never
+# pre-emptively: an inert entry teaches the next reader that cargo-culting is
+# fine. When a dependency legitimately needs one, add the table and document
+# WHY with a forensic comment (what breaks without it, and how you proved it).
+# See docs/03-bundler-notes.md.
+
+# Copies each build to .github/actions/local, the target the `Local Test`
+# workflow (and act) smoke-tests. The act boilerplate is hand-maintained here
+# (.actrc and .github/workflows/act-test.yml), so the build must not generate it.
+[action.persistLocal]
+enabled = true
+path = ".github/actions/local"
+actTemplate = false
