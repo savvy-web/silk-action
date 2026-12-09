@@ -47,7 +47,8 @@
 				},
 				"name": {
 					"type": "string",
-					"description": "Display name, shown in the log and the job summary."
+					"minLength": 1,
+					"description": "Display name, shown in the log and the job summary. Not empty."
 				},
 				"command": {
 					"type": "string",

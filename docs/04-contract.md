@@ -76,13 +76,15 @@ The only operation kind in version 1 is `run`:
 | --- | --- | --- |
 | `kind` | yes | `run`. |
 | `id` | yes | Matches `^[a-z0-9][a-z0-9-]*$`. Names the operation in events and results. |
-| `name` | yes | Display name, shown in the log and the job summary. |
+| `name` | yes | A non-empty display name, shown in the log and the job summary. |
 | `command` | yes | A non-empty string, run as `bash --noprofile --norc -eo pipefail -c <command>`. |
 | `cwd` | no | Relative to the workspace. An absolute path, a `..` segment or a line break is refused. |
 | `env` | no | A string map added to the command's environment. It wins over everything else in it. |
 | `timeoutSeconds` | no | An integer of 1 or more. On expiry the process group is stopped and the operation concludes `timed_out`. |
 
 Decoding is strict: an unknown key anywhere in a plan is an error. A plan carrying a section this build does not know would otherwise run without it, which is worse than failing.
+
+A plan that does not decode fails the job. The message names where it failed, as paths such as `operations.0.timeoutSeconds`, up to five of them. It never quotes a value from the plan, and a key the contract does not define shows as `(other key)`.
 
 ## The events
 

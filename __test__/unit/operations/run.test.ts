@@ -2,7 +2,7 @@ import { closeSync, openSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
-import { Clock, Effect, FileSystem, Logger, Option } from "effect";
+import { Clock, Effect, FileSystem, Logger, Option, References } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { RunOperation } from "../../../src/contract/plan.js";
 import type { OperationContext } from "../../../src/operations/run.js";
@@ -43,6 +43,8 @@ interface Arrange {
 	readonly environment?: Record<string, string>;
 	/** Overrides the runner temp directory the context names. */
 	readonly tempDirectory?: (root: string) => string;
+	/** Lowers the minimum log level to `Debug`, as step debugging does. */
+	readonly debug?: boolean;
 }
 
 /** Runs one operation in a fresh temp tree; answers its result, the log, the tree and the elapsed wall time. */
@@ -75,7 +77,10 @@ const run = (arrange: Arrange) =>
 			log.push({ level: logLevel, message: Array.isArray(message) ? message.join(" ") : String(message) });
 		});
 		const started = yield* Clock.currentTimeMillis;
-		const result = yield* runOperation(operation, context).pipe(Effect.provide(Logger.layer([recorder])));
+		const result = yield* runOperation(operation, context).pipe(
+			Effect.provide(Logger.layer([recorder])),
+			Effect.provideService(References.MinimumLogLevel, arrange.debug === true ? "Debug" : "Info"),
+		);
 		const elapsed = (yield* Clock.currentTimeMillis) - started;
 		return { result, log, root, temp, elapsed };
 	});
@@ -193,6 +198,39 @@ describe("runOperation", () => {
 				assert.isUndefined(result.exitCode);
 				const reason = cannotStartReason(log);
 				assert.notInclude(reason, "canary-value-7f3a");
+			}),
+		),
+	);
+
+	it.live("a command killed by a signal is failure with no exit code, and says which signal", () =>
+		live(
+			Effect.gen(function* () {
+				const { result, log } = yield* run({ command: "kill -KILL $$" });
+				assert.strictEqual(result.conclusion, "failure");
+				assert.isUndefined(result.exitCode);
+				assert.deepStrictEqual(
+					log.filter((line) => line.message.includes("terminated")),
+					[{ level: "Info", message: `Operation ${ID} was terminated by SIGKILL` }],
+				);
+			}),
+		),
+	);
+
+	it.live("a command that cannot start logs its cause at Debug, and only under step debugging", () =>
+		live(
+			Effect.gen(function* () {
+				const quiet = yield* run({ command: "true", cwd: "nope" });
+				assert.isFalse(quiet.log.some((line) => line.level === "Debug"));
+				const { log } = yield* run({
+					command: "true",
+					cwd: "nope",
+					debug: true,
+					environment: { CANARY: "canary-value-7f3a" },
+				});
+				const debug = log.filter((line) => line.level === "Debug");
+				assert.strictEqual(debug.length, 1);
+				assert.isTrue(debug[0]?.message.startsWith(`Operation ${ID} could not run, cause:`), debug[0]?.message);
+				assert.notInclude(debug[0]?.message ?? "", "canary-value-7f3a");
 			}),
 		),
 	);

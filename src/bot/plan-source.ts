@@ -13,7 +13,7 @@ import { Context, Data, Effect, Layer, Predicate, Schedule } from "effect";
 import { HttpClient, HttpClientRequest } from "effect/http";
 import { PLAN_VERSION, PlanIdentity } from "../contract/identity.js";
 import type { Plan } from "../contract/plan.js";
-import { decodePlan } from "../contract/plan.js";
+import { decodePlan, issuePaths } from "../contract/plan.js";
 import { isTransientStatus, planRoute, sendWithToken } from "./request.js";
 
 /**
@@ -23,7 +23,9 @@ import { isTransientStatus, planRoute, sendWithToken } from "./request.js";
  * A closed `reason` union, since every reason carries the same fields:
  *
  * - `oidc`: the runner issued no token. `detail` is the issuer's own reason
- *   (`unavailable` is a job without `id-token: write`).
+ *   (`unavailable` is a job without `id-token: write`; `requestFailed` is a
+ *   token service that failed to answer, which is retried like a transport
+ *   failure).
  * - `refused`: the bot answered outside 2xx (and not 404 or 409). `detail` is
  *   the status.
  * - `not-found`: the bot has no such plan (404).
@@ -32,6 +34,7 @@ import { isTransientStatus, planRoute, sendWithToken } from "./request.js";
  * - `timeout`: resolving took longer than 30 seconds in total.
  * - `transport`: the request never got an answer.
  * - `malformed`: an answer that is not a plan, or an inline plan that is not.
+ *   `paths` names where the plan failed to decode, when it was JSON.
  * - `id-mismatch`: a plan for a different id than the one asked for.
  *
  * **There is no `cause`, and `detail` is never free text.** A transport error
@@ -40,7 +43,8 @@ import { isTransientStatus, planRoute, sendWithToken } from "./request.js";
  * error echoes the values it rejected. So `detail` is only ever a status code
  * or one of the issuer's reason literals, both spelled by this module, and
  * everything else about a failure is dropped here rather than trusted not to
- * be logged later.
+ * be logged later. `paths` is built by `issuePaths`, which keeps only the
+ * contract's own key names and array indexes.
  */
 export class PlanSourceError extends Data.TaggedError("PlanSourceError")<{
 	readonly reason:
@@ -53,29 +57,45 @@ export class PlanSourceError extends Data.TaggedError("PlanSourceError")<{
 		| "malformed"
 		| "id-mismatch";
 	readonly detail?: string;
+	readonly paths?: ReadonlyArray<string>;
 }> {
 	override get message(): string {
-		return describe(this.reason, this.detail);
+		return describe(this.reason, this.detail, this.paths);
 	}
 }
 
-/** The sentence for a failure: fixed text, plus the status or issuer literal. */
-const describe = (reason: PlanSourceError["reason"], detail: string | undefined): string => {
+/** The most paths a `malformed` message lists. */
+const MAX_PATHS = 5;
+
+/** Where a plan failed, bounded: `a, b and 3 more`. */
+const listPaths = (paths: ReadonlyArray<string>): string => {
+	const shown = paths.slice(0, MAX_PATHS).join(", ");
+	return paths.length > MAX_PATHS ? `${shown} and ${paths.length - MAX_PATHS} more` : shown;
+};
+
+/** The sentence for a failure: fixed text, plus the status or issuer literal, or the plan's failing paths. */
+const describe = (
+	reason: PlanSourceError["reason"],
+	detail: string | undefined,
+	paths: ReadonlyArray<string> | undefined,
+): string => {
 	switch (reason) {
 		case "oidc":
-			return `Could not get a GitHub OIDC token to ask the bot for the plan${detail === undefined ? "" : ` (${detail})`}. The job needs "permissions: id-token: write".`;
+			return `Could not get a GitHub OIDC token to ask the bot for the plan${detail === undefined ? "" : ` (${detail})`}.${detail === "unavailable" ? ' The job needs "permissions: id-token: write".' : ""}`;
 		case "refused":
 			return `The bot refused the plan request${detail === undefined ? "" : ` (HTTP ${detail})`}.`;
 		case "not-found":
 			return "The bot has no such plan.";
 		case "unsupported-version":
-			return "The bot sent a plan this version of silk-action cannot read. Update the action.";
+			return `The plan is for a contract version this build of silk-action cannot read. It reads plans whose $schema is ${PlanIdentity.$id}. Update the action to read a newer plan.`;
 		case "timeout":
 			return "The bot did not answer within 30 seconds.";
 		case "transport":
 			return "Could not reach the bot.";
 		case "malformed":
-			return "The plan is not valid.";
+			return paths === undefined || paths.length === 0
+				? "The plan is not valid."
+				: `The plan is not valid at ${listPaths(paths)}.`;
 		case "id-mismatch":
 			return "The bot sent a different plan than the one requested.";
 	}
@@ -155,9 +175,10 @@ const refusal = (status: number): PlanSourceError => {
 	}
 };
 
-/** A failure worth another attempt: no answer at all, or a transient status. */
+/** A failure worth another attempt: no answer at all (from the bot or the token service), or a transient status. */
 const isTransient = (error: PlanSourceError): boolean =>
 	error.reason === "transport" ||
+	(error.reason === "oidc" && error.detail === "requestFailed") ||
 	(error.reason === "refused" && error.detail !== undefined && isTransientStatus(Number(error.detail)));
 
 /**
@@ -178,7 +199,9 @@ const parsePlan = (text: string): Effect.Effect<Plan, PlanSourceError> =>
 		if (typeof declared === "string" && declared !== PlanIdentity.$id) {
 			return yield* new PlanSourceError({ reason: "unsupported-version" });
 		}
-		return yield* decodePlan(raw).pipe(Effect.mapError(() => new PlanSourceError({ reason: "malformed" })));
+		return yield* decodePlan(raw).pipe(
+			Effect.mapError((error) => new PlanSourceError({ reason: "malformed", paths: issuePaths(error) })),
+		);
 	});
 
 const resolveRemote = (

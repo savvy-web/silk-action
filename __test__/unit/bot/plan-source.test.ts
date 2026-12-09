@@ -1,6 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 import { OidcTokenError, OidcTokenIssuer } from "@effected/github-actions";
-import { Effect, Fiber, Layer } from "effect";
+import { Effect, Fiber, Layer, Redacted } from "effect";
 import { TestClock } from "effect/testing";
 import { PlanSource, PlanSourceError } from "../../../src/bot/plan-source.js";
 import { PlanIdentity } from "../../../src/contract/identity.js";
@@ -83,12 +83,40 @@ describe("PlanSource.layerInline", () => {
 		}),
 	);
 
-	it.effect("inline: a plan with an unknown $schema is unsupported-version", () =>
+	it.effect("inline: a plan with an unknown $schema is unsupported-version, naming the document this build reads", () =>
 		Effect.gen(function* () {
 			const error = yield* Effect.flip(
 				resolveInline(JSON.stringify(planJson({ $schema: "https://example.test/silk-plan/2.0.0.json" }))),
 			);
 			assert.strictEqual(error.reason, "unsupported-version");
+			assert.include(error.message, PlanIdentity.$id);
+			// There may be no bot: an inline plan has none.
+			assert.notInclude(error.message, "bot");
+			assert.notInclude(error.message, "example.test");
+		}),
+	);
+
+	it.effect("inline: a rule violation names the failing path and never the value", () =>
+		Effect.gen(function* () {
+			const error = yield* Effect.flip(
+				resolveInline(
+					JSON.stringify(
+						planJson({ operations: [{ kind: "run", id: "t", name: "T", command: "c", timeoutSeconds: 4.25 }] }),
+					),
+				),
+			);
+			assert.strictEqual(error.reason, "malformed");
+			assert.strictEqual(error.message, "The plan is not valid at operations.0.timeoutSeconds.");
+			assert.notInclude(error.message, "4.25");
+		}),
+	);
+
+	it.effect("inline: a key the contract does not define is never echoed", () =>
+		Effect.gen(function* () {
+			const error = yield* Effect.flip(resolveInline(JSON.stringify(planJson({ "::error::evil": 1 }))));
+			assert.strictEqual(error.reason, "malformed");
+			assert.notInclude(error.message, "evil");
+			assert.include(error.message, "(other key)");
 		}),
 	);
 });
@@ -234,10 +262,8 @@ describe("PlanSource.layerRemote", () => {
 			const { exit } = yield* resolveRemote([ok(planJson({ $schema: "https://example.test/silk-plan/2.0.0.json" }))]);
 			const error = failureOf(exit);
 			assert.strictEqual(error.reason, "unsupported-version");
-			assert.strictEqual(
-				error.message,
-				"The bot sent a plan this version of silk-action cannot read. Update the action.",
-			);
+			assert.include(error.message, PlanIdentity.$id);
+			assert.include(error.message, "Update the action");
 		}),
 	);
 
@@ -293,6 +319,69 @@ describe("PlanSource.layerRemote", () => {
 			assert.strictEqual(error.detail, "unavailable");
 			assert.strictEqual(sent.length, 0);
 			assert.notInclude(String(error), ISSUED);
+		}),
+	);
+
+	/** An issuer answering from a queue of outcomes, counting its calls. */
+	const queuedIssuer = (outcomes: ReadonlyArray<"unavailable" | "requestFailed" | "ok">, calls: { count: number }) =>
+		OidcTokenIssuer.layerTest({
+			token: () =>
+				Effect.suspend(() => {
+					const outcome = outcomes[calls.count] ?? "ok";
+					calls.count += 1;
+					return outcome === "ok"
+						? Effect.succeed(Redacted.make(ISSUED))
+						: Effect.fail(new OidcTokenError({ reason: outcome }));
+				}),
+		});
+
+	const resolveWithIssuer = (issuer: Layer.Layer<OidcTokenIssuer>, answers: ReadonlyArray<Answer>) =>
+		Effect.gen(function* () {
+			const sent: Array<SentRequest> = [];
+			const layer = PlanSource.layerRemote({ apiUrl: API_URL, planId: "pln_1" }).pipe(
+				Layer.provide(Layer.mergeAll(fakeBot(answers, sent), issuer)),
+			);
+			const fiber = yield* Effect.gen(function* () {
+				return yield* (yield* PlanSource).resolve;
+			}).pipe(Effect.exit, Effect.provide(layer), Effect.forkChild);
+			yield* TestClock.adjust("10 seconds");
+			return { exit: yield* Fiber.join(fiber), sent };
+		});
+
+	it.effect("remote: a token request that failed is retried", () =>
+		Effect.gen(function* () {
+			const calls = { count: 0 };
+			const { exit, sent } = yield* resolveWithIssuer(queuedIssuer(["requestFailed", "requestFailed"], calls), [ok()]);
+			assert.strictEqual(exit._tag, "Success");
+			assert.strictEqual(calls.count, 3);
+			assert.strictEqual(sent.length, 1);
+		}),
+	);
+
+	it.effect("remote: a token request that keeps failing is oidc, without the permission hint", () =>
+		Effect.gen(function* () {
+			const calls = { count: 0 };
+			const { exit, sent } = yield* resolveWithIssuer(
+				queuedIssuer(["requestFailed", "requestFailed", "requestFailed"], calls),
+				[ok()],
+			);
+			const error = failureOf(exit);
+			assert.strictEqual(error.reason, "oidc");
+			assert.strictEqual(error.detail, "requestFailed");
+			assert.strictEqual(calls.count, 3);
+			assert.strictEqual(sent.length, 0);
+			assert.notInclude(error.message, "id-token: write");
+		}),
+	);
+
+	it.effect("remote: no token-service variables is oidc at once, with the permission hint", () =>
+		Effect.gen(function* () {
+			const calls = { count: 0 };
+			const { exit } = yield* resolveWithIssuer(queuedIssuer(["unavailable"], calls), [ok()]);
+			const error = failureOf(exit);
+			assert.strictEqual(error.detail, "unavailable");
+			assert.strictEqual(calls.count, 1);
+			assert.include(error.message, '"permissions: id-token: write"');
 		}),
 	);
 

@@ -16,7 +16,7 @@
  */
 
 import type { Effect } from "effect";
-import { Schema } from "effect";
+import { Schema, SchemaIssue } from "effect";
 import { PlanIdentity } from "./identity.js";
 
 /** The checkout depth used when a plan's `checkout` omits `depth`. */
@@ -50,8 +50,8 @@ export class RunOperation extends Schema.Class<RunOperation>("RunOperation")(
 		id: Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9-]*$/u)).annotate({
 			description: "Identifies the operation in events and results. Unique within the plan.",
 		}),
-		name: Schema.String.annotate({
-			description: "Display name, shown in the log and the job summary.",
+		name: Schema.String.check(Schema.isMinLength(1)).annotate({
+			description: "Display name, shown in the log and the job summary. Not empty.",
 		}),
 		command: Schema.String.check(Schema.isMinLength(1)).annotate({
 			description: "Run as bash --noprofile --norc -eo pipefail -c <command>.",
@@ -133,3 +133,42 @@ export const decodePlan: (input: unknown) => Effect.Effect<Plan, Schema.SchemaEr
 		onExcessProperty: "error",
 	},
 );
+
+/** What {@link issuePaths} shows in place of a key the contract does not define. */
+export const OTHER_KEY = "(other key)";
+
+/** Every key the plan contract defines, at any depth. */
+const KNOWN_KEYS: ReadonlySet<string> = new Set([
+	...Object.keys(Plan.fields),
+	...Object.keys(PlanCheckout.fields),
+	...Object.keys(RunOperation.fields),
+]);
+
+const toStandard = SchemaIssue.makeFormatterStandardSchemaV1();
+
+/**
+ * Where a plan failed to decode: one dotted path per distinct failing
+ * location, in the order the decoder reported them, and nothing else.
+ *
+ * @remarks
+ * A plan may be untrusted input, and the paths go to the log and the job
+ * summary, so no value from the document appears: not the value that failed,
+ * not the decoder's message (which can quote it), and not a key the contract
+ * does not define (an unknown key, an `env` name), which shows as
+ * {@link OTHER_KEY}. What remains is the contract's own key names, array
+ * indexes, and `the plan itself` for a document that is not an object.
+ */
+export const issuePaths = (error: Schema.SchemaError): ReadonlyArray<string> => {
+	const paths = toStandard(error.issue).issues.map(({ path }) =>
+		path === undefined || path.length === 0
+			? "the plan itself"
+			: path
+					.map((entry) => {
+						const segment = typeof entry === "object" ? entry.key : entry;
+						if (typeof segment === "number") return String(segment);
+						return typeof segment === "string" && KNOWN_KEYS.has(segment) ? segment : OTHER_KEY;
+					})
+					.join("."),
+	);
+	return [...new Set(paths)];
+};

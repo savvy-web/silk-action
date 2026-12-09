@@ -7,7 +7,9 @@
  * of time or cannot start at all ends as an {@link OperationResult}; the caller
  * decides what the run does next. A command that cannot start (a missing `cwd`,
  * no `bash`, runner files that cannot be created) is `failure` with no
- * `exitCode`, plus one `Error` line naming the operation and the reason.
+ * `exitCode`, plus one `Error` line naming the operation and the reason (and,
+ * under step debugging, the whole cause at `Debug`). A command killed by a
+ * signal is `failure` with no `exitCode`, and one `Info` line names the signal.
  *
  * The command runs as `bash --noprofile --norc -eo pipefail -c <command>`,
  * what a workflow `run:` step with `shell: bash` runs, in its own process group
@@ -111,6 +113,8 @@ const execute = (operation: RunOperation, context: OperationContext) =>
 			}
 			const exit = status.value;
 			if (exit._tag === "Signaled") {
+				// Otherwise an out-of-memory kill is a bare `failure` with no exit code.
+				yield* Effect.logInfo(`Operation ${operation.id} was terminated by ${exit.signal}`);
 				return { conclusion: "failure" } satisfies Outcome;
 			}
 			return { conclusion: exit.code === 0 ? "success" : "failure", exitCode: exit.code } satisfies Outcome;
@@ -136,9 +140,14 @@ export const runOperation = (
 			Effect.catchCause((cause) =>
 				Cause.hasInterruptsOnly(cause)
 					? Effect.interrupt
-					: Effect.as(Effect.logError(`Operation ${operation.id} could not run: ${Cause.squash(cause)}`), {
-							conclusion: "failure",
-						} satisfies Outcome),
+					: Effect.as(
+							Effect.logError(`Operation ${operation.id} could not run: ${Cause.squash(cause)}`).pipe(
+								Effect.andThen(
+									Effect.logDebug(`Operation ${operation.id} could not run, cause:\n${Cause.pretty(cause)}`),
+								),
+							),
+							{ conclusion: "failure" } satisfies Outcome,
+						),
 			),
 		);
 		const ended = yield* Clock.currentTimeMillis;

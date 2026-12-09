@@ -438,7 +438,8 @@ describe("program", () => {
 			assert.deepStrictEqual(phaseSummary(outputs), ["plan:failure"]);
 			assert.deepStrictEqual(resultPayload(outputs).operations, []);
 			assert.deepStrictEqual(events, []);
-			assert.strictEqual(outputs.summaries.length, 0);
+			// The job summary says why, in the error's own fixed words.
+			assert.deepStrictEqual(outputs.summaries, [`## Silk: failure\n\n${failure.message}`]);
 			assert.strictEqual(checkout.checkouts().length, 0);
 			assert.isFalse(lines.some((line) => line.message.startsWith("Plan resolved")));
 		}),

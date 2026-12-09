@@ -112,3 +112,15 @@ export const buildRunSummary = (result: RunResult, names: Readonly<Record<string
 	]);
 	return [heading, GitHubMarkdown.table(["Operation", "Conclusion", "Exit", "Duration"], rows)].join("\n\n");
 };
+
+/**
+ * The job summary of a run whose plan could not be resolved: the heading, then
+ * the error's own message.
+ *
+ * @remarks
+ * `message` is a `PlanSourceError` message: fixed text plus a status, an issuer
+ * literal or contract key names, never text from the plan or the bot, so it
+ * goes in as it is.
+ */
+export const buildPlanFailedSummary = (message: string): string =>
+	[GitHubMarkdown.heading("Silk: failure"), message].join("\n\n");

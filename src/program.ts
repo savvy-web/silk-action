@@ -44,7 +44,7 @@ import type { CheckoutStepError } from "./steps/checkout.js";
 import { runCheckout } from "./steps/checkout.js";
 import type { UnsupportedRunnerError } from "./steps/operations.js";
 import { runOperations, skipAll } from "./steps/operations.js";
-import { report } from "./steps/report.js";
+import { report, reportPlanFailure } from "./steps/report.js";
 
 /**
  * Raised when the operations ran and some did not succeed.
@@ -157,7 +157,8 @@ const runPhases = (
 		const source = yield* PlanSource;
 
 		// Plan. With no plan there is nothing to run and nobody to report to: the
-		// result says the phase failed, and no event is sent.
+		// result says the phase failed, the job summary says why, and no event is
+		// sent.
 		const resolved = yield* timed(
 			logger.group(
 				"Plan",
@@ -172,6 +173,7 @@ const runPhases = (
 			yield* emitOutputs(
 				buildResult({ planId: "", phases: [phaseOf("plan", "failure", resolved.durationMs)], operations: [] }),
 			);
+			yield* reportPlanFailure(resolved.outcome.failure.message);
 			return yield* Effect.fail(resolved.outcome.failure);
 		}
 		const resolvedPlan = resolved.outcome.success;

@@ -1,5 +1,6 @@
 /**
- * Step: report the run: the job summary, then `run-finished`.
+ * Step: report the run: the job summary, then `run-finished`; or, when the
+ * plan could not be resolved, the job summary alone.
  *
  * @remarks
  * Failure posture: degrade-to-warning. The summary is a
@@ -18,7 +19,7 @@ import { Data, Effect, Option } from "effect";
 import { Reporter } from "../bot/reporter.js";
 import type { Plan } from "../contract/plan.js";
 import type { RunResult } from "../contract/result.js";
-import { buildRunSummary, formatSummaryDegraded } from "../format.js";
+import { buildPlanFailedSummary, buildRunSummary, formatSummaryDegraded } from "../format.js";
 
 /**
  * Raised (shaped, then logged, never raised past this module) when the runner
@@ -41,6 +42,18 @@ const appendSummary = (content: string): Effect.Effect<void, SummaryWriteError, 
 			);
 	});
 
+/** Appends to the job summary, degrading a refusal to one warning. Never fails. */
+const writeSummary = (content: string): Effect.Effect<void, never, ActionOutputs> =>
+	appendSummary(content).pipe(Effect.catch((error) => Effect.logWarning(formatSummaryDegraded(error.message))));
+
+/**
+ * Writes the job summary of a run whose plan could not be resolved: why, in
+ * the error's own message. Never fails, and tells the bot nothing: with no
+ * plan there is nothing to report on.
+ */
+export const reportPlanFailure = (message: string): Effect.Effect<void, never, ActionOutputs> =>
+	writeSummary(buildPlanFailedSummary(message));
+
 /**
  * Writes the run summary to the job summary, then emits `run-finished` with
  * `result`. Never fails.
@@ -61,8 +74,6 @@ export const report = (
 				onSome: (value) => value.operations.map((operation) => [operation.id, operation.name] as const),
 			}),
 		);
-		yield* appendSummary(buildRunSummary(result, names)).pipe(
-			Effect.catch((error) => Effect.logWarning(formatSummaryDegraded(error.message))),
-		);
+		yield* writeSummary(buildRunSummary(result, names));
 		yield* reporter.emit({ type: "run-finished", result });
 	});

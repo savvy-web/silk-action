@@ -1,7 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 import { PlanIdentity } from "../../../src/contract/identity.js";
-import { decodePlan } from "../../../src/contract/plan.js";
+import { OTHER_KEY, Plan, decodePlan, issuePaths } from "../../../src/contract/plan.js";
 
 /**
  * The plan contract, spec section 7.1: every rule has a refusal below that
@@ -60,6 +60,7 @@ const refusals: ReadonlyArray<readonly [string, (plan: Json) => Json]> = [
 	["two operations with the same id", (p) => ({ ...p, operations: [p.operations[0], p.operations[0]] })],
 	["an operation kind other than run", (p) => withOp(p, { kind: "sync" })],
 	["an empty command", (p) => withOp(p, { command: "" })],
+	["an empty name", (p) => withOp(p, { name: "" })],
 	["an absolute cwd", (p) => withOp(p, { cwd: "/etc" })],
 	["a cwd that climbs out", (p) => withOp(p, { cwd: "packages/../../x" })],
 	["a bare .. cwd", (p) => withOp(p, { cwd: ".." })],
@@ -94,8 +95,9 @@ describe("decodePlan", () => {
 	for (const [label, mutate] of refusals) {
 		it.effect(`refuses ${label}`, () =>
 			Effect.gen(function* () {
-				const exit = yield* Effect.exit(decodePlan(mutate(valid)));
-				assert.isTrue(exit._tag === "Failure");
+				// Flipped, so a defect fails the test instead of passing as a refusal.
+				const error = yield* Effect.flip(decodePlan(mutate(valid)));
+				assert.isTrue(Schema.isSchemaError(error), `expected a SchemaError, got ${String(error)}`);
 			}),
 		);
 	}
@@ -117,6 +119,43 @@ describe("decodePlan", () => {
 			assert.strictEqual(plan.checkout?.depth, 0);
 			assert.strictEqual(plan.operations[0]?.cwd, "packages/a");
 			assert.deepStrictEqual(plan.operations[0]?.env, { CI: "true" });
+		}),
+	);
+});
+
+describe("issuePaths", () => {
+	/** Decodes with every issue collected, so a test can see more than the first. */
+	const issuesOf = (plan: Json) =>
+		Effect.flip(Schema.decodeUnknownEffect(Plan, { onExcessProperty: "error", errors: "all" })(plan));
+
+	it.effect("names the failing path, never the value", () =>
+		Effect.gen(function* () {
+			const paths = issuePaths(yield* Effect.flip(decodePlan(withOp(valid, { timeoutSeconds: 4.25 }))));
+			assert.deepStrictEqual(paths, ["operations.0.timeoutSeconds"]);
+		}),
+	);
+
+	it.effect("shows a key the contract does not define as a placeholder, never as written", () =>
+		Effect.gen(function* () {
+			const excess = issuePaths(yield* Effect.flip(decodePlan({ ...valid, "::error::evil": 1 })));
+			assert.deepStrictEqual(excess, [OTHER_KEY]);
+			const envKey = issuePaths(yield* Effect.flip(decodePlan(withOp(valid, { env: { SECRET_NAME: 7 } }))));
+			assert.deepStrictEqual(envKey, [`operations.0.env.${OTHER_KEY}`]);
+		}),
+	);
+
+	it.effect("a document that is not an object is the plan itself", () =>
+		Effect.gen(function* () {
+			assert.deepStrictEqual(issuePaths(yield* Effect.flip(decodePlan("a string"))), ["the plan itself"]);
+		}),
+	);
+
+	it.effect("lists every distinct path, in order", () =>
+		Effect.gen(function* () {
+			const paths = issuePaths(
+				yield* issuesOf(withCheckout(withOp({ ...valid, id: "" }, { kind: "x", name: 3 }), { depth: -1 })),
+			);
+			assert.deepStrictEqual(paths, ["id", "checkout.depth", "operations.0.kind", "operations.0.name"]);
 		}),
 	);
 });
