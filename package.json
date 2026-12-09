@@ -1,15 +1,15 @@
 {
-	"name": "@savvy-web/github-action-template",
+	"name": "@savvy-web/silk-action",
 	"version": "0.0.0",
 	"private": true,
-	"description": "Template repository for building a GitHub Marketplace action on the @effected Effect v4 kit with the effected tool (@effected/plugin).",
-	"homepage": "https://github.com/savvy-web/github-action-template#readme",
+	"description": "The Savvy Web plan executor: runs bot-dispatched plans on a GitHub Actions runner.",
+	"homepage": "https://github.com/savvy-web/silk-action#readme",
 	"bugs": {
-		"url": "https://github.com/savvy-web/github-action-template/issues"
+		"url": "https://github.com/savvy-web/silk-action/issues"
 	},
 	"repository": {
 		"type": "git",
-		"url": "git+https://github.com/savvy-web/github-action-template.git"
+		"url": "git+https://github.com/savvy-web/silk-action.git"
 	},
 	"license": "MIT",
 	"author": "Savvy Web Systems <spencer@savvyweb.systems> (https://savvyweb.systems)",
