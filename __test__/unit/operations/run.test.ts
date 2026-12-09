@@ -1,6 +1,9 @@
+import { closeSync, openSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
-import { Clock, Effect, FileSystem, Logger } from "effect";
+import { Clock, Effect, FileSystem, Logger, Option } from "effect";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { RunOperation } from "../../../src/contract/plan.js";
 import type { OperationContext } from "../../../src/operations/run.js";
 import { runOperation } from "../../../src/operations/run.js";
@@ -16,6 +19,9 @@ import { runOperation } from "../../../src/operations/run.js";
  */
 
 /** The action's environment, small: what a command may legitimately see. */
+/** A distinctive operation id: no fragment of English, a path or a flag contains it. */
+const ID = "op-7q";
+
 const base: Readonly<Record<string, string>> = {
 	PATH: process.env.PATH ?? "/usr/bin:/bin",
 	HOME: process.env.HOME ?? "/tmp",
@@ -37,8 +43,6 @@ interface Arrange {
 	readonly environment?: Record<string, string>;
 	/** Overrides the runner temp directory the context names. */
 	readonly tempDirectory?: (root: string) => string;
-	/** Drop every log line instead of recording it (the 40 MB case). */
-	readonly quiet?: boolean;
 }
 
 /** Runs one operation in a fresh temp tree; answers its result, the log, the tree and the elapsed wall time. */
@@ -53,7 +57,7 @@ const run = (arrange: Arrange) =>
 		yield* fs.writeFileString(`${root}/file`, "");
 		const operation = new RunOperation({
 			kind: "run",
-			id: "op",
+			id: ID,
 			name: "Operation",
 			command: arrange.command,
 			...(arrange.cwd === undefined ? {} : { cwd: arrange.cwd }),
@@ -71,12 +75,24 @@ const run = (arrange: Arrange) =>
 			log.push({ level: logLevel, message: Array.isArray(message) ? message.join(" ") : String(message) });
 		});
 		const started = yield* Clock.currentTimeMillis;
-		const result = yield* runOperation(operation, context).pipe(
-			Effect.provide(Logger.layer(arrange.quiet === true ? [] : [recorder])),
-		);
+		const result = yield* runOperation(operation, context).pipe(Effect.provide(Logger.layer([recorder])));
 		const elapsed = (yield* Clock.currentTimeMillis) - started;
 		return { result, log, root, temp, elapsed };
 	});
+
+/**
+ * The one `Error` line a command that cannot start logs. It must lead with the
+ * operation id: the reason may carry the id too (the runner files' path does),
+ * so finding it anywhere in the line would not prove the line names it.
+ */
+const cannotStartReason = (log: ReadonlyArray<LogLine>): string => {
+	const errors = log.filter((line) => line.level === "Error");
+	assert.strictEqual(errors.length, 1);
+	const message = errors[0]?.message ?? "";
+	const prefix = `Operation ${ID} `;
+	assert.isTrue(message.startsWith(prefix), `"${message}" does not start with "${prefix}"`);
+	return message.slice(prefix.length);
+};
 
 /** Whether a process exists, by a signal-0 probe. */
 const isAlive = (pid: number): boolean => {
@@ -119,7 +135,7 @@ describe("runOperation", () => {
 		live(
 			Effect.gen(function* () {
 				const { result } = yield* run({ command: "true" });
-				assert.strictEqual(result.id, "op");
+				assert.strictEqual(result.id, ID);
 				assert.strictEqual(result.conclusion, "success");
 				assert.strictEqual(result.exitCode, 0);
 				assert.isAtLeast(result.durationMs, 0);
@@ -150,7 +166,7 @@ describe("runOperation", () => {
 	it.live("an unset variable does not fail the command", () =>
 		live(
 			Effect.gen(function* () {
-				const { result } = yield* run({ command: 'echo "$NOPE"' });
+				const { result } = yield* run({ command: 'echo "$NOPE" >/dev/null' });
 				assert.strictEqual(result.conclusion, "success");
 			}),
 		),
@@ -175,10 +191,8 @@ describe("runOperation", () => {
 				});
 				assert.strictEqual(result.conclusion, "failure");
 				assert.isUndefined(result.exitCode);
-				const errors = log.filter((line) => line.level === "Error");
-				assert.strictEqual(errors.length, 1);
-				assert.include(errors[0]?.message, "op");
-				assert.notInclude(errors[0]?.message, "canary-value-7f3a");
+				const reason = cannotStartReason(log);
+				assert.notInclude(reason, "canary-value-7f3a");
 			}),
 		),
 	);
@@ -189,9 +203,7 @@ describe("runOperation", () => {
 				const { result, log } = yield* run({ command: "true", environment: { PATH: "/nonexistent" } });
 				assert.strictEqual(result.conclusion, "failure");
 				assert.isUndefined(result.exitCode);
-				const errors = log.filter((line) => line.level === "Error");
-				assert.strictEqual(errors.length, 1);
-				assert.include(errors[0]?.message, "op");
+				cannotStartReason(log);
 			}),
 		),
 	);
@@ -203,7 +215,7 @@ describe("runOperation", () => {
 				const { result, log } = yield* run({ command: "true", tempDirectory: (root) => `${root}/file` });
 				assert.strictEqual(result.conclusion, "failure");
 				assert.isUndefined(result.exitCode);
-				assert.strictEqual(log.filter((line) => line.level === "Error").length, 1);
+				cannotStartReason(log);
 			}),
 		),
 	);
@@ -258,21 +270,10 @@ describe("runOperation", () => {
 					environment: { GITHUB_OUTPUT: actionOutput },
 				});
 				assert.strictEqual(result.conclusion, "success");
-				assert.strictEqual(yield* fs.readFileString(`${temp}/silk/op/output`), "conclusion=success\n");
+				assert.strictEqual(yield* fs.readFileString(`${temp}/silk/${ID}/output`), "conclusion=success\n");
 				for (const name of ["env", "path", "state"]) {
-					assert.strictEqual(yield* fs.readFileString(`${temp}/silk/op/${name}`), "");
+					assert.strictEqual(yield* fs.readFileString(`${temp}/silk/${ID}/${name}`), "");
 				}
-			}),
-		),
-	);
-
-	it.live("streams the command's output to the log", () =>
-		live(
-			Effect.gen(function* () {
-				const { log } = yield* run({ command: "echo to-stdout; echo to-stderr >&2" });
-				const messages = log.map((line) => line.message);
-				assert.include(messages, "to-stdout");
-				assert.include(messages, "to-stderr");
 			}),
 		),
 	);
@@ -341,7 +342,7 @@ describe("runOperation", () => {
 			live(
 				Effect.gen(function* () {
 					const { result, root, elapsed } = yield* run({
-						command: 'sleep 600 & echo $! > "$PIDFILE"; echo started',
+						command: 'sleep 600 & echo $! > "$PIDFILE"; echo started >/dev/null',
 					});
 					assert.strictEqual(result.conclusion, "success");
 					assert.strictEqual(result.exitCode, 0);
@@ -353,19 +354,110 @@ describe("runOperation", () => {
 			),
 		30_000,
 	);
+});
 
+/** The repository root: where the driver below resolves `effect` and the sources from. */
+const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url));
+
+/**
+ * A driver that runs one operation in its own Node process, the way an action
+ * does, then lets the event loop end on its own (`Action.run` never calls
+ * `process.exit`). It loads the TypeScript sources through Node's type
+ * stripping, with a resolve hook that maps the sources' `.js` specifiers to
+ * their `.ts` files, so it needs no loader package.
+ */
+const DRIVER = `
+import { registerHooks } from "node:module";
+registerHooks({
+	resolve(specifier, context, nextResolve) {
+		try {
+			return nextResolve(specifier, context);
+		} catch (error) {
+			if (specifier.startsWith(".") && specifier.endsWith(".js")) {
+				return nextResolve(specifier.slice(0, -3) + ".ts", context);
+			}
+			throw error;
+		}
+	},
+});
+const { writeFileSync } = await import("node:fs");
+const { NodeServices } = await import("@effect/platform-node");
+const { Effect, Logger } = await import("effect");
+const { RunOperation } = await import("./src/contract/plan.js");
+const { runOperation } = await import("./src/operations/run.js");
+const input = JSON.parse(process.env.SILK_DRIVER_INPUT);
+const result = await Effect.runPromise(
+	runOperation(new RunOperation(input.operation), input.context).pipe(
+		Effect.provide(NodeServices.layer),
+		Effect.provide(Logger.layer([])),
+	),
+);
+writeFileSync(input.resultFile, JSON.stringify(result));
+`;
+
+describe("runOperation in an action process", () => {
 	it.live(
-		"a command printing 40 MB completes",
+		"a stray that leaves the process group does not keep the action alive",
 		() =>
 			live(
 				Effect.gen(function* () {
-					const { result } = yield* run({
-						command: "head -c 40000000 /dev/zero | tr '\\0' 'x' | fold -w 200",
-						quiet: true,
-					});
+					const fs = yield* FileSystem.FileSystem;
+					const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+					const root = yield* fs.makeTempDirectoryScoped({ prefix: "silk-driver-" });
+					yield* fs.makeDirectory(`${root}/workspace`);
+					yield* fs.makeDirectory(`${root}/temp`);
+					const input = {
+						operation: {
+							kind: "run",
+							id: ID,
+							name: "Stray",
+							// The stray starts a new session, so it is outside the command's process
+							// group and outlives the group's termination by 30 seconds. It records its
+							// pid only once it has left the group, and the command waits for that.
+							command: [
+								`perl -e 'use POSIX; POSIX::setsid(); open(my $f, ">", $ENV{PIDFILE}) or die; print $f "$$\\n"; close $f; exec "sleep", "30"' &`,
+								'until [ -s "$PIDFILE" ]; do sleep 0.1; done',
+								"echo started",
+							].join("\n"),
+						},
+						context: {
+							workspace: `${root}/workspace`,
+							tempDirectory: `${root}/temp`,
+							environment: { ...base, PIDFILE: `${root}/pid` },
+							os: process.platform === "darwin" ? "macOS" : "Linux",
+						},
+						resultFile: `${root}/result.json`,
+					};
+					const stderr = openSync(`${root}/stderr`, "w");
+					yield* Effect.addFinalizer(() => Effect.sync(() => closeSync(stderr)));
+					const started = yield* Clock.currentTimeMillis;
+					const exited = yield* Effect.scoped(
+						Effect.gen(function* () {
+							const driver = yield* spawner.spawn(
+								ChildProcess.make(process.execPath, ["--input-type=module", "-e", DRIVER], {
+									cwd: repositoryRoot,
+									env: { PATH: base.PATH, HOME: base.HOME, SILK_DRIVER_INPUT: JSON.stringify(input) },
+									extendEnv: false,
+									stdin: "ignore",
+									stdout: "ignore",
+									stderr,
+								}),
+							);
+							return yield* Effect.timeoutOption(driver.exitCode, "15 seconds");
+						}),
+					);
+					const elapsed = (yield* Clock.currentTimeMillis) - started;
+					const pid = yield* recordedPid(root);
+					const diagnostics = yield* fs.readFileString(`${root}/stderr`);
+					assert.isTrue(Option.isSome(exited), `the action process was still running after ${elapsed} ms`);
+					assert.strictEqual(Option.getOrThrow(exited), 0, diagnostics);
+					assert.isBelow(elapsed, 10_000);
+					const result = JSON.parse(yield* fs.readFileString(`${root}/result.json`)) as { conclusion: string };
 					assert.strictEqual(result.conclusion, "success");
+					// The stray really left the group: it is still running, and only the finalizer ends it.
+					assert.isTrue(isAlive(pid), "the stray did not outlive the operation, so it proves nothing");
 				}),
 			),
-		60_000,
+		30_000,
 	);
 });

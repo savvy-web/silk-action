@@ -15,20 +15,27 @@
  * {@link buildChildEnv}, with its own throwaway runner files under
  * `<tempDirectory>/silk/<id>/`.
  *
- * Output is streamed to the log line by line and never kept: nothing a command
- * writes is retained or returned. The operation ends when `bash` exits, not
- * when its pipes close, so a background child that inherited them cannot hold
- * the operation open. What is still unread then gets {@link DRAIN} to arrive;
- * after that the process group is terminated, which also reaps a stray
- * background child.
+ * **Output is inherited, and therefore unfiltered.** The command writes
+ * straight to the action's own stdout and stderr, the descriptors the runner
+ * reads, as a `run:` step does: workflow commands it prints (`::notice::`,
+ * `::add-mask::`, ...) take effect. That is the owner's decision of
+ * 2026-12-08; the plan is trusted. The action reads, keeps and returns none of
+ * it, and no pipe joins it to the command.
  *
- * On `timeoutSeconds` expiry the process group is sent `SIGTERM`, then
- * `SIGKILL` if anything in it is still alive {@link KILL_GRACE} later.
+ * The operation ends when `bash` exits. On `timeoutSeconds` expiry the process
+ * group is sent `SIGTERM`, then `SIGKILL` if anything in it is still alive
+ * {@link KILL_GRACE} later.
+ *
+ * **Stray background processes.** One still inside the command's process group
+ * when `bash` exits is terminated with the group, by the same `SIGTERM` then
+ * `SIGKILL`. One that left the group (`setsid`, a daemon) is left running and
+ * not waited for; holding no pipe of the action's, it cannot keep the action's
+ * process alive.
  *
  * @module operations/run
  */
 
-import { Cause, Clock, Duration, Effect, Fiber, FileSystem, Option, Path, Stream } from "effect";
+import { Cause, Clock, Duration, Effect, FileSystem, Option, Path } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import type { RunOperation } from "../contract/plan.js";
 import { OperationResult } from "../contract/result.js";
@@ -49,9 +56,6 @@ export interface OperationContext {
 
 /** How long a group that was sent `SIGTERM` has to exit before it is sent `SIGKILL`. */
 const KILL_GRACE = Duration.seconds(5);
-
-/** How long output still unread when `bash` exits has to arrive before the group is terminated. */
-const DRAIN = Duration.seconds(1);
 
 /** How an operation ended, before its duration is known. */
 interface Outcome {
@@ -75,13 +79,6 @@ const createRunnerFiles = (directory: string) =>
 		return files;
 	});
 
-/** Writes each line of a stream to the log as it arrives, keeping none of it. */
-const logLines = <E>(stream: Stream.Stream<Uint8Array, E>) =>
-	Stream.decodeText(stream).pipe(
-		Stream.splitLines,
-		Stream.runForEach((line) => Effect.logInfo(line)),
-	);
-
 /** Spawns the command and waits for it to exit or time out. Fails only when it cannot start or be observed. */
 const execute = (operation: RunOperation, context: OperationContext) =>
 	Effect.scoped(
@@ -99,13 +96,12 @@ const execute = (operation: RunOperation, context: OperationContext) =>
 				...environment,
 				cwd: path.resolve(context.workspace, operation.cwd ?? "."),
 				stdin: "ignore",
+				stdout: "inherit",
+				stderr: "inherit",
 				forceKillAfter: KILL_GRACE,
 			});
 			yield* Effect.logInfo(`$ ${operation.command}`);
 			const handle = yield* spawner.spawn(command);
-			const readers = yield* Effect.forkScoped(
-				Effect.all([logLines(handle.stdout), logLines(handle.stderr)], { concurrency: "unbounded", discard: true }),
-			);
 			const status = yield* operation.timeoutSeconds === undefined
 				? Effect.map(handle.exitStatus, Option.some)
 				: Effect.timeoutOption(handle.exitStatus, Duration.seconds(operation.timeoutSeconds));
@@ -113,7 +109,6 @@ const execute = (operation: RunOperation, context: OperationContext) =>
 				// Closing the scope terminates the process group, escalating after KILL_GRACE.
 				return { conclusion: "timed_out" } satisfies Outcome;
 			}
-			yield* Effect.timeoutOption(Fiber.await(readers), DRAIN);
 			const exit = status.value;
 			if (exit._tag === "Signaled") {
 				return { conclusion: "failure" } satisfies Outcome;
