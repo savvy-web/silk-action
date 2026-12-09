@@ -216,6 +216,18 @@ describe("Reporter.layerRemote", () => {
 		}),
 	);
 
+	it.effect("remote: retries every 5xx, a 501 included, and does not retry a 408", () =>
+		Effect.gen(function* () {
+			// Core's transient set stops at 500, 502, 503 and 504 and adds 408; the rule here is any 5xx, and not 408.
+			const retried = yield* emitAll([started()], [status(501), status(599), noContent()]);
+			assert.strictEqual(retried.sent.length, 3);
+			assert.deepStrictEqual(retried.lines, []);
+			const refused = yield* emitAll([started()], [status(408), noContent()]);
+			assert.strictEqual(refused.sent.length, 1);
+			assert.strictEqual(warningOf(refused.lines), "Event not delivered [operation-started #0]: 408");
+		}),
+	);
+
 	it.effect("remote: a refused event becomes one warning and emit still succeeds", () =>
 		Effect.gen(function* () {
 			const { exits, sent, lines } = yield* emitAll([started()], [status(403, "secret reason"), noContent()]);

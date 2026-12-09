@@ -202,6 +202,15 @@ describe("PlanSource.layerRemote", () => {
 		}),
 	);
 
+	it.effect("remote: retries every 5xx, a 501 included", () =>
+		Effect.gen(function* () {
+			// Core's transient set stops at 500, 502, 503 and 504; the rule here is any 5xx.
+			const { exit, sent } = yield* resolveRemote([status(501), status(599), ok()]);
+			assert.strictEqual(exit._tag, "Success");
+			assert.strictEqual(sent.length, 3);
+		}),
+	);
+
 	it.effect("remote: waits one second, then two, between attempts", () =>
 		Effect.gen(function* () {
 			const sent: Array<SentRequest> = [];
@@ -259,6 +268,8 @@ describe("PlanSource.layerRemote", () => {
 		[409, "unsupported-version"],
 		[302, "refused"],
 		[418, "refused"],
+		// Core's transient set retries a 408; this action's rule does not.
+		[408, "refused"],
 	] as const) {
 		it.effect(`remote: ${code} is ${reason} and is not retried`, () =>
 			Effect.gen(function* () {

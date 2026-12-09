@@ -26,7 +26,21 @@ import { FetchHttpClient, HttpClientRequest } from "effect/http";
  */
 export const OIDC_UNAVAILABLE = "unavailable" satisfies OidcTokenError["reason"];
 
-/** A 429 or a 5xx: the bot may answer differently a moment later. */
+/**
+ * A 429 or a 5xx: the bot may answer differently a moment later.
+ *
+ * @remarks
+ * Core's `HttpClient.retryTransient` is not used for this rule, because it
+ * cannot express it exactly (checked against effect 4.2.1 by probe). Its
+ * status set is fixed at 408, 429, 500, 502, 503 and 504, so it retries a 408
+ * and does not retry a 501. It always honours a `Retry-After` header as a
+ * minimum wait, with no way to turn that off, so a 429 asking for 60 seconds
+ * would end the plan request as a timeout instead of a retry one second
+ * later. It wraps only the HTTP call, while a retry here must also cover a
+ * failed token request (not an HTTP response) and a body that cannot be read,
+ * and must mint a fresh token inside each attempt. The retry therefore stays
+ * with `PlanSource` and `Reporter`, on `Effect.retry`.
+ */
 export const isTransientStatus = (status: number): boolean => status === 429 || status >= 500;
 
 /**
