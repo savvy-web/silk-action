@@ -10,32 +10,30 @@ inputs:
   # records what the code actually reads, compares both against the INPUT_NAMES
   # tuple, and decodes the runner-shaped environment (every input present, with
   # its default below or "") to the same values the code's own defaults give.
-  name:
-    description: Who to greet. Must not be blank.
-    required: false
-    default: world
-  guests:
+  # The one exception is a default that is a workflow expression (`token`): the
+  # runner resolves it, so the code cannot mirror it and the test pins its text.
+  plan-id:
     description: >-
-      More people to greet, as a list — one per line, comma-separated, a `- ` bullet list, or a JSON array; `#` comment lines are ignored. Omit to greet only `name`.
+      The plan to fetch from the bot. Exactly one of `plan-id` and `plan` is set.
     required: false
-  emphatic:
-    description: Whether to greet with an exclamation mark (true | false).
+  plan:
+    description: >-
+      A whole plan, inline, as JSON. For this repository's own tests, local runs, and a manual run when the bot is unreachable. Nothing is fetched and nothing is reported to a bot.
     required: false
-    default: "false"
-  write-summary:
-    description: Whether to append a greeting panel to the job summary (true | false).
+  api-url:
+    description: >-
+      The bot's origin. Required with `plan-id`. Must be https; plain http is accepted only for localhost, 127.0.0.1 and [::1]. Ignored with `plan`.
     required: false
-    default: "true"
-  dry-run:
-    description: Rehearse the run without performing any mutation (true | false).
+  token:
+    description: Token for the checkout.
     required: false
-    default: "false"
+    default: ${{ github.token }}
 outputs:
-  greeting:
-    description: The rendered greeting. Empty when the run failed before greeting.
+  conclusion:
+    description: success or failure.
   result:
     description: >-
-      The structured run result, as JSON. Validated by the versioned document the payload names in its own `$schema` field (schemas/<version>/silk-result-<version>.json); generated from the same Effect Schema the action encodes it through.
+      The run result document, as JSON. Validated by the versioned document the payload names in its own `$schema` field (schemas/<version>/silk-result-<version>.json); generated from the same Effect Schema the action encodes it through.
 runs:
   using: node24
   main: dist/main.js

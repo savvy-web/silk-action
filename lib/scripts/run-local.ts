@@ -7,12 +7,17 @@
  * supplied value, else its manifest default, else `""`), then prints what the
  * run wrote. Same harness as `__test__/integration/bundle.int.test.ts`.
  *
+ * The plan's commands run for real, in an empty temp workspace, on this
+ * machine. There is no bot: an inline plan fetches nothing and reports
+ * nothing. With no plan at all the action fails the way it does on a runner
+ * (`Set one of plan-id and plan.`); the script adds no check of its own.
+ *
  * Run `pnpm build` first — this runs whatever `dist/` holds.
  *
  * ```sh
- * pnpm local                                    # all manifest defaults
- * pnpm local name=Ada guests="Grace, Linus"     # input=value pairs
- * pnpm local --debug dry-run=true               # RUNNER_DEBUG=1
+ * pnpm local --plan-file ./my-plan.json             # the file's text becomes the `plan` input
+ * pnpm local plan='{"$schema":"…","id":"p","operations":[]}'
+ * pnpm local --plan-file ./my-plan.json --debug     # RUNNER_DEBUG=1
  * ```
  *
  * Node runs this file through its own type stripping, which does not map the
@@ -23,6 +28,7 @@
  * @module run-local
  */
 
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 type Manifest = typeof import("../../__test__/utils/manifest.js");
@@ -30,21 +36,53 @@ type Runner = typeof import("../../__test__/utils/runner.js");
 
 const helper = (name: string): string => new URL(`../../__test__/utils/${name}.ts`, import.meta.url).href;
 const { runnerInputs }: Manifest = await import(helper("manifest"));
-const { runBundle }: Runner = await import(helper("runner"));
+const { runBundleAsync }: Runner = await import(helper("runner"));
 
-const args = process.argv.slice(2);
-const debug = args.includes("--debug");
-const supplied: Record<string, string> = {};
-for (const arg of args.filter((value) => value !== "--debug")) {
-	const separator = arg.indexOf("=");
-	if (separator <= 0) {
-		console.error(`Expected input=value, got: ${arg}`);
-		process.exit(64);
-	}
-	supplied[arg.slice(0, separator)] = arg.slice(separator + 1);
+const USAGE = [
+	"Usage: pnpm local [--plan-file <path>] [--debug] [input=value ...]",
+	"",
+	"  --plan-file <path>   read the plan from a JSON file (sets the `plan` input)",
+	"  --debug              run with step debugging (RUNNER_DEBUG=1)",
+	"  input=value          any input action.yml declares; the rest take their defaults",
+].join("\n");
+
+function fail(message: string): never {
+	console.error(`${message}\n\n${USAGE}`);
+	process.exit(64);
 }
 
-const run = runBundle({
+const args = process.argv.slice(2);
+let debug = false;
+let planFile: string | undefined;
+const supplied: Record<string, string> = {};
+for (let index = 0; index < args.length; index++) {
+	const arg = args[index] ?? "";
+	if (arg === "--help" || arg === "-h") {
+		console.log(USAGE);
+		process.exit(0);
+	} else if (arg === "--debug") {
+		debug = true;
+	} else if (arg === "--plan-file" || arg.startsWith("--plan-file=")) {
+		const value = arg === "--plan-file" ? args[++index] : arg.slice("--plan-file=".length);
+		if (value === undefined || value === "") fail("--plan-file needs a path.");
+		planFile = value;
+	} else {
+		const separator = arg.indexOf("=");
+		if (separator <= 0) fail(`Expected input=value, got: ${arg}`);
+		supplied[arg.slice(0, separator)] = arg.slice(separator + 1);
+	}
+}
+
+if (planFile !== undefined) {
+	if (supplied.plan !== undefined) fail("Give the plan as --plan-file or as plan=..., not both.");
+	try {
+		supplied.plan = readFileSync(planFile, "utf8");
+	} catch (error) {
+		fail(`Cannot read ${planFile}: ${error instanceof Error ? error.message : String(error)}`);
+	}
+}
+
+const run = await runBundleAsync({
 	distDir: fileURLToPath(new URL("../../dist", import.meta.url)),
 	inputs: runnerInputs(supplied),
 	...(debug ? { runner: { RUNNER_DEBUG: "1" } } : {}),

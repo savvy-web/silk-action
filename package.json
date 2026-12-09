@@ -47,6 +47,8 @@
 	},
 	"devDependencies": {
 		"@effect/vitest": "catalog:effected",
+		"@effected/github": "^0.38.0",
+		"@effected/jwt": "^0.13.0",
 		"@effected/plugin": "catalog:effected:exact",
 		"@effected/yaml": "catalog:effected",
 		"@okfit/plugin": "catalog:okfit",

@@ -1,0 +1,178 @@
+/**
+ * A fake bot: one loopback HTTP server that plays both the runner's OIDC
+ * endpoint and the bot's API, so the action's remote path runs end to end with
+ * real signed tokens.
+ *
+ * Helper code only, never a test.
+ *
+ * @remarks
+ * Three routes on one port:
+ *
+ * - `GET /oidc/token?...&audience=<aud>` is the runner. It requires the
+ *   request token as a bearer and answers `{ "value": "<jwt>" }`, a JWT signed
+ *   for that audience by a `TestIssuer` (`@effected/jwt/testing`) standing in
+ *   for GitHub's issuer: it signs `ActionsOidc.testClaims` with a fresh key
+ *   pair, and serves the issuer's discovery document and JWKS from memory.
+ * - `GET /plans/:id` and `POST /plans/:id/events` are the bot. Each verifies
+ *   the bearer JWT with `ActionsOidc.verify` against that same issuer, with
+ *   `apiUrl` as the audience, over the real `JwksResolver`: a bad signature, a
+ *   wrong audience or a missing token is a 401. Nothing about the verification
+ *   is stubbed; only the network under it is.
+ *
+ * The issuer is `https://token.actions.githubusercontent.com`, the one
+ * `ActionsOidc.verify` accepts, served in memory (the `TestIssuer` never opens
+ * a socket), so nothing here reaches the real GitHub.
+ *
+ * No request body or token is ever printed.
+ */
+
+import { randomBytes, randomUUID } from "node:crypto";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
+import { createServer } from "node:http";
+import { text } from "node:stream/consumers";
+import { ActionsOidc } from "@effected/github";
+import { TestIssuer } from "@effected/jwt/testing";
+import { Effect, Layer, ManagedRuntime } from "effect";
+import { SecureRandom, Signature } from "effect/crypto";
+
+/** A running fake bot. */
+export interface FakeBot {
+	/** The bot's origin, `http://127.0.0.1:<port>`: the action's `api-url` and the token audience. */
+	readonly apiUrl: string;
+	/** `ACTIONS_ID_TOKEN_REQUEST_URL` and `_TOKEN`: pass as the runner's environment. */
+	readonly runnerEnv: Readonly<Record<string, string>>;
+	/** How many tokens the runner endpoint has issued. */
+	readonly tokensMinted: () => number;
+	/** Every authenticated plan request, in arrival order. */
+	readonly planRequests: () => ReadonlyArray<{ readonly planId: string; readonly planVersion: string | undefined }>;
+	/** Every authenticated event request body, parsed, in arrival order. */
+	readonly events: () => ReadonlyArray<unknown>;
+	/** Stops the server and releases the issuer's runtime. */
+	readonly close: () => Promise<void>;
+}
+
+/** Options for {@link startFakeBot}. */
+export interface FakeBotOptions {
+	/** The plans the bot serves, by id. An id not in here is a 404. */
+	readonly plans: Readonly<Record<string, unknown>>;
+	/** Answer the plan route with this status instead (after authenticating). */
+	readonly planStatus?: number;
+	/** Answer the events route with this status instead (after authenticating). */
+	readonly eventStatus?: number;
+}
+
+const CryptoLive = Signature.layerWebCrypto.pipe(Layer.provide(SecureRandom.layerWebCrypto));
+
+const send = (response: ServerResponse, status: number, body?: unknown): void => {
+	if (body === undefined) {
+		response.writeHead(status).end();
+		return;
+	}
+	response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+};
+
+/** The token of an `Authorization: Bearer <token>` header, if it is one. */
+const bearerOf = (request: IncomingMessage): string | undefined => {
+	const header = request.headers.authorization;
+	if (header === undefined) return undefined;
+	const match = /^Bearer (.+)$/i.exec(header);
+	return match?.[1];
+};
+
+/**
+ * Starts the fake bot on a free loopback port.
+ *
+ * @param options - the plans it serves and, optionally, the statuses it answers the bot routes with
+ */
+export const startFakeBot = async (options: FakeBotOptions): Promise<FakeBot> => {
+	const issuer = await Effect.runPromise(
+		TestIssuer.make({ issuer: ActionsOidc.issuer }).pipe(Effect.provide(CryptoLive)),
+	);
+	// One runtime for signing and verifying, so the resolver (and its key cache) is built once.
+	const runtime = ManagedRuntime.make(Layer.merge(CryptoLive, issuer.resolverLayer));
+
+	const requestToken = randomBytes(24).toString("hex");
+	let minted = 0;
+	let apiUrl = "";
+	const planRequests: Array<{ readonly planId: string; readonly planVersion: string | undefined }> = [];
+	const events: Array<unknown> = [];
+
+	/** Whether the request carries a bearer JWT that verifies for this bot's audience. */
+	const authenticated = async (request: IncomingMessage): Promise<boolean> => {
+		const token = bearerOf(request);
+		if (token === undefined) return false;
+		return runtime.runPromise(
+			ActionsOidc.verify(token, { audience: apiUrl }).pipe(
+				Effect.as(true),
+				Effect.catch(() => Effect.succeed(false)),
+			),
+		);
+	};
+
+	const handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
+		const url = new URL(request.url ?? "/", "http://fake-bot.invalid");
+		const method = request.method ?? "GET";
+
+		if (method === "GET" && url.pathname === "/oidc/token") {
+			const audience = url.searchParams.get("audience");
+			if (bearerOf(request) !== requestToken) return send(response, 401, { message: "bad request token" });
+			if (audience === null) return send(response, 400, { message: "no audience" });
+			const value = await runtime.runPromise(
+				issuer.sign({ ...ActionsOidc.testClaims({ aud: audience }), jti: randomUUID() }),
+			);
+			minted += 1;
+			return send(response, 200, { value });
+		}
+
+		const route = /^\/plans\/([^/]+)(\/events)?$/.exec(url.pathname);
+		if (route === null) return send(response, 404);
+		const planId = decodeURIComponent(route[1] ?? "");
+		const isEvents = route[2] !== undefined;
+
+		if (!(await authenticated(request))) return send(response, 401, { message: "unauthorized" });
+
+		if (!isEvents && method === "GET") {
+			const version = request.headers["silk-plan-version"];
+			planRequests.push({ planId, planVersion: Array.isArray(version) ? version.join(",") : version });
+			if (options.planStatus !== undefined) return send(response, options.planStatus);
+			const plan = options.plans[planId];
+			return plan === undefined ? send(response, 404) : send(response, 200, plan);
+		}
+		if (isEvents && method === "POST") {
+			events.push(JSON.parse(await text(request)));
+			return send(response, options.eventStatus ?? 202);
+		}
+		return send(response, 405);
+	};
+
+	const server: Server = createServer((request, response) => {
+		handle(request, response).catch(() => {
+			if (!response.headersSent) send(response, 500);
+			else response.destroy();
+		});
+	});
+	await new Promise<void>((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(0, "127.0.0.1", resolve);
+	});
+	const address = server.address();
+	if (address === null || typeof address === "string") throw new Error("the fake bot has no TCP address");
+	apiUrl = `http://127.0.0.1:${address.port}`;
+
+	return {
+		apiUrl,
+		runnerEnv: {
+			// The kit appends `&audience=`, so the URL must already carry a query string.
+			ACTIONS_ID_TOKEN_REQUEST_URL: `${apiUrl}/oidc/token?api-version=2.0`,
+			ACTIONS_ID_TOKEN_REQUEST_TOKEN: requestToken,
+		},
+		tokensMinted: () => minted,
+		planRequests: () => [...planRequests],
+		events: () => [...events],
+		close: async () => {
+			server.closeAllConnections();
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+			await runtime.dispose();
+		},
+	};
+};
