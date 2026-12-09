@@ -7,9 +7,10 @@ inputs:
   # This file is the single source of truth for input NAMES and DEFAULTS.
   # `src/schema/inputs.ts` mirrors both, and `__test__/unit/schema/inputs.test.ts`
   # asserts the two never drift: it decodes this file (the kit's `ActionManifest`),
-  # records what the code actually reads, compares both against the INPUT_NAMES
-  # tuple, and decodes the runner-shaped environment (every input present, with
-  # its default below or "") to the same values the code's own defaults give.
+  # compares the INPUT_NAMES tuple and the inputs the code actually reads, each
+  # against the declared names, and decodes the runner-shaped environment (every
+  # input present, with its default below or "") to the same values the code's
+  # own defaults give.
   # The one exception is a default that is a workflow expression (`token`): the
   # runner resolves it, so the code cannot mirror it and the test pins its text.
   plan-id:

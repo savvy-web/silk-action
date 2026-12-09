@@ -30,6 +30,8 @@ describe("OUTPUT_NAMES", () => {
 		const diff = ActionManifest.diff(manifest, { outputs: OUTPUT_NAMES });
 		assert.deepStrictEqual(diff.unwrittenOutputs, [], "declared in action.yml, missing from OUTPUT_NAMES");
 		assert.deepStrictEqual(diff.undeclaredOutputs, [], "in OUTPUT_NAMES, not declared in action.yml");
+		// `diff` matches verbatim but de-duplicates, so it cannot see a repeated entry; the exact comparison can.
+		assert.deepStrictEqual([...OUTPUT_NAMES].sort(), Object.keys(manifest.outputs ?? {}).sort());
 		assert.isAbove(OUTPUT_NAMES.length, 0);
 	});
 });

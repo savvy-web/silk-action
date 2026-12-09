@@ -164,18 +164,23 @@ describe("readInputs", () => {
 	);
 });
 
+// A description missing from an input or an output is not checked here: the kit decodes it as optional, but
+// `effected action build` (`pnpm validate`, run by the build and by CI) refuses a manifest without one.
 describe("action.yml mirror", () => {
 	it("INPUT_NAMES matches the inputs action.yml declares", () => {
 		const diff = ActionManifest.diff(manifest, { inputs: INPUT_NAMES });
 		assert.deepStrictEqual(diff.unreadInputs, [], "declared in action.yml, missing from INPUT_NAMES");
 		assert.deepStrictEqual(diff.undeclaredInputs, [], "in INPUT_NAMES, not declared in action.yml");
+		// `diff` matches by runner variable (case-insensitive) and de-duplicates, so it cannot see a repeated or
+		// differently cased entry. The exact comparison can: same names, same spelling, each once.
+		assert.deepStrictEqual([...INPUT_NAMES].sort(), Object.keys(manifest.inputs ?? {}).sort());
 		assert.isAbove(INPUT_NAMES.length, 0);
 	});
 
 	it.effect("readInputs reads exactly the inputs action.yml declares", () =>
 		Effect.gen(function* () {
-			// The runner-shaped environment, journaled. `plan` is supplied so the read succeeds, but a refusal
-			// would not change what was read: every input is looked up before the cross-field checks.
+			// The runner-shaped environment, journaled, with `plan` supplied so the read succeeds: a refusal
+			// would fail this test, which is the right outcome for an environment that is meant to be valid.
 			const recording = ActionInput.recording(runnerInputs({ plan: "{}" }));
 			yield* readInputs.pipe(Effect.provide(recording.layer));
 			// An empty recording reports every declared input unread, so it cannot pass vacuously.

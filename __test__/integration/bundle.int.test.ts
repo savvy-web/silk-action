@@ -879,10 +879,10 @@ describe("dist/ carries no heavy engine", () => {
 	// tier, Sigstore to `@effected/sbom`, octokit to `@effected/github`. Nothing in
 	// either bundle reaches octokit: the kit's `Checkout` is git-only, and the
 	// fake bot's `@effected/github` is a devDependency read
-	// by the tests only. The YAML engine (`@effected/yaml`) parses `action.yml`
-	// for the kit's manifest reader and `Checkout.inputs` no longer carries it
-	// along. `unit/structure.test.ts` separately guards that `src/` itself never
-	// imports `@effected/github` or octokit.
+	// by the tests only. The YAML engine (`@effected/yaml`) is a devDependency
+	// kept only as the positive control for the YAML scan below: nothing in
+	// `src/`, the tests or `lib/` imports it. `unit/structure.test.ts` separately
+	// guards that `src/` itself never imports `@effected/github` or octokit.
 	const engines = ["ajv", "@azure", "sigstore", "octokit"];
 
 	it("scans real bundle content (the control)", () => {
