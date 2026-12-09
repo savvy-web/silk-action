@@ -10,6 +10,8 @@ import {
 	CheckoutAuthError,
 	CheckoutRefNotFoundError,
 	CheckoutResult,
+	ToolInstaller,
+	ToolInstallerError,
 } from "@effected/github-actions";
 import { Cause, Effect, Exit, FileSystem, Layer, Option, Redacted, Schema } from "effect";
 import { PlanSource, PlanSourceError } from "../../src/bot/plan-source.js";
@@ -32,6 +34,8 @@ import {
 	planSourceLayer,
 	reporterRecordingLayer,
 } from "../utils/doubles.js";
+import type { ProvisionCall } from "../utils/runtimes.js";
+import { recordingInstaller, stageRuntime, versionScript } from "../utils/runtimes.js";
 
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 const REF = "refs/pull/128/head";
@@ -47,6 +51,12 @@ const planOf = (
 const withCheckout = { checkout: new PlanCheckout({ ref: REF, sha: SHA }) };
 
 const withSetup = { setup: new PlanSetup({ runtimes: [new SetupRuntime({ name: "node", version: "22.11.0" })] }) };
+
+/** A tool installer whose every install fails the way a download that cannot be fetched does. */
+const failingInstaller = recordingInstaller(
+	[],
+	() => new ToolInstallerError({ reason: "downloadFailed", subject: "node" }),
+);
 
 /** What the kit answers when the checkout lands on the plan's commit. */
 const landed = new CheckoutResult({ ref: REF, commit: SHA, path: ".", repository: { owner: "o", name: "r" } });
@@ -64,6 +74,8 @@ interface Arrangement {
 	/** What the plan source answers with. */
 	readonly plan: Plan | PlanSourceError;
 	readonly checkout?: ReturnType<typeof Checkout.recording>;
+	/** The tool installer; the kit's double, which dies on any call, unless a test stages a runtime. */
+	readonly installer?: Layer.Layer<ToolInstaller>;
 	/** Called inside the plan source's `resolve`, with the outputs recorded up to that moment. */
 	readonly onResolve?: (outputs: ActionOutputsRecording) => void;
 }
@@ -126,11 +138,12 @@ const runProgram = (arrangement: Arrangement) =>
 					}),
 				).pipe(Layer.provide(inner));
 			const program = makeProgram(
-				(): Layer.Layer<PlanSource | Reporter | Checkout> =>
+				(): Layer.Layer<PlanSource | Reporter | Checkout | ToolInstaller> =>
 					Layer.mergeAll(
 						observed(planSourceLayer(arrangement.plan)),
 						reported(reporterRecordingLayer(events)),
 						checkout.layer,
+						arrangement.installer ?? ToolInstaller.layerTest(),
 					),
 			);
 			const exit = yield* Effect.exit(
@@ -190,6 +203,37 @@ const failureOf = (exit: Exit.Exit<unknown, unknown>): unknown => {
 };
 
 const isDebugInputs = (line: LogLine) => line.level === "Debug" && line.message.startsWith("Decoded inputs:");
+
+/**
+ * A run whose setup installs `node` from a runtime staged on disk (a script
+ * that prints `v22.11.0`), with the temp files a command can write to for the
+ * test to read back.
+ */
+const runStaged = (build: (paths: { readonly pathFile: string; readonly versionFile: string }) => Plan) =>
+	Effect.scoped(
+		Effect.gen(function* () {
+			const fs = yield* FileSystem.FileSystem;
+			const staged = yield* stageRuntime("node", versionScript("node", "22.11.0"));
+			const out = yield* fs.makeTempDirectoryScoped({ prefix: "silk-program-out-" });
+			const paths = { pathFile: `${out}/path`, versionFile: `${out}/version` };
+			const calls: Array<ProvisionCall> = [];
+			const run = yield* runProgram({
+				plan: build(paths),
+				installer: recordingInstaller(calls, () => staged),
+			});
+			const read = (file: string) => fs.readFileString(file).pipe(Effect.orElseSucceed(() => undefined));
+			return { ...run, staged, calls, path: yield* read(paths.pathFile), version: yield* read(paths.versionFile) };
+		}),
+	).pipe(Effect.provide(NodeServices.layer));
+
+const SETUP_NODE = new PlanSetup({ runtimes: [new SetupRuntime({ name: "node", version: "22.11.0" })] });
+
+/** The one operation of a staged run: records the `PATH` it ran with and what `node --version` says. */
+const recordingPlan = (paths: { readonly pathFile: string; readonly versionFile: string }, extra = {}) =>
+	planOf([op("a", `printf '%s' "$PATH" > '${paths.pathFile}' && node --version > '${paths.versionFile}'`)], {
+		setup: SETUP_NODE,
+		...extra,
+	});
 
 describe("program", () => {
 	it.live("writes the baseline before any work, then the final result", () =>
@@ -677,10 +721,12 @@ describe("program", () => {
 			Effect.gen(function* () {
 				const { exit, outputs, events, checkout, groups, lines } = yield* runProgram({
 					plan: planOf([op("a", "true"), op("b", "true")], { ...withCheckout, ...withSetup }),
+					installer: failingInstaller,
 				});
 				const error = failureOf(exit);
 				assert.instanceOf(error, SetupStepError);
 				assert.strictEqual(error instanceof SetupStepError ? error.cause.component : "", "runtimes");
+				assert.include(error instanceof SetupStepError ? error.message : "", "downloadFailed");
 				assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "checkout:success", "setup:failure"]);
 				// The checkout ran, then the setup opened its group; no operation did.
 				assert.strictEqual(checkout.checkouts().length, 1);
@@ -715,7 +761,10 @@ describe("program", () => {
 
 		it.live("a plan with setup and no checkout fails the setup phase after the plan", () =>
 			Effect.gen(function* () {
-				const { exit, outputs, checkout } = yield* runProgram({ plan: planOf([op("a", "true")], withSetup) });
+				const { exit, outputs, checkout } = yield* runProgram({
+					plan: planOf([op("a", "true")], withSetup),
+					installer: failingInstaller,
+				});
 				assert.instanceOf(failureOf(exit), SetupStepError);
 				assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "setup:failure"]);
 				assert.strictEqual(checkout.checkouts().length, 0);
@@ -729,6 +778,97 @@ describe("program", () => {
 				]);
 			}),
 		);
+
+		describe("after a setup that succeeds", () => {
+			it.live("the phases are plan, checkout, setup and operations, and the operations run", () =>
+				Effect.gen(function* () {
+					const { exit, outputs, groups, phases, lines, checkout, calls } = yield* runStaged((paths) =>
+						recordingPlan(paths, withCheckout),
+					);
+					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+					assert.deepStrictEqual(phaseSummary(outputs), [
+						"plan:success",
+						"checkout:success",
+						"setup:success",
+						"operations:success",
+					]);
+					assert.strictEqual(conclusionOutput(outputs), "success");
+					assert.strictEqual(checkout.checkouts().length, 1);
+					assert.deepStrictEqual(groups.slice(0, 3), ["Plan", "Checkout", "Setup"]);
+					assert.deepStrictEqual(phases, ["Operations"]);
+					assert.deepStrictEqual(
+						calls.map((call) => call.tool),
+						["node"],
+					);
+					assert.isTrue(lines.some((line) => line.level === "Info" && line.message === "Set up node 22.11.0"));
+					assert.deepStrictEqual(
+						resultPayload(outputs).operations.map((entry) => `${entry.id}:${entry.conclusion}`),
+						["a:success"],
+					);
+				}),
+			);
+
+			it.live("the final result lists the runtime that was set up, and the bot is told the same", () =>
+				Effect.gen(function* () {
+					const { outputs, events } = yield* runStaged((paths) => recordingPlan(paths));
+					const expected = { runtimes: [{ name: "node", version: "22.11.0" }] } as const;
+					assert.deepStrictEqual(resultPayload(outputs).setup, expected);
+					const finished = events.find((event) => event.type === "run-finished");
+					assert.isDefined(finished);
+					if (finished?.type === "run-finished") {
+						assert.deepStrictEqual(finished.result.setup, expected);
+					}
+				}),
+			);
+
+			it.live("an interim result follows the setup phase: it says failure, and already carries setup", () =>
+				Effect.gen(function* () {
+					const { outputs } = yield* runStaged((paths) => recordingPlan(paths, withCheckout));
+					// The baseline, then one per phase but the last (plan, checkout, setup), then the final.
+					assert.strictEqual(outputs.sets.filter((entry) => entry.name === "result").length, 5);
+					const afterCheckout = resultPayload(outputs, 2);
+					const afterSetup = resultPayload(outputs, 3);
+					assert.strictEqual(afterSetup.conclusion, "failure");
+					assert.deepStrictEqual(
+						afterSetup.phases.map((phase) => `${phase.name}:${phase.conclusion}`),
+						["plan:success", "checkout:success", "setup:success"],
+					);
+					assert.deepStrictEqual(afterSetup.setup, { runtimes: [{ name: "node", version: "22.11.0" }] });
+					assert.deepStrictEqual(afterSetup.checkout, { ref: REF, sha: SHA });
+					// Control: the result before it has no setup, so the interim is what carries it.
+					assert.isFalse("setup" in afterCheckout);
+					assert.strictEqual(resultPayload(outputs).conclusion, "success");
+				}),
+			);
+
+			it.live("the operations get the runtime's directory first on PATH", () =>
+				Effect.gen(function* () {
+					const { exit, staged, path } = yield* runStaged((paths) => recordingPlan(paths));
+					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+					assert.isDefined(path);
+					assert.strictEqual(path?.split(":")[0], staged.binDir);
+					// The rest of PATH is the runner's own, after it.
+					assert.include(path ?? "", process.env.PATH ?? "/usr/bin");
+				}),
+			);
+
+			it.live("an operation running node gets the installed runtime, not the machine's", () =>
+				Effect.gen(function* () {
+					const { version } = yield* runStaged((paths) => recordingPlan(paths));
+					assert.strictEqual(version, "v22.11.0\n");
+				}),
+			);
+
+			it.live("a plan without a setup puts nothing in front of PATH", () =>
+				Effect.gen(function* () {
+					const { path, outputs } = yield* runStaged((paths) =>
+						planOf([op("a", `printf '%s' "$PATH" > '${paths.pathFile}'`)]),
+					);
+					assert.strictEqual(path, process.env.PATH ?? "/usr/bin:/bin");
+					assert.isFalse("setup" in resultPayload(outputs));
+				}),
+			);
+		});
 
 		it.live("an unsupported RUNNER_ARCH fails the setup phase and names the value", () =>
 			Effect.gen(function* () {

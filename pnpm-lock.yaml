@@ -294,6 +294,9 @@ importers:
       '@effected/github-actions':
         specifier: file:../../spencerbeggs/effected/packages/github-actions/dist/prod/npm/pkg
         version: file:../../spencerbeggs/effected/packages/github-actions/dist/prod/npm/pkg(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(@effected/jsonc@0.27.0(effect@4.2.1))(@effected/toml@0.24.0(effect@4.2.1))(effect@4.2.1)(supports-color@8.1.1)
+      '@effected/runtimes':
+        specifier: file:../../spencerbeggs/effected/packages/runtimes/dist/prod/npm/pkg
+        version: file:../../spencerbeggs/effected/packages/runtimes/dist/prod/npm/pkg(effect@4.2.1)
       '@effected/schemastore':
         specifier: catalog:effected
         version: 0.37.4(effect@4.2.1)
@@ -858,6 +861,12 @@ packages:
     peerDependencies:
       '@effected/npm': ^0.38.1
       '@effected/semver': ^0.26.0
+      effect: ~4.2.0
+
+  '@effected/runtimes@file:../../spencerbeggs/effected/packages/runtimes/dist/prod/npm/pkg':
+    resolution: {directory: ../../spencerbeggs/effected/packages/runtimes/dist/prod/npm/pkg, type: directory}
+    engines: {node: '>=24.11.0'}
+    peerDependencies:
       effect: ~4.2.0
 
   '@effected/sbom@0.23.0':
@@ -3834,6 +3843,12 @@ snapshots:
       '@effected/semver': 0.26.0(effect@4.2.1)
       '@effected/walker': 0.37.0(@effected/glob@0.26.0(effect@4.2.1))(effect@4.2.1)
       '@effected/yaml': 0.34.0(effect@4.2.1)
+      effect: 4.2.1
+
+  '@effected/runtimes@file:../../spencerbeggs/effected/packages/runtimes/dist/prod/npm/pkg(effect@4.2.1)':
+    dependencies:
+      '@effected/crypto': 0.9.0(effect@4.2.1)
+      '@effected/semver': 0.26.0(effect@4.2.1)
       effect: 4.2.1
 
   '@effected/sbom@0.23.0(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(effect@4.2.1)(supports-color@8.1.1)':

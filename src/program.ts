@@ -22,6 +22,7 @@ import type {
 	ActionServices,
 	ActionStateError,
 	Checkout,
+	ToolInstaller,
 } from "@effected/github-actions";
 import { ActionEnvironment, ActionLogger, ActionState } from "@effected/github-actions";
 import type { Config, FileSystem, Layer, Path } from "effect";
@@ -133,7 +134,7 @@ const runPhases = (
 	| SetupStepError
 	| UnsupportedRunnerError
 	| RunFailedError,
-	RuntimeServices | PlanSource | Reporter | Checkout
+	RuntimeServices | PlanSource | Reporter | Checkout | ToolInstaller
 > =>
 	Effect.gen(function* () {
 		const logger = yield* ActionLogger;
@@ -271,9 +272,6 @@ const runPhases = (
 					const error = attempt.outcome.failure;
 					return stop({ ...from, setup: error.report }, attempt.phase("failure"), error);
 				}
-				// UNTESTED in this build: the runtimes stub always fails, so nothing reaches here. The task
-				// that replaces the stub must test this success path: the interim result after setup, `setup`
-				// in the final result, and `pathPrepends` reaching the operations (`setUp.success` below).
 				const { report: finished, pathPrepends } = attempt.outcome.success;
 				const next: RunState = { ...withPhase(from, attempt.phase("success")), setup: finished };
 				yield* interim(next);
@@ -334,7 +332,7 @@ const runPhases = (
  * to `Debug` under `RUNNER_DEBUG=1`.
  */
 export const makeProgram = <R>(
-	layerFor: (plan: PlanInput) => Layer.Layer<PlanSource | Reporter | Checkout, never, R>,
+	layerFor: (plan: PlanInput) => Layer.Layer<PlanSource | Reporter | Checkout | ToolInstaller, never, R>,
 ): Effect.Effect<void, ProgramError, RuntimeServices | R> =>
 	Effect.gen(function* () {
 		yield* emitOutputs(emptyResult);

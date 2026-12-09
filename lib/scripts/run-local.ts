@@ -15,7 +15,11 @@
  *
  * The plan's commands run for real, in an empty temp workspace, on this
  * machine. There is no bot: an inline plan fetches nothing and reports
- * nothing. With no plan at all the action fails the way it does on a runner
+ * nothing. A plan with `setup` is the exception: its runtimes are downloaded
+ * (from nodejs.org, GitHub releases) into an empty tool cache the run owns and
+ * removes, for THIS machine's platform and architecture (`RUNNER_OS` and
+ * `RUNNER_ARCH` are taken from it, so the runtime that comes down is one this
+ * machine can run), and the script says so before it starts. With no plan at all the action fails the way it does on a runner
  * (`Set one of plan-id and plan.`); the script adds no check of its own.
  *
  * Run `pnpm build` first — this runs whatever `dist/` holds.
@@ -101,13 +105,43 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
 	});
 }
 
+/** Whether the plan the run will be given names a `setup` section. A plan that is not JSON has none to name. */
+const planHasSetup = (plan: string | undefined): boolean => {
+	if (plan === undefined) return false;
+	try {
+		const parsed: unknown = JSON.parse(plan);
+		return typeof parsed === "object" && parsed !== null && "setup" in parsed;
+	} catch {
+		return false;
+	}
+};
+
+/** The runner's own names for this machine's `process.platform` and `process.arch`. */
+const RUNNER_OS: Readonly<Record<string, string>> = { darwin: "macOS", linux: "Linux", win32: "Windows" };
+const RUNNER_ARCH: Readonly<Record<string, string>> = { x64: "X64", arm64: "ARM64", ia32: "X86", arm: "ARM" };
+
+// A plan with `setup` is installed for this machine, not for the harness's default of Linux X64: a Linux
+// runtime fetched on a Mac would install and then fail its own version check. A machine the action does
+// not support is passed through as it is, so the setup phase refuses it by name.
+const hostRunner: Record<string, string> = planHasSetup(supplied.plan)
+	? {
+			RUNNER_OS: RUNNER_OS[process.platform] ?? process.platform,
+			RUNNER_ARCH: RUNNER_ARCH[process.arch] ?? process.arch,
+		}
+	: {};
+if (planHasSetup(supplied.plan)) {
+	console.log(
+		`The plan has a setup section: its runtimes are downloaded for ${hostRunner.RUNNER_OS} ${hostRunner.RUNNER_ARCH}, into a temporary tool cache that is removed afterwards.`,
+	);
+}
+
 /** As long as a job on a GitHub-hosted runner may run. */
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
 
 const run = await runBundleAsync({
 	distDir: fileURLToPath(new URL("../../dist", import.meta.url)),
 	inputs: runnerInputs(supplied),
-	...(debug ? { runner: { RUNNER_DEBUG: "1" } } : {}),
+	runner: { ...hostRunner, ...(debug ? { RUNNER_DEBUG: "1" } : {}) },
 	phaseTimeoutMs: SIX_HOURS_MS,
 	echo: true,
 	onPhase: (phase) => console.log(`\n=== ${phase} ===`),

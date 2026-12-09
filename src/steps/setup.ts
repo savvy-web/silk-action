@@ -11,11 +11,13 @@
  * The action owns the order: runtimes, then the package manager, then the
  * install. The plan never states it. A part the plan leaves out is not set up.
  *
- * In this build the runtimes component is a stub that fails ({@link installRuntimes}):
- * it is the only placeholder. A plan that names `setup` always names a runtime
- * (the contract refuses a package manager without one, and an install without a
- * package manager), so the stub fails before any later component could be reached
- * and none of them is written yet.
+ * The runtimes component installs each runtime in plan order through
+ * `installRuntime` (`setup/runtimes.ts`): the tool cache first, a download on a
+ * miss, and a check that the binary reports the version asked for. The package
+ * manager is the one placeholder left ({@link runSetup}): a plan that names one
+ * installs its runtimes and then fails the phase. A plan that names an install
+ * always names a package manager (the contract refuses one without), so that
+ * one failure covers the install too.
  *
  * A failure message is fixed text and the names and versions the plan gave; a
  * host failure also carries the runner's own `RUNNER_OS` or `RUNNER_ARCH` text,
@@ -25,13 +27,17 @@
  * @module steps/setup
  */
 
+import type { ToolInstaller } from "@effected/github-actions";
 import { ActionEnvironment } from "@effected/github-actions";
 import { Data, Effect, Result } from "effect";
+import type { ChildProcessSpawner } from "effect/process";
 import type { RunResult } from "../contract/result.js";
-import type { PlanSetup, SetupRuntime } from "../contract/setup.js";
+import type { PlanSetup } from "../contract/setup.js";
 import { SetupError } from "../setup/error.js";
 import type { Host } from "../setup/host.js";
 import { hostOf } from "../setup/host.js";
+import type { InstalledRuntime } from "../setup/runtimes.js";
+import { installRuntime } from "../setup/runtimes.js";
 
 /** What the setup phase finished: the report the result carries. */
 type SetupReport = NonNullable<RunResult["setup"]>;
@@ -95,31 +101,6 @@ export const detectHost = (os: string): Effect.Effect<Host, SetupStepError, Acti
 		});
 	});
 
-/** A runtime that was installed, and where its executables are. */
-interface InstalledRuntime {
-	readonly name: SetupRuntime["name"];
-	readonly version: string;
-	/** The directory whose executables belong on `PATH`. */
-	readonly directory: string;
-}
-
-/**
- * PLACEHOLDER: installs the plan's runtimes. This build cannot, so it always
- * fails.
- *
- * @remarks
- * The one stub in this step. The next task replaces it with the real
- * component, which answers the runtimes it installed, in plan order. Nothing
- * after this call has run in a test: the success path of `runSetup` and of the
- * program's setup phase (the report, `pathPrepends`, the interim result) is
- * unexercised until that task tests it.
- */
-const installRuntimes = (
-	_runtimes: ReadonlyArray<SetupRuntime>,
-	_context: SetupContext,
-): Effect.Effect<ReadonlyArray<InstalledRuntime>, SetupError> =>
-	Effect.fail(new SetupError({ component: "runtimes", message: "this build cannot install runtimes yet" }));
-
 /**
  * The directories that go in front of a command's `PATH`: the package
  * manager's first, then each runtime's in the order given.
@@ -136,21 +117,52 @@ export const pathPrependsOf = (directories: {
 	...directories.runtimes,
 ];
 
+/** The report of the runtimes that finished. */
+const reportOf = (installed: ReadonlyArray<InstalledRuntime>): SetupReport => ({
+	runtimes: installed.map(({ name, version }) => ({ name, version })),
+});
+
 /**
  * Sets up what the plan's `setup` section names, in the action's own order,
  * and answers the report and the `PATH` directories.
  *
  * @remarks
  * A component that fails ends the phase with a {@link SetupStepError} whose
- * `report` is what finished before it.
+ * `report` is what finished before it. The runtimes install one at a time, in
+ * plan order, each probed with `context.environment` (the action's, with its
+ * inputs, state and credentials removed).
+ *
+ * PLACEHOLDER: a plan that names a package manager is not supported by this
+ * build yet. Its runtimes are installed first, then the phase fails with
+ * `component: "packageManager"` and a report that lists them. The task that
+ * adds the package manager replaces this one failure.
  */
-export const runSetup = (setup: PlanSetup, context: SetupContext): Effect.Effect<SetupOutcome, SetupStepError> =>
+export const runSetup = (
+	setup: PlanSetup,
+	context: SetupContext,
+): Effect.Effect<SetupOutcome, SetupStepError, ToolInstaller | ChildProcessSpawner.ChildProcessSpawner> =>
 	Effect.gen(function* () {
-		const runtimes = yield* installRuntimes(setup.runtimes ?? [], context).pipe(
-			Effect.mapError((cause) => new SetupStepError({ cause, report: NOTHING_FINISHED })),
-		);
+		const installed: Array<InstalledRuntime> = [];
+		for (const runtime of setup.runtimes ?? []) {
+			installed.push(
+				yield* installRuntime(runtime, context.host, context.environment).pipe(
+					Effect.mapError((cause) => new SetupStepError({ cause, report: reportOf(installed) })),
+				),
+			);
+		}
+		if (setup.packageManager !== undefined) {
+			return yield* Effect.fail(
+				new SetupStepError({
+					cause: new SetupError({
+						component: "packageManager",
+						message: "this build cannot install a package manager yet",
+					}),
+					report: reportOf(installed),
+				}),
+			);
+		}
 		return {
-			report: { runtimes: runtimes.map(({ name, version }) => ({ name, version })) },
-			pathPrepends: pathPrependsOf({ runtimes: runtimes.map(({ directory }) => directory) }),
+			report: reportOf(installed),
+			pathPrepends: pathPrependsOf({ runtimes: installed.map(({ binDir }) => binDir) }),
 		};
 	});

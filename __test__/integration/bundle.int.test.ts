@@ -219,32 +219,109 @@ describe("dist/ run as the runner runs it", () => {
 		await resultOf(run, "all succeed");
 	}, 30_000);
 
-	it("inline plan: a setup section fails the setup phase and skips every operation", async () => {
-		const plan = {
-			...planOf([
+	describe("a plan with setup", () => {
+		// The harness gives every run an empty tool cache of its own, so a runtime the plan names that the
+		// seed does not hold would be downloaded for real. Every run below seeds it, or fails before any request.
+
+		/** A runtime that answers `--version` as it should and says so when it is run for anything else. */
+		const fakeNode = (version: string) =>
+			`#!/bin/sh\nif [ "$1" = "--version" ]; then printf 'v${version}\\n'; else printf 'FAKE-NODE-RAN\\n'; fi\n`;
+
+		const seeded = [{ tool: "node", version: "22.11.0", files: { "bin/node": fakeNode("22.11.0") } }] as const;
+
+		const withSetup = (setup: unknown, operations: ReadonlyArray<Op>) => ({ ...planOf(operations), setup });
+
+		const phasesOf = (result: Record<string, unknown>) =>
+			(result.phases as ReadonlyArray<{ name: string; conclusion: string }>).map(
+				({ name, conclusion }) => `${name}:${conclusion}`,
+			);
+
+		it("installs a runtime from the tool cache, and the operations run with it in front of PATH", async () => {
+			const plan = withSetup({ runtimes: [{ name: "node", version: "22.11.0" }] }, [
+				{ id: "version", command: "node --version" },
+				{ id: "other", command: "node -e 1" },
+			]);
+			const run = await runBundleAsync({
+				distDir,
+				inputs: runnerInputs({ plan: JSON.stringify(plan) }),
+				toolCache: seeded,
+			});
+			assert.strictEqual(run.main.status, 0, run.main.stdout + run.main.stderr);
+			assert.strictEqual(run.main.outputs.conclusion, "success");
+			const result = await resultOf(run, "setup from the cache");
+			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:success", "operations:success"]);
+			assert.deepStrictEqual(result.setup, { runtimes: [{ name: "node", version: "22.11.0" }] });
+			// The seeded runtime ran: it answered `--version`, and the second command got its other answer.
+			// A downloaded real node would have printed no such text.
+			assert.include(linesOf(run.main.stdout), "v22.11.0");
+			assert.include(linesOf(run.main.stdout), "FAKE-NODE-RAN");
+			assert.include(run.main.stdout, "Set up node 22.11.0");
+			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+		}, 30_000);
+
+		it("a runtime that reports another version fails the setup phase and skips every operation", async () => {
+			const lying = [{ tool: "node", version: "22.11.0", files: { "bin/node": fakeNode("22.10.0") } }];
+			const plan = withSetup({ runtimes: [{ name: "node", version: "22.11.0" }] }, [
 				{ id: "one", command: "echo one" },
 				{ id: "two", command: "true" },
-			]),
-			setup: { runtimes: [{ name: "node", version: "22.11.0" }] },
-		};
-		const run = await runBundleAsync({ distDir, inputs: runnerInputs({ plan: JSON.stringify(plan) }) });
-		assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
-		assert.strictEqual(run.main.outputs.conclusion, "failure");
-		const result = await resultOf(run, "setup stub");
-		const phases = result.phases as ReadonlyArray<{ name: string; conclusion: string }>;
-		assert.deepStrictEqual(
-			phases.map(({ name, conclusion }) => `${name}:${conclusion}`),
-			["plan:success", "setup:failure"],
-		);
-		assert.deepStrictEqual(result.setup, { runtimes: [] });
-		const operations = result.operations as ReadonlyArray<{ id: string; conclusion: string }>;
-		assert.deepStrictEqual(
-			operations.map(({ id, conclusion }) => `${id}:${conclusion}`),
-			["one:skipped", "two:skipped"],
-		);
-		assert.notInclude(run.main.stdout, "$ echo one");
-		assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
-	}, 30_000);
+			]);
+			const run = await runBundleAsync({
+				distDir,
+				inputs: runnerInputs({ plan: JSON.stringify(plan) }),
+				toolCache: lying,
+			});
+			assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
+			assert.strictEqual(run.main.outputs.conclusion, "failure");
+			const result = await resultOf(run, "setup, wrong version");
+			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:failure"]);
+			assert.deepStrictEqual(result.setup, { runtimes: [] });
+			assert.deepStrictEqual(
+				(result.operations as ReadonlyArray<{ id: string; conclusion: string }>).map(
+					({ id, conclusion }) => `${id}:${conclusion}`,
+				),
+				["one:skipped", "two:skipped"],
+			);
+			assert.include(run.main.stdout + run.main.stderr, "22.10.0");
+			assert.notInclude(run.main.stdout, "$ echo one");
+			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+		}, 30_000);
+
+		it("a version below the kit's minimum fails the setup phase before any request, with the result published", async () => {
+			const plan = withSetup({ runtimes: [{ name: "node", version: "15.0.0" }] }, [{ id: "one", command: "echo one" }]);
+			// Nothing seeded: the only thing that stands between this plan and a download is the version check.
+			const run = await runBundleAsync({ distDir, inputs: runnerInputs({ plan: JSON.stringify(plan) }) });
+			assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
+			assert.strictEqual(run.main.outputs.conclusion, "failure");
+			const result = await resultOf(run, "setup, unsupported version");
+			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:failure"]);
+			assert.deepStrictEqual(result.setup, { runtimes: [] });
+			// The failure is the version's, not a download's: no request was made to fail.
+			const output = run.main.stdout + run.main.stderr;
+			assert.include(output, "the version is not supported");
+			assert.notInclude(output, "installer failed");
+			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+		}, 30_000);
+
+		it("a package manager installs the runtimes, then fails the setup phase with them in the result", async () => {
+			const plan = withSetup(
+				{
+					runtimes: [{ name: "node", version: "22.11.0" }],
+					packageManager: { name: "npm", version: "11.0.0" },
+				},
+				[{ id: "one", command: "echo one" }],
+			);
+			const run = await runBundleAsync({
+				distDir,
+				inputs: runnerInputs({ plan: JSON.stringify(plan) }),
+				toolCache: seeded,
+			});
+			assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
+			const result = await resultOf(run, "setup, package manager");
+			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:failure"]);
+			assert.deepStrictEqual(result.setup, { runtimes: [{ name: "node", version: "22.11.0" }] });
+			assert.include(run.main.stdout + run.main.stderr, "this build cannot install a package manager yet");
+		}, 30_000);
+	});
 
 	it("inline plan: needs no OIDC environment", async () => {
 		const run = await runInline([{ id: "hello", command: "echo hello" }]);
@@ -942,6 +1019,17 @@ describe("dist/ carries no heavy engine", () => {
 			for (const { file, source } of bundles) {
 				assert.notInclude(source.toLowerCase(), needle, `${needle} reached dist/${file}`);
 			}
+		});
+	}
+
+	// The setup phase's tool installer and the runtime distribution tables are `main`'s alone: `post`
+	// reads the saved start time and prints a line, so nothing of them may reach it. `provisionArchive`
+	// and `UnsupportedHostError` survive minification as strings; the control is `main.js`, which holds them.
+	for (const needle of ["provisionArchive", "UnsupportedHostError"]) {
+		it(`carries ${needle} in main.js and not in post.js`, () => {
+			const [main, post] = bundles;
+			assert.include(main?.source, needle, `the needle is not in main.js, so its absence from post.js proves nothing`);
+			assert.notInclude(post?.source, needle, `${needle} reached dist/post.js`);
 		});
 	}
 

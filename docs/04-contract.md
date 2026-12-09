@@ -98,7 +98,7 @@ A plan that does not decode fails the job. The message names where it failed, as
 
 ## Setup
 
-Status: a plan with `setup` fails in the setup phase, because this build cannot install runtimes yet. The setup phase, its failure rows and the `PATH` a command sees are in place; the components are not.
+Status: this build installs a plan's `runtimes`. It cannot install a package manager yet, so a plan with a `packageManager` (and so an `install` and a `cache`) installs its runtimes and then fails in the setup phase with "this build cannot install a package manager yet". The runtimes are put on a command's `PATH`. Setup does not write `GITHUB_PATH`, so a later step of the workflow does not see them.
 
 `setup` says what to set up before the operations run. A part left out of it means "do not set that up". There is no detection and no `auto`: every version comes from the plan and is exact. A range, a partial version, a build suffix, a tag such as `latest` and the word `auto` are all refused.
 
@@ -141,9 +141,25 @@ It first reads `RUNNER_ARCH`, with the `RUNNER_OS` it already read, and settles 
 | Failure | Phase | Result | Job |
 | --- | --- | --- | --- |
 | `RUNNER_ARCH` unreadable, or an OS or architecture other than the four above | `setup: failure` | `setup` is `{ "runtimes": [] }`, every operation is `skipped` | fails with a message naming the value it could not use, or the variable it could not read |
-| A component cannot finish (in this build the runtimes component always fails: "this build cannot install runtimes yet") | `setup: failure` | `setup` holds what finished before it, every operation is `skipped` | fails with the component's message |
+| A runtime has no archive for the version or the host (a version below the minimum, a pre-release the publisher does not carry, a version that is not a valid semantic version, a host with no build at that version) | `setup: failure` | `setup` holds the runtimes that finished before it, every operation is `skipped` | fails before anything is downloaded, with a message that names the runtime, the version and the host, and says whether the version or the host is the problem |
+| The download, the extraction or the write to the tool cache fails | `setup: failure` | as above | fails with a message that names the runtime, the version, the host and the installer's reason: `downloadFailed`, `extractFailed`, `cacheFailed`, `integrityMismatch` or `layoutUnexpected` |
+| The installed binary does not report the version asked for: it cannot be run, exits non-zero, is stopped by a signal, does not answer in 30 seconds, prints more than 1 KiB, prints something that is not the version in the shape its runtime prints, or prints another version | `setup: failure` | as above | fails with a message that says which. It names the version it reported only when that is an exact version, and otherwise says the reported version could not be read |
+| The plan names a `packageManager` (this build cannot install one) | `setup: failure` | `setup` lists every runtime, which finished first | fails with "this build cannot install a package manager yet" |
 
-A setup failure is the checkout's: the result is published before the job fails, and `run-finished` is sent. A message is fixed text and the names and versions the plan gave. A host failure also carries the runner's own `RUNNER_OS` or `RUNNER_ARCH` text, or the name of the variable it could not read. A message never carries a download body or a command's output. After a successful setup the action publishes an interim result, as after every phase that is not the last.
+A setup failure is the checkout's: the result is published before the job fails, and `run-finished` is sent. A message is fixed text and the names and versions the plan gave. A host failure also carries the runner's own `RUNNER_OS` or `RUNNER_ARCH` text, or the name of the variable it could not read. A message never carries a download body, a URL, an installer's own detail or a command's output. After a successful setup the action publishes an interim result, as after every phase that is not the last.
+
+### Installing a runtime
+
+The runtimes are installed one at a time, in plan order, and the first failure ends the phase. Each one goes through the same steps:
+
+1. The action works out where the runtime comes from, from its name, its exact version and the host. Node comes from `nodejs.org/dist` (a `.tar.gz`), Bun and Deno from their GitHub releases (a `.zip`). The kit's `@effected/runtimes/distribution` holds the table. Node is covered from `16.0.0`, Bun and Deno from `1.0.0`. A pre-release is refused, except the alpha builds of Node that `nodejs.org/dist` publishes. On macOS x64, Node is covered up to the `26.x` releases.
+2. The runner's tool cache comes first. It is the directory `RUNNER_TOOL_CACHE` names, laid out as `<runtime>/<version>/<arch>`, which is the layout the runner image and `setup-node` write, so a runtime that is already on the runner is a hit. A hit counts only when the runtime's executable is a regular file inside that entry. An entry without it is treated as a miss and installed again.
+3. On a miss the archive is downloaded and unpacked with the runner's `tar` (Node) or `unzip` (Bun and Deno) into a staging directory under the tool cache, and moved into place once the executable is there. A failed or cancelled install leaves no cache entry.
+4. The action runs the executable by its absolute path with `--version`, in an environment with the action's inputs, saved state and credentials removed, and compares the answer with the version the plan asked for. `node` prints `v<version>`, `bun` prints `<version>` and `deno` prints `deno <version> (...)` on its first line. The action reads at most 1 KiB, waits at most 30 seconds, and stops the process if it has not finished by then. Whatever the cache or the network handed over, a binary that does not say it is that version is not put on `PATH`.
+
+The directories go on a command's `PATH` in plan order, so the first runtime's directory is first.
+
+Runtime downloads are not checksum-verified in this build. The version a binary reports is the only check on what came down, and it is not a defence against a hostile download. A later plan version may carry a checksum.
 
 ## Cache
 
@@ -237,7 +253,7 @@ The same document is the `result` output, the `result` field of the `run-finishe
 | `conclusion` | `success` only when every phase and every operation succeeded; otherwise `failure`. |
 | `phases` | The phases that ran, in order: `plan`, `checkout` (only when the plan has one), `setup` (only when the plan has one) and `operations`. A run that stops early lists only the phases that ran, with the failed one last. Each has a `name`, a `conclusion` (`success` or `failure`) and a `durationMs`. |
 | `checkout` | The `ref` and `sha` the checkout landed on. Absent when the plan has no checkout or the checkout did not happen. |
-| `setup` | Optional. Absent when the plan named no setup, and when the run stopped before the setup phase (a refused runner or a failed checkout). What the setup phase finished, by name and exact version only: `runtimes` (a list of `name` and `version`), `packageManager` (`name`, `version`, and `integrity` when the plan named one) and `install` (`mode`, `ignoreScripts` and `cache`, one of `exact`, `partial`, `miss` or `off`). After a failed setup it holds what finished. Every string in it is a closed set or one of the plan's own patterns, so it cannot carry free text. This build writes only `runtimes`, and only an empty list, because it cannot install one yet. |
+| `setup` | Optional. Absent when the plan named no setup, and when the run stopped before the setup phase (a refused runner or a failed checkout). What the setup phase finished, by name and exact version only: `runtimes` (a list of `name` and `version`), `packageManager` (`name`, `version`, and `integrity` when the plan named one) and `install` (`mode`, `ignoreScripts` and `cache`, one of `exact`, `partial`, `miss` or `off`). After a failed setup it holds what finished. Every string in it is a closed set or one of the plan's own patterns, so it cannot carry free text. This build writes only `runtimes`: the ones that finished, in plan order. |
 | `operations` | One entry per operation, in plan order: `id`, `conclusion`, `exitCode` (optional) and `durationMs`. |
 
 An operation's `conclusion` is `success`, `failure`, `timed_out` or `skipped`. `exitCode` is absent when there is none: the operation was skipped, was killed by a signal or on a timeout, or could not start.

@@ -14,10 +14,14 @@
  * - Fresh, empty `GITHUB_OUTPUT` / `GITHUB_STATE` / `GITHUB_STEP_SUMMARY` /
  *   `GITHUB_ENV` / `GITHUB_PATH` files per phase, in a temp directory
  *   removed afterwards (on every path, including a failing test).
- * - Its own empty `GITHUB_WORKSPACE` and `RUNNER_TEMP` under that directory,
- *   `RUNNER_OS=Linux` and `RUNNER_ARCH=X64`, the context variables the action
- *   reads (`runnerContext`): a plan's commands run in the workspace and keep
- *   their runner files under the runner temp.
+ * - Its own empty `GITHUB_WORKSPACE`, `RUNNER_TEMP` and `RUNNER_TOOL_CACHE`
+ *   under that directory, `RUNNER_OS=Linux` and `RUNNER_ARCH=X64`, the context
+ *   variables the action reads (`runnerContext`): a plan's commands run in the
+ *   workspace and keep their runner files under the runner temp, and a run never
+ *   reads or writes the machine's real tool cache. A plan's `setup.runtimes`
+ *   that the seeded cache (`toolCache`) does not hold are downloaded for real
+ *   into that empty cache, so a test that must not use the network seeds it or
+ *   fails the plan before any request.
  * - The inputs exactly as the caller built them — use
  *   `action-manifest.ts`'s `runnerInputs`, so every declared input is present.
  * - The phase boundary: `main`'s `GITHUB_STATE` entries are republished to
@@ -44,9 +48,9 @@
 
 import type { ChildProcess } from "node:child_process";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 /** What one phase did. */
 export interface PhaseRun {
@@ -71,6 +75,28 @@ export interface ActionRun {
 	readonly post: PhaseRun;
 }
 
+/**
+ * One tool-cache entry to seed before `main` starts: what the kit's
+ * `ToolInstaller` finds as a hit.
+ *
+ * @remarks
+ * The layout is the kit's `ToolInstaller.cachePath`:
+ * `<RUNNER_TOOL_CACHE>/<tool>/<version>/<arch>/`, with `arch` in Node's spelling
+ * (`x64`, `arm64`) taken from the run's `RUNNER_ARCH`. The kit's `find` wants
+ * that directory to exist and no marker file; a `provisionArchive` hit also
+ * wants the runtime's binary to be a regular file inside it (`bin/node` for
+ * Node, whose `subdirectory` ends in `bin`; `bun` and `deno` sit at the top of
+ * their entry). Every file is written executable.
+ */
+export interface ToolCacheEntry {
+	/** The tool-cache name: the runtime's name (`node`, `bun`, `deno`). */
+	readonly tool: string;
+	/** The exact version, as the plan names it. */
+	readonly version: string;
+	/** The files the entry holds: a path relative to the entry (`bin/node`) and its content. */
+	readonly files: Readonly<Record<string, string>>;
+}
+
 /** Options for {@link runBundleAsync}. */
 export interface RunBundleOptions {
 	/** The directory holding `main.js` and `post.js`. */
@@ -88,6 +114,11 @@ export interface RunBundleOptions {
 	readonly echo?: boolean;
 	/** Called just before each phase starts. */
 	readonly onPhase?: (phase: "main" | "post") => void;
+	/**
+	 * Entries to put in the run's tool cache before `main` starts. The cache is
+	 * empty otherwise, so a plan with `setup.runtimes` downloads them.
+	 */
+	readonly toolCache?: ReadonlyArray<ToolCacheEntry>;
 	/** Counts each phase's stdout bytes without keeping them, for a command that writes tens of megabytes. */
 	readonly discardStdout?: boolean;
 	/**
@@ -208,16 +239,18 @@ export const interruptRunning = (signal: NodeJS.Signals): boolean => {
  * @remarks
  * `GITHUB_ACTIONS` opens the entry guards. The action reads `GITHUB_WORKSPACE`,
  * `RUNNER_TEMP` and `RUNNER_OS` (through `pickGitHub` and `pickRunner`), and
- * `RUNNER_ARCH` only for a plan with a `setup`. A plan's command sees them in
- * its own environment. Anything else a test needs a command to see goes through
+ * `RUNNER_ARCH` only for a plan with a `setup`; the kit's tool installer reads
+ * `RUNNER_TOOL_CACHE` (and `RUNNER_ARCH` for the cache path). A plan's command
+ * sees them in its own environment. Anything else a test needs a command to see goes through
  * `RunBundleOptions.runner`.
  */
-const runnerContext = (workspace: string, runnerTemp: string): Record<string, string> => ({
+const runnerContext = (workspace: string, runnerTemp: string, toolCache: string): Record<string, string> => ({
 	GITHUB_ACTIONS: "true",
 	GITHUB_WORKSPACE: workspace,
 	RUNNER_ARCH: "X64",
 	RUNNER_OS: "Linux",
 	RUNNER_TEMP: runnerTemp,
+	RUNNER_TOOL_CACHE: toolCache,
 });
 
 /**
@@ -298,6 +331,38 @@ const runPhase = (
 	});
 };
 
+/** `RUNNER_ARCH` values and the Node spelling the tool cache's path uses. */
+const NODE_ARCH: Readonly<Record<string, string>> = { X64: "x64", ARM64: "arm64" };
+
+/**
+ * Writes the seeded entries under `toolCache`, at the paths the kit's
+ * `ToolInstaller.cachePath` names.
+ *
+ * @remarks
+ * The kit is imported here and not at the top of the file, so `pnpm local`,
+ * which never seeds, does not load it. The import is a package specifier, not a
+ * relative path, so Node's type stripping can resolve it.
+ */
+const seedToolCache = async (
+	toolCache: string,
+	runnerArch: string,
+	entries: ReadonlyArray<ToolCacheEntry>,
+): Promise<void> => {
+	const { ToolInstaller } = await import("@effected/github-actions");
+	const arch = NODE_ARCH[runnerArch];
+	if (arch === undefined) throw new Error(`Cannot seed a tool cache for RUNNER_ARCH ${runnerArch}`);
+	for (const entry of entries) {
+		const directory = ToolInstaller.cachePath({ root: toolCache, tool: entry.tool, version: entry.version, arch });
+		mkdirSync(directory, { recursive: true });
+		for (const [name, content] of Object.entries(entry.files)) {
+			const file = join(directory, name);
+			mkdirSync(dirname(file), { recursive: true });
+			writeFileSync(file, content);
+			chmodSync(file, 0o755);
+		}
+	}
+};
+
 /**
  * Runs `main` then `post` from `distDir`, the way the runner sequences them:
  * `post` runs even when `main` failed or was cancelled, and sees only `main`'s
@@ -308,14 +373,19 @@ export const runBundleAsync = async (options: RunBundleOptions): Promise<ActionR
 	try {
 		const workspace = join(directory, "workspace");
 		const runnerTemp = join(directory, "temp");
+		const toolCache = join(directory, "toolcache");
 		mkdirSync(workspace);
 		mkdirSync(runnerTemp);
+		mkdirSync(toolCache);
 		const base = {
 			...inherited(),
-			...runnerContext(workspace, runnerTemp),
+			...runnerContext(workspace, runnerTemp, toolCache),
 			...options.runner,
 			...options.inputs,
 		};
+		if (options.toolCache !== undefined) {
+			await seedToolCache(base.RUNNER_TOOL_CACHE, base.RUNNER_ARCH, options.toolCache);
+		}
 		const main = await runPhase(directory, "main", join(options.distDir, "main.js"), base, options);
 		const republished: Record<string, string> = {};
 		for (const [key, value] of Object.entries(main.state)) republished[`STATE_${key}`] = value;

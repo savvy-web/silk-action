@@ -150,6 +150,55 @@ describe("engine confinement", () => {
 	});
 });
 
+/**
+ * Whether a specifier reaches `@effected/runtimes` other than through its
+ * `/distribution` subpath.
+ *
+ * @remarks
+ * The package root holds the version resolvers, their HTTP client and release
+ * snapshots. The subpath is the pure table of where each runtime comes from, and
+ * it is all this action may bundle.
+ */
+const reachesRuntimesRoot = (specifier: string): boolean =>
+	specifier === "@effected/runtimes" ||
+	(specifier.startsWith("@effected/runtimes/") && specifier !== "@effected/runtimes/distribution");
+
+describe("runtimes confinement", () => {
+	it("recognises the root and every other subpath, and not the distribution subpath (the control)", () => {
+		for (const form of [
+			'import { NodeResolver } from "@effected/runtimes";',
+			'import type { Runtime } from "@effected/runtimes";',
+			'const lazy = await import("@effected/runtimes");',
+			'import "@effected/runtimes/package.json";',
+			'import { x } from "@effected/runtimes/internal/telemetry";',
+		]) {
+			assert.isTrue(specifiersOf(form).some(reachesRuntimesRoot), `missed: ${form}`);
+		}
+		for (const form of [
+			'import { RuntimeDistribution } from "@effected/runtimes/distribution";',
+			'import { y } from "@effected/runtimes-other";',
+		]) {
+			assert.isFalse(specifiersOf(form).some(reachesRuntimesRoot), `false positive: ${form}`);
+		}
+	});
+
+	it("src/ imports @effected/runtimes only through its distribution subpath", () => {
+		const sources = walk(join(repoRoot, "src"), (name) => name.endsWith(".ts"));
+		const all = sources.flatMap((file) =>
+			specifiersOf(readFileSync(file, "utf8")).map((specifier) => ({ file, specifier })),
+		);
+		// Control: the scan finds the import this rule is about.
+		assert.isTrue(
+			all.some(({ specifier }) => specifier === "@effected/runtimes/distribution"),
+			"the scan found no distribution import in src/",
+		);
+		const offenders = all
+			.filter(({ specifier }) => reachesRuntimesRoot(specifier))
+			.map(({ file, specifier }) => `${file.slice(repoRoot.length)}: ${specifier}`);
+		assert.deepStrictEqual(offenders, []);
+	});
+});
+
 describe("test harness", () => {
 	it("every test file runs on @effect/vitest", () => {
 		// A declared-but-never-imported harness is invisible without this: the

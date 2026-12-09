@@ -158,6 +158,75 @@ jobs:
             pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
           done
 
+      # The first run of the kit's archive path on a Linux runner: the tool cache
+      # first, a download on a miss, GNU tar for Node and unzip for Bun and Deno,
+      # and a check that each binary reports the version the plan asked for. No
+      # checkout and no token. Each command fails unless its runtime prints
+      # exactly the planned version, so a runtime that is merely on the PATH (the
+      # runner image carries its own Node) cannot pass. This step is the last of
+      # the job's plan steps on purpose: a download that fails here cannot mask
+      # the checks above.
+      - name: Run a plan that sets up three runtimes
+        id: runtimes
+        uses: ./.github/actions/local
+        with:
+          plan: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-runtimes",
+              "setup": {
+                "runtimes": [
+                  { "name": "node", "version": "26.14.0" },
+                  { "name": "bun", "version": "1.4.5" },
+                  { "name": "deno", "version": "2.9.9" }
+                ]
+              },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "node",
+                  "name": "Node is the planned version",
+                  "command": "test \"$(node --version)\" = \"v26.14.0\""
+                },
+                {
+                  "kind": "run",
+                  "id": "bun",
+                  "name": "Bun is the planned version",
+                  "command": "test \"$(bun --version)\" = \"1.4.5\""
+                },
+                {
+                  "kind": "run",
+                  "id": "deno",
+                  "name": "Deno is the planned version",
+                  "command": "test \"$(deno --version | awk 'NR == 1 { print $2 }')\" = \"2.9.9\""
+                }
+              ]
+            }
+
+      - name: Assert the runtimes result
+        env:
+          RUNTIMES_CONCLUSION: ${{ steps.runtimes.outputs.conclusion }}
+          RUNTIMES: ${{ steps.runtimes.outputs.result }}
+        run: |
+          test "$RUNTIMES_CONCLUSION" = "success"
+          echo "$RUNTIMES" | jq -e '
+            .conclusion == "success"
+            and (.phases | map(.name + ":" + .conclusion)) == ["plan:success", "setup:success", "operations:success"]
+            and (.setup.runtimes | map(.name + " " + .version)) == ["node 26.14.0", "bun 1.4.5", "deno 2.9.9"]
+            and (.operations | length) == 3
+            and all(.operations[]; .conclusion == "success")'
+
+      - name: Validate the runtimes result payload against the committed schema
+        env:
+          RUNTIMES: ${{ steps.runtimes.outputs.result }}
+        run: |
+          url="$(echo "$RUNTIMES" | jq -r '.["$schema"]')"
+          # https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path> -> <path>
+          document="$(echo "$url" | sed -E 's#^https://raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+/##')"
+          test -f "$document" || { echo "::error::\$schema names $url, but $document is not committed"; exit 1; }
+          echo "$RUNTIMES" > "$RUNNER_TEMP/result.json"
+          pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
+
   # A manual probe: dispatch with `cancel-probe` on, then cancel the run to see the action stop its command.
   # It is expected to be cancelled, and never runs on push or pull_request.
   cancel-probe:

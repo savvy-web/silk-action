@@ -42,6 +42,7 @@
 		"@effect/platform-node": "catalog:effected",
 		"@effected/git": "catalog:effected",
 		"@effected/github-actions": "catalog:effected",
+		"@effected/runtimes": "catalog:effected",
 		"@effected/schemastore": "catalog:effected",
 		"effect": "catalog:effected"
 	},

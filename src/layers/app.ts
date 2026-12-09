@@ -25,12 +25,15 @@
  */
 
 import type { ActionServices, Checkout } from "@effected/github-actions";
-import { OidcTokenIssuer } from "@effected/github-actions";
+import { OidcTokenIssuer, ToolInstaller } from "@effected/github-actions";
 import { Layer } from "effect";
 import { PlanSource } from "../bot/plan-source.js";
 import { Reporter } from "../bot/reporter.js";
 import type { PlanInput } from "../schema/inputs.js";
 import { checkoutLayer } from "./checkout.js";
+
+/** What every plan gets, whatever its source: the checkout and the tool cache. Static, because layers memoize by reference. */
+const sharedLayer = Layer.mergeAll(checkoutLayer, ToolInstaller.layer);
 
 /**
  * The `main` phase's extra services, built from the decoded plan input.
@@ -40,7 +43,11 @@ import { checkoutLayer } from "./checkout.js";
  * reported, so no `OidcTokenIssuer` is built at all (it would fail on a runner
  * without `id-token: write`, and an inline plan has no bot to talk to). `Remote`
  * puts one `OidcTokenIssuer.layerUnmasked` under the plan source and the reporter,
- * which share it. Both get the kit's `Checkout`.
+ * which share it. Both get the kit's `Checkout` and `ToolInstaller` (the setup
+ * phase's tool cache). `ToolInstaller.layer` reads `RUNNER_TOOL_CACHE`,
+ * `RUNNER_OS`, `RUNNER_ARCH` and `RUNNER_TEMP` when it is built, all optional, so
+ * building it is no obstacle to a plan with no `setup`; nothing is downloaded
+ * until a runtime asks.
  *
  * **The tokens are not registered as log masks, by design.** `layer` writes a
  * `::add-mask::<token>` line to stdout for every token it mints, and a plan's
@@ -53,10 +60,12 @@ import { checkoutLayer } from "./checkout.js";
  * Every layer composed here has `never` in its error channel (the issuer fails
  * at use, not at construction), so the layer cannot fail to build.
  */
-export const makeAppLayer = (plan: PlanInput): Layer.Layer<PlanSource | Reporter | Checkout, never, ActionServices> =>
+export const makeAppLayer = (
+	plan: PlanInput,
+): Layer.Layer<PlanSource | Reporter | Checkout | ToolInstaller, never, ActionServices> =>
 	plan._tag === "Inline"
-		? Layer.mergeAll(PlanSource.layerInline(plan.json), Reporter.layerNoop, checkoutLayer)
+		? Layer.mergeAll(PlanSource.layerInline(plan.json), Reporter.layerNoop, sharedLayer)
 		: Layer.mergeAll(
 				PlanSource.layerRemote({ apiUrl: plan.apiUrl, planId: plan.planId }),
 				Reporter.layerRemote({ apiUrl: plan.apiUrl, planId: plan.planId }),
-			).pipe(Layer.provide(OidcTokenIssuer.layerUnmasked), Layer.merge(checkoutLayer));
+			).pipe(Layer.provide(OidcTokenIssuer.layerUnmasked), Layer.merge(sharedLayer));
