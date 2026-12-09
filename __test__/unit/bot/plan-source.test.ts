@@ -192,6 +192,26 @@ describe("PlanSource.layerRemote", () => {
 		}),
 	);
 
+	for (const planId of [".", ".."]) {
+		it.effect(`remote: a plan id of "${planId}" is not-found, with no token minted and no request sent`, () =>
+			Effect.gen(function* () {
+				const { exit, sent, audiences } = yield* resolveRemote([ok(planJson({ id: planId }))], { planId });
+				assert.strictEqual(failureOf(exit).reason, "not-found");
+				assert.strictEqual(sent.length, 0);
+				assert.strictEqual(audiences.length, 0);
+			}),
+		);
+	}
+
+	it.effect("remote: an id that spells a dot segment in percent-encoding stays one literal segment", () =>
+		Effect.gen(function* () {
+			const { exit, sent } = yield* resolveRemote([ok(planJson({ id: "%2e%2e" }))], { planId: "%2e%2e" });
+			assert.strictEqual(exit._tag, "Success");
+			assert.strictEqual(sent[0]?.url, `${API_URL}/plans/%252e%252e`);
+			assert.strictEqual(new URL(sent[0]?.url ?? "").pathname, "/api/plans/%252e%252e");
+		}),
+	);
+
 	it.effect("remote: mints a new token for each attempt", () =>
 		Effect.gen(function* () {
 			const { exit, sent, audiences } = yield* resolveRemote([status(503), ok()]);

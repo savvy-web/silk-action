@@ -134,6 +134,9 @@ export class PlanSource extends Context.Service<PlanSource, PlanSourceShape>()("
 	}
 }
 
+/** The plan ids a URL parser would read as navigation rather than as a name. */
+const DOT_SEGMENTS: ReadonlySet<string> = new Set([".", ".."]);
+
 /** How long the whole resolve may take: every attempt and every wait. */
 const RESOLVE_TIMEOUT = "30 seconds";
 
@@ -188,6 +191,12 @@ const resolveRemote = (
 	client: HttpClient.HttpClient,
 	options: { readonly apiUrl: string; readonly planId: string },
 ): Effect.Effect<Plan, PlanSourceError> => {
+	// `encodeURIComponent` leaves dots alone and a URL parser resolves a `.` or
+	// `..` segment, so either would request a route nobody asked for. The bot
+	// cannot have such a plan: refuse before a token is minted or a request sent.
+	if (DOT_SEGMENTS.has(options.planId)) {
+		return Effect.fail(new PlanSourceError({ reason: "not-found" }));
+	}
 	const url = `${options.apiUrl}/plans/${encodeURIComponent(options.planId)}`;
 
 	const attempt = Effect.gen(function* () {
