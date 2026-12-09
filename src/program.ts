@@ -48,6 +48,7 @@ import { emptyRun, timedPhase, toResult, withPhase } from "./run.js";
 import type { InputError, Inputs, PlanInput } from "./schema/inputs.js";
 import { readInputs } from "./schema/inputs.js";
 import { emitOutputs } from "./schema/outputs.js";
+import type { DependencyCache } from "./setup/dependency-cache.js";
 import { STATE_KEYS, StartTimeState } from "./state.js";
 import type { CheckoutStepError } from "./steps/checkout.js";
 import { runCheckout } from "./steps/checkout.js";
@@ -135,7 +136,7 @@ const runPhases = (
 	| SetupStepError
 	| UnsupportedRunnerError
 	| RunFailedError,
-	RuntimeServices | PlanSource | Reporter | Checkout | ToolInstaller | PackageManagerInstaller
+	RuntimeServices | PlanSource | Reporter | Checkout | ToolInstaller | PackageManagerInstaller | DependencyCache
 > =>
 	Effect.gen(function* () {
 		const logger = yield* ActionLogger;
@@ -337,7 +338,11 @@ const runPhases = (
 export const makeProgram = <R>(
 	layerFor: (
 		plan: PlanInput,
-	) => Layer.Layer<PlanSource | Reporter | Checkout | ToolInstaller | PackageManagerInstaller, never, R>,
+	) => Layer.Layer<
+		PlanSource | Reporter | Checkout | ToolInstaller | PackageManagerInstaller | DependencyCache,
+		never,
+		R
+	>,
 ): Effect.Effect<void, ProgramError, RuntimeServices | R> =>
 	Effect.gen(function* () {
 		yield* emitOutputs(emptyResult);

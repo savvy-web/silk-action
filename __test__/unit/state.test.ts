@@ -3,7 +3,7 @@ import { assert, describe, it } from "@effect/vitest";
 import { ActionEnvironment, ActionOutputs, ActionState } from "@effected/github-actions";
 import type { Schema } from "effect";
 import { Effect, FileSystem, Layer, Option } from "effect";
-import { STATE_KEYS, StartTimeState } from "../../src/state.js";
+import { DependencyCacheState, STATE_KEYS, StartTimeState } from "../../src/state.js";
 import { parseRunnerFile } from "../utils/runner.js";
 
 /**
@@ -75,5 +75,51 @@ describe("StartTimeState", () => {
 			).pipe(Effect.provide(realState({})));
 			assert.isTrue(Option.isNone(missing));
 		}),
+	);
+});
+
+describe("DependencyCacheState", () => {
+	const cases = [
+		["a miss that has not installed yet", Option.none<string>(), false],
+		["a partial hit that installed", Option.some("main-store-linux-x64-pnpm@12.10.1-older"), true],
+	] as const;
+	for (const [name, restoredKey, installed] of cases) {
+		it.effect(`survives the runner state round trip: ${name}`, () =>
+			Effect.gen(function* () {
+				const value = new DependencyCacheState({
+					paths: ["/home/runner/.local/share/pnpm/store"],
+					key: "main-store-linux-x64-pnpm@12.10.1-0123456789abcdef",
+					restoredKey,
+					installed,
+				});
+				const { restored, published } = yield* acrossPhases(STATE_KEYS.dependencyCache, value, DependencyCacheState);
+				assert.deepStrictEqual(restored, value);
+				// One line of plain JSON: an Option's own encoding would not decode in `post`.
+				assert.notInclude(published, "_id");
+				assert.notInclude(published, "\n");
+			}),
+		);
+	}
+
+	it.effect("the second save of a key is the one `post` reads", () =>
+		Effect.gen(function* () {
+			const fs = yield* FileSystem.FileSystem;
+			const directory = yield* fs.makeTempDirectoryScoped();
+			const file = `${directory}/state.txt`;
+			yield* fs.writeFileString(file, "");
+			const make = (installed: boolean) =>
+				new DependencyCacheState({ paths: ["/s"], key: "k", restoredKey: Option.none(), installed });
+			yield* Effect.flatMap(ActionState, (state) =>
+				Effect.andThen(
+					state.save(STATE_KEYS.dependencyCache, make(false), DependencyCacheState),
+					state.save(STATE_KEYS.dependencyCache, make(true), DependencyCacheState),
+				),
+			).pipe(Effect.provide(realState({ GITHUB_STATE: file })));
+			const env = republish(yield* fs.readFileString(file));
+			const restored = yield* Effect.flatMap(ActionState, (state) =>
+				state.get(STATE_KEYS.dependencyCache, DependencyCacheState),
+			).pipe(Effect.provide(realState(env)));
+			assert.isTrue(restored.installed);
+		}).pipe(Effect.provide(NodeFileSystem.layer)),
 	);
 });

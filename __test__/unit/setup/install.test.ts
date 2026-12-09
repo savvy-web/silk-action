@@ -222,6 +222,66 @@ describe("installDependencies", () => {
 		),
 	);
 
+	it.live("a store directory is named in every spelling the manager reads, over what the environment held", () =>
+		live(
+			Effect.gen(function* () {
+				const envOf = (text: string) =>
+					new Map(
+						lines(text).map((line) => {
+							const at = line.indexOf("=");
+							return [line.slice(0, at), line.slice(at + 1)] as const;
+						}),
+					);
+				const pnpm = yield* arrange();
+				yield* call(pnpm, {
+					store: "/the/store",
+					environment: {
+						PNPM_CONFIG_STORE_DIR: "/elsewhere",
+						pnpm_config_store_dir: "/elsewhere",
+						XDG_DATA_HOME: "/x",
+					},
+				});
+				const pnpmEnv = envOf(yield* pnpm.fs.readFileString(`${pnpm.out}/env`));
+				assert.strictEqual(pnpmEnv.get("pnpm_config_store_dir"), "/the/store");
+				assert.strictEqual(pnpmEnv.get("PNPM_CONFIG_STORE_DIR"), "/the/store");
+				// The control: the rest of the environment is still there.
+				assert.strictEqual(pnpmEnv.get("XDG_DATA_HOME"), "/x");
+				assert.strictEqual(pnpmEnv.get("pnpm_config_pm_on_fail"), "error");
+
+				const npm = yield* arrange({ name: "npm" });
+				yield* call(npm, { store: "/the/store", environment: { NPM_CONFIG_CACHE: "/elsewhere" } });
+				const npmEnv = envOf(yield* npm.fs.readFileString(`${npm.out}/env`));
+				assert.strictEqual(npmEnv.get("npm_config_cache"), "/the/store");
+				assert.strictEqual(npmEnv.get("NPM_CONFIG_CACHE"), "/the/store");
+				assert.isFalse(npmEnv.has("PNPM_CONFIG_STORE_DIR"));
+
+				const bun = yield* arrange();
+				const runtime = yield* stageRuntime("bun", recording(bun.out));
+				yield* call(bun, {
+					store: "/the/store",
+					manager: { name: "bun", version: "1.4.5", binDir: Option.none() },
+					runtimes: [{ name: "bun", version: "1.4.5", binDir: runtime.binDir }],
+					environment: { BUN_INSTALL_CACHE_DIR: "/elsewhere" },
+				});
+				const bunEnv = envOf(yield* bun.fs.readFileString(`${bun.out}/env`));
+				assert.strictEqual(bunEnv.get("BUN_INSTALL_CACHE_DIR"), "/the/store");
+			}),
+		),
+	);
+
+	it.live("without a store directory the install names none", () =>
+		live(
+			Effect.gen(function* () {
+				const a = yield* arrange();
+				yield* call(a);
+				const env = yield* a.fs.readFileString(`${a.out}/env`);
+				assert.include(env, "HUSKY=0");
+				assert.notInclude(env.toLowerCase(), "store_dir");
+				assert.notInclude(env.toLowerCase(), "_cache");
+			}),
+		),
+	);
+
 	it.live("the update mode's arguments are what ran", () =>
 		live(
 			Effect.gen(function* () {

@@ -24,6 +24,8 @@ import { Plan, PlanCheckout, RunOperation } from "../../src/contract/plan.js";
 import { RunResult, emptyResult } from "../../src/contract/result.js";
 import { PlanCache, PlanSetup, SetupInstall, SetupPackageManager, SetupRuntime } from "../../src/contract/setup.js";
 import { RunFailedError, makeProgram } from "../../src/program.js";
+import { DependencyCache, DependencyCacheState } from "../../src/setup/dependency-cache.js";
+import { STATE_KEYS } from "../../src/state.js";
 import { CheckoutStepError } from "../../src/steps/checkout.js";
 import { UnsupportedRunnerError } from "../../src/steps/operations.js";
 import { SetupStepError } from "../../src/steps/setup.js";
@@ -92,6 +94,8 @@ interface Arrangement {
 	readonly installer?: Layer.Layer<ToolInstaller>;
 	/** The package manager installer; the kit's double, which dies on any call, unless a test stages a manager. */
 	readonly managerInstaller?: Layer.Layer<PackageManagerInstaller>;
+	/** The dependency cache; the double that dies on any call, unless a test answers for it. */
+	readonly dependencyCache?: Layer.Layer<DependencyCache>;
 	/** Called inside the plan source's `resolve`, with the outputs recorded up to that moment. */
 	readonly onResolve?: (outputs: ActionOutputsRecording) => void;
 }
@@ -154,13 +158,14 @@ const runProgram = (arrangement: Arrangement) =>
 					}),
 				).pipe(Layer.provide(inner));
 			const program = makeProgram(
-				(): Layer.Layer<PlanSource | Reporter | Checkout | ToolInstaller | PackageManagerInstaller> =>
+				(): Layer.Layer<PlanSource | Reporter | Checkout | ToolInstaller | PackageManagerInstaller | DependencyCache> =>
 					Layer.mergeAll(
 						observed(planSourceLayer(arrangement.plan)),
 						reported(reporterRecordingLayer(events)),
 						checkout.layer,
 						arrangement.installer ?? ToolInstaller.layerTest(),
 						arrangement.managerInstaller ?? PackageManagerInstaller.layerTest(),
+						arrangement.dependencyCache ?? DependencyCache.layerTest(),
 					),
 			);
 			const exit = yield* Effect.exit(
@@ -1023,7 +1028,10 @@ describe("program", () => {
 			 * A run whose setup installs a staged `node` and a staged `pnpm` whose install runs `installBody` in the
 			 * workspace, then one operation that appends to the order file and copies what the install wrote there.
 			 */
-			const runWithInstall = (installBody: (out: string) => string, extra: { readonly cache?: PlanCache } = {}) =>
+			const runWithInstall = (
+				installBody: (out: string) => string,
+				extra: { readonly cache?: PlanCache; readonly dependencyCache?: Layer.Layer<DependencyCache> } = {},
+			) =>
 				Effect.scoped(
 					Effect.gen(function* () {
 						const fs = yield* FileSystem.FileSystem;
@@ -1040,11 +1048,13 @@ describe("program", () => {
 								],
 								{
 									setup: SETUP_INSTALL,
-									...extra,
+									...(extra.cache === undefined ? {} : { cache: extra.cache }),
 								},
 							),
 							installer: recordingInstaller([], () => node),
 							managerInstaller: recordingManagerInstaller([], () => pnpm),
+							runner: { HOME: "/home/runner" },
+							...(extra.dependencyCache === undefined ? {} : { dependencyCache: extra.dependencyCache }),
 						});
 						const read = (file: string) =>
 							fs.readFileString(`${out}/${file}`).pipe(Effect.orElseSucceed(() => undefined));
@@ -1133,23 +1143,83 @@ describe("program", () => {
 					}),
 			);
 
-			it.live("a plan with a cache fails the setup phase before the install runs", () =>
+			it.live(
+				"a plan with a cache restores before the install, and the result, the interim result and the event say how",
+				() =>
+					Effect.gen(function* () {
+						const asked: Array<string> = [];
+						const older = "main-store-linux-x64-pnpm@12.10.1-0123456789abcdef";
+						const cache = DependencyCache.layerTest({
+							restore: (request) =>
+								Effect.sync(() => {
+									asked.push(request.store);
+									return {
+										outcome: "partial",
+										state: Option.some(
+											new DependencyCacheState({
+												paths: [request.store],
+												key: "deps-store-linux-x64-pnpm@12.10.1-new",
+												restoredKey: Option.some(older),
+												installed: false,
+											}),
+										),
+										matched: Option.some(older),
+										problem: Option.none(),
+									};
+								}),
+						});
+						const { exit, outputs, events, order, state, lines } = yield* runWithInstall(installing, {
+							cache: new PlanCache({ write: "deps", read: ["main"] }),
+							dependencyCache: cache,
+						});
+						assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+						assert.strictEqual(order, "install\noperation\n");
+						assert.deepStrictEqual(asked, ["/home/runner/.local/share/pnpm/store"]);
+						const expected: NonNullable<RunResult["setup"]> = {
+							runtimes: [{ name: "node", version: "22.11.0" }],
+							packageManager: { name: "pnpm", version: "12.10.1" },
+							install: { mode: "frozen", ignoreScripts: true, cache: "partial" },
+						};
+						assert.deepStrictEqual(resultPayload(outputs).setup, expected);
+						assert.deepStrictEqual(resultPayload(outputs, 2).setup, expected);
+						const finished = events.find((event) => event.type === "run-finished");
+						assert.isTrue(finished?.type === "run-finished");
+						if (finished?.type === "run-finished") {
+							assert.deepStrictEqual(finished.result.setup, expected);
+						}
+						// What `post` will read: the new key, the store, how it was restored, and that the install finished.
+						const saved = JSON.parse(state.entries.get(STATE_KEYS.dependencyCache) ?? "null");
+						assert.deepStrictEqual(saved, {
+							paths: ["/home/runner/.local/share/pnpm/store"],
+							key: "deps-store-linux-x64-pnpm@12.10.1-new",
+							restoredKey: older,
+							installed: true,
+						});
+						assert.isTrue(
+							lines.some((line) => line.message === `Dependency cache: restored the newest store from ${older}`),
+						);
+					}),
+			);
+
+			it.live("a restore that goes wrong is a warning and the run still succeeds", () =>
 				Effect.gen(function* () {
-					const { exit, outputs, order } = yield* runWithInstall(installing, {
+					const cache = DependencyCache.layerTest({
+						restore: () =>
+							Effect.succeed({
+								outcome: "miss",
+								state: Option.none(),
+								matched: Option.none(),
+								problem: Option.some({ operation: "restore", reason: "misconfigured" }),
+							}),
+					});
+					const { exit, outputs, lines } = yield* runWithInstall(installing, {
 						cache: new PlanCache({ write: "deps", read: [] }),
+						dependencyCache: cache,
 					});
-					const error = failureOf(exit);
-					assert.instanceOf(error, SetupStepError);
-					if (error instanceof SetupStepError) {
-						assert.strictEqual(error.cause.component, "install");
-						assert.strictEqual(error.message, "this build cannot cache dependencies yet");
-					}
-					assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "setup:failure"]);
-					assert.deepStrictEqual(resultPayload(outputs).setup, {
-						runtimes: [{ name: "node", version: "22.11.0" }],
-						packageManager: { name: "pnpm", version: "12.10.1" },
-					});
-					assert.isUndefined(order, "the install ran before the cache was refused");
+					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+					assert.strictEqual(resultPayload(outputs).conclusion, "success");
+					assert.strictEqual(resultPayload(outputs).setup?.install?.cache, "miss");
+					assert.strictEqual(lines.filter((line) => line.level === "Warn").length, 1);
 				}),
 			);
 		});

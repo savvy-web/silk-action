@@ -16,6 +16,7 @@ import { Option } from "effect";
 import type { IssuePath, PathSegment } from "./contract/plan.js";
 import type { OperationResult, RunResult } from "./contract/result.js";
 import type { Inputs } from "./schema/inputs.js";
+import type { CacheProblem, CacheRestored, CacheSaved } from "./setup/dependency-cache.js";
 
 /**
  * The one `Step: X — SKIPPED: reason` shape every skipped step logs, so the
@@ -63,6 +64,67 @@ export const formatSetUp = (report: NonNullable<RunResult["setup"]>): string => 
 		...(report.install === undefined ? [] : [`install (${report.install.mode})`]),
 	];
 	return `Set up ${parts.length === 0 ? "nothing" : parts.join(", ")}`;
+};
+
+/**
+ * The line the setup phase logs after the dependency cache was asked for the store: how it served the install and,
+ * for a hit, the key that matched. A key holds a namespace, a platform, a manager and a version, and no secret.
+ */
+export const formatCacheRestored = (restored: CacheRestored): string => {
+	const key = Option.getOrElse(restored.matched, () => "");
+	switch (restored.outcome) {
+		case "exact":
+			return `Dependency cache: exact hit on ${key}`;
+		case "partial":
+			return `Dependency cache: restored the newest store from ${key}`;
+		case "miss":
+			return "Dependency cache: miss, the install starts from an empty store";
+		case "off":
+			return "Dependency cache: off";
+	}
+};
+
+/**
+ * The warning for a cache problem, and what it cost. The operation and the kit's reason (and the HTTP status when the
+ * backend answered), nothing the backend said: the whole text is a closed set.
+ */
+export const formatCacheProblem = (problem: CacheProblem): string => {
+	const status = problem.status === undefined ? "" : ` with status ${problem.status}`;
+	const what = problem.operation === "key" ? "work out the store's key" : `${problem.operation} the store`;
+	const outcome =
+		problem.operation === "save" ? "The next run will not find this store." : "The install runs without it.";
+	const hint =
+		problem.reason === "misconfigured"
+			? " The Actions cache is only reachable from a `uses:` step, never from `run:`."
+			: "";
+	return `Dependency cache: could not ${what} (${problem.reason}${status}).${hint} ${outcome}`;
+};
+
+/** The warning for a store directory that cannot be placed: the step does not touch the cache then. */
+export const formatCacheUnlocated = (): string =>
+	"Dependency cache: skipped, the store directory cannot be placed because HOME is not set. The install runs without it.";
+
+/** The warning for state `post` could not be given: without it nothing is saved. */
+export const formatCacheStateUnsaved = (): string =>
+	"Dependency cache: the state the post step saves from could not be written, so the store will not be saved.";
+
+/** Why a save did nothing, as the line `post` logs. */
+const NOT_SAVED: Readonly<Record<Extract<CacheSaved, { readonly _tag: "Skipped" }>["reason"], string>> = {
+	notInstalled: "the install did not finish",
+	restoredExactly: "the store was restored exactly and has nothing to add",
+	emptyStore: "the store directory is empty or missing",
+};
+
+/** The line `post` logs for a save: where the store went, or why nothing was saved. */
+export const formatCacheSaved = (saved: CacheSaved): string => {
+	switch (saved._tag) {
+		case "Saved":
+			return `Dependency cache: saved the store under ${saved.key}`;
+		case "Skipped":
+			return `Dependency cache: not saved, ${NOT_SAVED[saved.reason]}`;
+		case "Failed":
+			return formatCacheProblem(saved.problem);
+	}
 };
 
 /**

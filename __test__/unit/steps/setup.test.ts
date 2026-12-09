@@ -1,11 +1,22 @@
 import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
-import { ActionEnvironment, PackageManagerInstallerError, ToolInstallerError } from "@effected/github-actions";
-import { Cause, Effect, Exit, FileSystem, Layer, Option } from "effect";
+import {
+	ActionEnvironment,
+	ActionState,
+	ActionStateError,
+	PackageManagerInstallerError,
+	ToolInstallerError,
+} from "@effected/github-actions";
+import { Cause, Effect, Exit, FileSystem, Layer, Option, Schema } from "effect";
 import { PlanCache, PlanSetup, SetupInstall, SetupPackageManager, SetupRuntime } from "../../../src/contract/setup.js";
+import type { CacheRequest, CacheRestored } from "../../../src/setup/dependency-cache.js";
+import { DependencyCache, DependencyCacheState } from "../../../src/setup/dependency-cache.js";
 import { SetupError } from "../../../src/setup/error.js";
 import type { Host } from "../../../src/setup/host.js";
+import { STATE_KEYS } from "../../../src/state.js";
 import { SetupStepError, detectHost, pathPrependsOf, runSetup } from "../../../src/steps/setup.js";
+import type { LogLine } from "../../utils/doubles.js";
+import { captureLogger } from "../../utils/doubles.js";
 import type { InstallCall } from "../../utils/package-manager.js";
 import {
 	managerVersionScript,
@@ -57,6 +68,10 @@ const setUp = (
 		readonly managerScript?: string;
 		readonly environment?: Record<string, string>;
 		readonly cache?: PlanCache;
+		/** What the cache answers to a restore; the request it was asked is recorded. Left out, the cache dies if called. */
+		readonly restore?: (request: CacheRequest) => CacheRestored;
+		/** Makes saving state fail. */
+		readonly stateFails?: boolean;
 	} = {},
 ) =>
 	Effect.scoped(
@@ -86,6 +101,34 @@ const setUp = (
 				),
 				recordingManagerInstaller(managerCalls, () => options.managerFailing ?? stagedManager),
 			);
+			const requests: Array<{ readonly request: CacheRequest; readonly workspaceFiles: ReadonlyArray<string> }> = [];
+			const saved: Array<{ readonly key: string; readonly value: DependencyCacheState }> = [];
+			const lines: Array<LogLine> = [];
+			const restore = options.restore;
+			const cacheLayer =
+				restore === undefined
+					? DependencyCache.layerTest()
+					: DependencyCache.layerTest({
+							restore: (request) =>
+								Effect.gen(function* () {
+									// What the workspace held when the cache was asked: the install has not run if `installed` is not here.
+									const workspaceFiles = yield* fs.readDirectory(request.workspace).pipe(Effect.orDie);
+									requests.push({ request, workspaceFiles });
+									return restore(request);
+								}),
+						});
+			const stateLayer = ActionState.layerTest({
+				save: <A, I>(key: string, value: A, schema: Schema.Codec<A, I>) =>
+					options.stateFails === true
+						? Effect.fail(new ActionStateError({ reason: "writeFailed", key }))
+						: Effect.gen(function* () {
+								const encoded = yield* Schema.encodeUnknownEffect(schema)(value).pipe(Effect.orDie);
+								saved.push({
+									key,
+									value: yield* Schema.decodeUnknownEffect(DependencyCacheState)(encoded).pipe(Effect.orDie),
+								});
+							}),
+			});
 			const exit = yield* Effect.exit(
 				runSetup(setup, {
 					...context,
@@ -93,7 +136,7 @@ const setUp = (
 					tempDirectory,
 					environment: options.environment ?? {},
 					...(options.cache === undefined ? {} : { cache: options.cache }),
-				}).pipe(Effect.provide(installer)),
+				}).pipe(Effect.provide(Layer.mergeAll(installer, cacheLayer, stateLayer, captureLogger(lines)))),
 			);
 			// Read while the workspace still exists: the scope removes it when this effect ends.
 			const written: Record<string, string> = {};
@@ -101,7 +144,7 @@ const setUp = (
 				written[file] = yield* fs.readFileString(`${workspace}/${file}`);
 			}
 			const where = yield* fs.realPath(workspace);
-			return { exit, calls, managerCalls, staged, stagedManager, written, where };
+			return { exit, calls, managerCalls, staged, stagedManager, written, where, requests, saved, lines, workspace };
 		}),
 	).pipe(Effect.provide(NodeServices.layer));
 
@@ -389,22 +432,191 @@ describe("runSetup", () => {
 			}),
 		);
 
-		it.live("a cache is not supported yet: it fails before the install runs, with what finished in the report", () =>
-			Effect.gen(function* () {
-				const { exit, written } = yield* setUp(withInstall("frozen", true), {
-					managerScript: managerWithInstallScript("12.10.1", recordsInstall),
-					cache: new PlanCache({ write: "deps", read: [] }),
+		describe("the dependency cache", () => {
+			const home = "/home/runner";
+			const store = "/home/runner/.local/share/pnpm/store";
+			const key = "deps-store-linux-x64-pnpm@12.10.1-0123456789abcdef";
+			const plan = new PlanCache({ write: "deps", read: ["main"] });
+			const answer = (
+				outcome: CacheRestored["outcome"],
+				over: { readonly state?: boolean; readonly matched?: string; readonly problem?: CacheRestored["problem"] } = {},
+			): CacheRestored => ({
+				outcome,
+				state:
+					over.state === false
+						? Option.none()
+						: Option.some(
+								new DependencyCacheState({
+									paths: [store],
+									key,
+									restoredKey: outcome === "miss" ? Option.none() : Option.some(over.matched ?? key),
+									installed: false,
+								}),
+							),
+				matched: outcome === "miss" ? Option.none() : Option.some(over.matched ?? key),
+				problem: over.problem ?? Option.none(),
+			});
+			const run = (
+				restore: (request: CacheRequest) => CacheRestored,
+				over: { readonly cache?: PlanCache; readonly script?: string; readonly stateFails?: boolean } = {},
+			) =>
+				setUp(withInstall("frozen", true), {
+					managerScript: managerWithInstallScript("12.10.1", over.script ?? recordsInstall),
+					cache: over.cache ?? plan,
+					restore,
+					environment: { HOME: home },
+					...(over.stateFails === undefined ? {} : { stateFails: over.stateFails }),
 				});
-				const error = stepErrorOf(exit);
-				assert.strictEqual(error.cause.component, "install");
-				assert.strictEqual(error.message, "this build cannot cache dependencies yet");
-				assert.deepStrictEqual(error.report, {
-					runtimes: [{ name: "node", version: "22.11.0" }],
-					packageManager: { name: "pnpm", version: "12.10.1" },
-				});
-				assert.isFalse("installed" in written, "the install ran before the cache was refused");
-			}),
-		);
+
+			it.live(
+				"restores before the install runs, asking for the plan's namespaces, this manager and the store directory",
+				() =>
+					Effect.gen(function* () {
+						const { exit, requests, written, workspace } = yield* run(() => answer("miss"));
+						assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+						assert.strictEqual(requests.length, 1);
+						const [asked] = requests;
+						assert.deepStrictEqual(asked?.request.cache, plan);
+						assert.strictEqual(asked?.request.manager.name, "pnpm");
+						assert.strictEqual(asked?.request.manager.version, "12.10.1");
+						assert.strictEqual(asked?.request.workspace, workspace);
+						assert.deepStrictEqual(asked?.request.host, host);
+						assert.strictEqual(asked?.request.store, store);
+						// The install had not written anything yet when the cache was asked, and did afterwards.
+						assert.deepStrictEqual(asked?.workspaceFiles, []);
+						assert.strictEqual(written.installed, "wrote");
+					}),
+			);
+
+			it.live("the install is told the store directory, so the path restored is the path written", () =>
+				Effect.gen(function* () {
+					const { written } = yield* run(() => answer("miss"));
+					const env = (written.env ?? "").split("\n");
+					assert.include(env, `pnpm_config_store_dir=${store}`);
+					assert.include(env, `PNPM_CONFIG_STORE_DIR=${store}`);
+				}),
+			);
+
+			for (const outcome of ["exact", "partial", "miss"] as const) {
+				it.live(`the report says ${outcome} and the log names the outcome`, () =>
+					Effect.gen(function* () {
+						const matched = outcome === "partial" ? "main-store-linux-x64-pnpm@12.10.1-older" : key;
+						const { exit, lines } = yield* run(() => answer(outcome, { matched }));
+						assert.isTrue(Exit.isSuccess(exit));
+						if (!Exit.isSuccess(exit)) return;
+						assert.deepStrictEqual(exit.value.report.install, { mode: "frozen", ignoreScripts: true, cache: outcome });
+						const line = lines.find((entry) => entry.message.startsWith("Dependency cache:"));
+						assert.strictEqual(line?.level, "Info");
+						assert.include(line?.message ?? "", outcome === "miss" ? "miss" : matched);
+					}),
+				);
+			}
+
+			it.live("the state is saved after the restore with the install not done, and again once it finished", () =>
+				Effect.gen(function* () {
+					const { saved } = yield* run(() => answer("partial", { matched: "older" }));
+					assert.deepStrictEqual(
+						saved.map((entry) => [entry.key, entry.value.installed, entry.value.key, entry.value.restoredKey]),
+						[
+							[STATE_KEYS.dependencyCache, false, key, Option.some("older")],
+							[STATE_KEYS.dependencyCache, true, key, Option.some("older")],
+						],
+					);
+				}),
+			);
+
+			it.live("a failed install leaves the state saying it did not finish, and no install in the report", () =>
+				Effect.gen(function* () {
+					const { exit, saved } = yield* run(() => answer("miss"), { script: "exit 1" });
+					assert.strictEqual(stepErrorOf(exit).cause.component, "install");
+					assert.deepStrictEqual(
+						saved.map((entry) => entry.value.installed),
+						[false],
+					);
+				}),
+			);
+
+			it.live("a plan that only reads keeps no state to save", () =>
+				Effect.gen(function* () {
+					const { exit, saved } = yield* run(() => answer("exact", { state: false }), {
+						cache: new PlanCache({ read: ["main"] }),
+					});
+					assert.isTrue(Exit.isSuccess(exit));
+					assert.deepStrictEqual(saved, []);
+				}),
+			);
+
+			it.live("a restore problem is one warning and a miss, and the install still runs", () =>
+				Effect.gen(function* () {
+					const { exit, lines, written } = yield* run(() =>
+						answer("miss", { problem: Option.some({ operation: "restore", reason: "unreachable" }) }),
+					);
+					assert.isTrue(Exit.isSuccess(exit));
+					if (!Exit.isSuccess(exit)) return;
+					assert.strictEqual(exit.value.report.install?.cache, "miss");
+					const warnings = lines.filter((line) => line.level === "Warn");
+					assert.deepStrictEqual(
+						warnings.map((line) => line.message),
+						["Dependency cache: could not restore the store (unreachable). The install runs without it."],
+					);
+					assert.strictEqual(written.installed, "wrote");
+				}),
+			);
+
+			it.live("state that cannot be saved is a warning, never a failure, and the install still runs", () =>
+				Effect.gen(function* () {
+					const { exit, lines, written } = yield* run(() => answer("miss"), { stateFails: true });
+					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+					assert.isTrue(lines.some((line) => line.level === "Warn" && line.message.includes("will not be saved")));
+					assert.strictEqual(written.installed, "wrote");
+				}),
+			);
+
+			it.live(
+				"without a HOME the store cannot be placed: a warning, a miss, the cache not asked and no store named",
+				() =>
+					Effect.gen(function* () {
+						const { exit, lines, requests, written } = yield* setUp(withInstall("frozen", true), {
+							managerScript: managerWithInstallScript("12.10.1", recordsInstall),
+							cache: plan,
+							restore: () => answer("exact"),
+							environment: {},
+						});
+						assert.isTrue(Exit.isSuccess(exit));
+						if (!Exit.isSuccess(exit)) return;
+						assert.strictEqual(exit.value.report.install?.cache, "miss");
+						assert.deepStrictEqual(requests, []);
+						assert.isTrue(lines.some((line) => line.level === "Warn" && line.message.includes("HOME is not set")));
+						assert.notInclude(written.env ?? "", "store_dir");
+						assert.strictEqual(written.installed, "wrote");
+					}),
+			);
+
+			it.live("a plan with no cache asks the cache nothing and says off", () =>
+				Effect.gen(function* () {
+					const { exit, requests, saved, lines } = yield* setUp(withInstall("frozen", true), {
+						managerScript: managerWithInstallScript("12.10.1", recordsInstall),
+						restore: () => answer("exact"),
+					});
+					assert.isTrue(Exit.isSuccess(exit));
+					if (!Exit.isSuccess(exit)) return;
+					assert.strictEqual(exit.value.report.install?.cache, "off");
+					assert.deepStrictEqual(requests, []);
+					assert.deepStrictEqual(saved, []);
+					assert.isFalse(lines.some((line) => line.message.startsWith("Dependency cache")));
+				}),
+			);
+
+			it.live("a plan with no cache names no store to the install", () =>
+				Effect.gen(function* () {
+					const { written } = yield* setUp(withInstall("frozen", true), {
+						managerScript: managerWithInstallScript("12.10.1", recordsInstall),
+						environment: { HOME: home },
+					});
+					assert.notInclude(written.env ?? "", "store_dir");
+				}),
+			);
+		});
 
 		it.live("an install with no package manager (a plan that was not decoded) fails rather than being skipped", () =>
 			Effect.gen(function* () {

@@ -44,6 +44,7 @@ import { ChildProcessSpawner } from "effect/process";
 import type { PackageManagerName, SetupInstall } from "../contract/setup.js";
 import { buildChildEnv } from "../operations/child-env.js";
 import { createRunnerFiles, inheritedCommand } from "../operations/spawn.js";
+import { storeEnvironment } from "./dependency-cache.js";
 import { SetupError } from "./error.js";
 import type { InstalledPackageManager } from "./package-manager.js";
 import type { InstalledRuntime } from "./runtimes.js";
@@ -142,7 +143,9 @@ type Ended =
  * `runtimes` are the ones the setup phase installed (`bun`'s binary is the runtime's). `environment` is the
  * action's whole environment (`ActionEnvironment`'s `all`), read once by the caller; `platform` is the Node-style
  * name of the runner's (`linux`, `darwin`); `pathPrepends` are the setup phase's directories, first wins.
- * `workspace` is where it runs and `tempDirectory` is where its throwaway runner files go. `killGrace` is the
+ * `workspace` is where it runs and `tempDirectory` is where its throwaway runner files go. `store` is the directory the
+ * manager is told to keep its store in, in every spelling it reads (`storeEnvironment`), so the path the dependency
+ * cache saves is the path the install writes; a plan with no cache passes none and the manager keeps its own. `killGrace` is the
  * time a stopped install has to exit on `SIGTERM` before it is killed (a test passes a short one).
  *
  * Fails with a `SetupError` for the `install` component: a non-zero exit, a signal, or an install that could
@@ -157,6 +160,7 @@ export const installDependencies = (params: {
 	readonly environment: Readonly<Record<string, string>>;
 	readonly platform: string;
 	readonly pathPrepends: ReadonlyArray<string>;
+	readonly store?: string;
 	readonly killGrace?: Duration.Duration;
 }): Effect.Effect<void, SetupError, ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path> =>
 	Effect.gen(function* () {
@@ -172,8 +176,11 @@ export const installDependencies = (params: {
 					base: params.environment,
 					platform: params.platform,
 					files,
-					extra:
-						params.manager.name === "pnpm" ? { ...INSTALL_ENVIRONMENT, ...PNPM_STAYS_IN_CHARGE } : INSTALL_ENVIRONMENT,
+					extra: {
+						...INSTALL_ENVIRONMENT,
+						...(params.manager.name === "pnpm" ? PNPM_STAYS_IN_CHARGE : {}),
+						...(params.store === undefined ? {} : storeEnvironment(params.manager.name, params.store)),
+					},
 					pathPrepends: params.pathPrepends,
 				});
 				const handle = yield* spawner.spawn(

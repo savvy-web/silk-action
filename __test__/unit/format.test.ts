@@ -7,6 +7,11 @@ import { OperationResult, RunResult } from "../../src/contract/result.js";
 import {
 	buildPlanFailedSummary,
 	buildRunSummary,
+	formatCacheProblem,
+	formatCacheRestored,
+	formatCacheSaved,
+	formatCacheStateUnsaved,
+	formatCacheUnlocated,
 	formatCheckedOut,
 	formatDecodedInputs,
 	formatDuration,
@@ -424,4 +429,72 @@ describe("buildPlanFailedSummary", () => {
 			);
 		});
 	}
+});
+
+describe("the dependency cache lines", () => {
+	const restored = (outcome: "exact" | "partial" | "miss" | "off", matched?: string) => ({
+		outcome,
+		state: Option.none(),
+		matched: matched === undefined ? Option.none<string>() : Option.some(matched),
+		problem: Option.none(),
+	});
+
+	it("names the outcome and, for a hit, the key that matched", () => {
+		assert.strictEqual(formatCacheRestored(restored("exact", "k1")), "Dependency cache: exact hit on k1");
+		assert.strictEqual(
+			formatCacheRestored(restored("partial", "k2")),
+			"Dependency cache: restored the newest store from k2",
+		);
+		assert.strictEqual(
+			formatCacheRestored(restored("miss")),
+			"Dependency cache: miss, the install starts from an empty store",
+		);
+	});
+
+	it("a problem is the operation, the reason and the status, and nothing the backend said", () => {
+		assert.strictEqual(
+			formatCacheProblem({ operation: "restore", reason: "refused", status: 503 }),
+			"Dependency cache: could not restore the store (refused with status 503). The install runs without it.",
+		);
+		assert.strictEqual(
+			formatCacheProblem({ operation: "save", reason: "transferFailed" }),
+			"Dependency cache: could not save the store (transferFailed). The next run will not find this store.",
+		);
+		assert.strictEqual(
+			formatCacheProblem({ operation: "key", reason: "lockfile" }),
+			"Dependency cache: could not work out the store's key (lockfile). The install runs without it.",
+		);
+		assert.include(
+			formatCacheProblem({ operation: "restore", reason: "misconfigured" }),
+			"only reachable from a `uses:` step",
+		);
+	});
+
+	it("a save says where the store went or why nothing was saved", () => {
+		assert.strictEqual(formatCacheSaved({ _tag: "Saved", key: "k" }), "Dependency cache: saved the store under k");
+		assert.strictEqual(
+			formatCacheSaved({ _tag: "Skipped", reason: "notInstalled" }),
+			"Dependency cache: not saved, the install did not finish",
+		);
+		assert.strictEqual(
+			formatCacheSaved({ _tag: "Skipped", reason: "restoredExactly" }),
+			"Dependency cache: not saved, the store was restored exactly and has nothing to add",
+		);
+		assert.strictEqual(
+			formatCacheSaved({ _tag: "Skipped", reason: "emptyStore" }),
+			"Dependency cache: not saved, the store directory is empty or missing",
+		);
+		assert.strictEqual(
+			formatCacheSaved({ _tag: "Failed", problem: { operation: "save", reason: "unreachable" } }),
+			"Dependency cache: could not save the store (unreachable). The next run will not find this store.",
+		);
+	});
+
+	it("a home directory that is not set skips the cache, in plain words", () => {
+		assert.include(formatCacheUnlocated(), "HOME is not set");
+	});
+
+	it("state that could not be written says the store will not be saved", () => {
+		assert.include(formatCacheStateUnsaved(), "will not be saved");
+	});
 });

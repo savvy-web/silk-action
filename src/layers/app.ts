@@ -19,7 +19,8 @@
  * decoded exactly once, in `readInputs`. A config-independent layer is a static
  * `const` instead: layers memoize by reference.
  *
- * `post` needs nothing beyond the default runtime, so it has no layer here.
+ * `post` saves the package manager's store, so it needs the dependency cache and nothing else beyond the default
+ * runtime: (`layers/dependency-cache.ts`, which `post` imports on its own).
  *
  * @module layers/app
  */
@@ -30,15 +31,18 @@ import { Layer } from "effect";
 import { PlanSource } from "../bot/plan-source.js";
 import { Reporter } from "../bot/reporter.js";
 import type { PlanInput } from "../schema/inputs.js";
+import type { DependencyCache } from "../setup/dependency-cache.js";
 import { checkoutLayer } from "./checkout.js";
+import { dependencyCacheLayer } from "./dependency-cache.js";
 
 /**
- * What every plan gets, whatever its source: the checkout, the tool cache and the package manager installer
- * that caches through it. Static, because layers memoize by reference.
+ * What every plan gets, whatever its source: the checkout, the tool cache, the package manager installer
+ * that caches through it and the dependency cache. Static, because layers memoize by reference.
  */
 const sharedLayer = Layer.mergeAll(
 	checkoutLayer,
 	PackageManagerInstaller.layer.pipe(Layer.provideMerge(ToolInstaller.layer)),
+	dependencyCacheLayer,
 );
 
 /**
@@ -50,7 +54,8 @@ const sharedLayer = Layer.mergeAll(
  * without `id-token: write`, and an inline plan has no bot to talk to). `Remote`
  * puts one `OidcTokenIssuer.layerUnmasked` under the plan source and the reporter,
  * which share it. Both get the kit's `Checkout`, `ToolInstaller` (the setup
- * phase's tool cache) and `PackageManagerInstaller` (which caches through it). `ToolInstaller.layer` reads `RUNNER_TOOL_CACHE`,
+ * phase's tool cache), `PackageManagerInstaller` (which caches through it) and `DependencyCache` (the package
+ * manager's store, over the kit's `ActionCache`). `ToolInstaller.layer` reads `RUNNER_TOOL_CACHE`,
  * `RUNNER_OS`, `RUNNER_ARCH` and `RUNNER_TEMP` when it is built, all optional, so
  * building it is no obstacle to a plan with no `setup`; nothing is downloaded
  * until a runtime asks.
@@ -68,7 +73,11 @@ const sharedLayer = Layer.mergeAll(
  */
 export const makeAppLayer = (
 	plan: PlanInput,
-): Layer.Layer<PlanSource | Reporter | Checkout | ToolInstaller | PackageManagerInstaller, never, ActionServices> =>
+): Layer.Layer<
+	PlanSource | Reporter | Checkout | ToolInstaller | PackageManagerInstaller | DependencyCache,
+	never,
+	ActionServices
+> =>
 	plan._tag === "Inline"
 		? Layer.mergeAll(PlanSource.layerInline(plan.json), Reporter.layerNoop, sharedLayer)
 		: Layer.mergeAll(

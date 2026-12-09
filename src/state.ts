@@ -12,10 +12,16 @@
  * later phase can decode — a save `main` reports successful that `post`
  * cannot read.
  *
+ * `DependencyCacheState` is defined beside the cache that makes and consumes it (`setup/dependency-cache.ts`, which
+ * may not import this module) and re-exported here, so the state surface is one import.
+ *
  * @module state
  */
 
 import { Schema } from "effect";
+import { DependencyCacheState } from "./setup/dependency-cache.js";
+
+export { DependencyCacheState };
 
 /**
  * Wall-clock timestamp captured by `main` for post-phase duration reporting.
@@ -30,4 +36,6 @@ export class StartTimeState extends Schema.Class<StartTimeState>("StartTimeState
  */
 export const STATE_KEYS = {
 	startTime: "startTime",
+	/** What `main` leaves for `post` to save the package manager's store. */
+	dependencyCache: "dependencyCache",
 } as const;

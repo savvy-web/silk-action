@@ -98,7 +98,7 @@ A plan that does not decode fails the job. The message names where it failed, as
 
 ## Setup
 
-Status: this build installs a plan's `runtimes`, its `packageManager` and its `install`. A plan with a `cache` is not supported yet: the setup phase fails, after the runtimes and the package manager and before the install runs (see [Cache](#cache)). In this build `pnpm` must be 12 or later: the kit that installs it does not support the layout of earlier versions. The package manager's directory and then the runtimes' are put on a command's `PATH`. Setup does not write `GITHUB_PATH`, so a later step of the workflow does not see them: each version check below runs with none of the runner's command files (`GITHUB_OUTPUT`, `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_STATE`, `GITHUB_STEP_SUMMARY`) in its environment, so the binary cannot write to one.
+Status: this build installs a plan's `runtimes`, its `packageManager` and its `install`, and restores and saves the install's cache when the plan has a `cache` (see [Cache](#cache)). In this build `pnpm` must be 12 or later: the kit that installs it does not support the layout of earlier versions. The package manager's directory and then the runtimes' are put on a command's `PATH`. Setup does not write `GITHUB_PATH`, so a later step of the workflow does not see them: each version check below runs with none of the runner's command files (`GITHUB_OUTPUT`, `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_STATE`, `GITHUB_STEP_SUMMARY`) in its environment, so the binary cannot write to one.
 
 `setup` says what to set up before the operations run. A part left out of it means "do not set that up". There is no detection and no `auto`: every version comes from the plan and is exact. A range, a partial version, a build suffix, a tag such as `latest` and the word `auto` are all refused.
 
@@ -149,7 +149,8 @@ It first reads `RUNNER_ARCH`, with the `RUNNER_OS` it already read, and settles 
 | A `bun` package manager and no `bun` runtime at the same version (the decoder refuses such a plan, so this is an invariant of the action) | `setup: failure` | as above | fails with a message that names the version it needed |
 | The installed package manager does not report the version asked for (the same cases as a runtime's check, with the manager's output shape: one line, an exact version and nothing else) | `setup: failure` | as above | fails with a message that says which |
 | The install command exits non-zero, is ended by a signal, or cannot be started (a workspace that is not there) | `setup: failure` | `setup` lists every runtime and the package manager, which finished first, and no `install` | fails with a message that holds the command (for example `pnpm install --frozen-lockfile`) and its exit code, or the signal, never the install's output. In `frozen` mode a missing or out-of-date lockfile is the manager's refusal, and its exit code is the failure |
-| The plan names a `cache` (this build cannot cache dependencies) | `setup: failure` | as above | fails with "this build cannot cache dependencies yet", before the install runs |
+| The cache cannot be restored (no cache service is reachable, the store's key cannot be worked out, or the service answers badly) | none: the run goes on | `setup.install.cache` is `miss` | one warning on the log: `Dependency cache: could not restore the store`, the reason and, when the service gave one, its HTTP status. The install runs from an empty store |
+| The cache cannot be saved (in `post`) | none: `post` never fails the job | the result is already published | one warning on the log, and the next run does not find the store |
 
 A setup failure is the checkout's: the result is published before the job fails, and `run-finished` is sent. A message is fixed text and the names and versions the plan gave. A host failure also carries the runner's own `RUNNER_OS` or `RUNNER_ARCH` text, or the name of the variable it could not read. A message never carries a download body, a URL, an installer's own detail or a command's output. After a successful setup the action publishes an interim result, as after every phase that is not the last.
 
@@ -197,11 +198,9 @@ The install runs last, and only when the plan names one. The action owns the com
 - Its environment is a command's: the action's inputs, state and credentials removed, throwaway runner command files in place of the action's own, and the setup phase's directories in front of `PATH`. That is hygiene, not a boundary. The action adds `NPM_CONFIG_UPDATE_NOTIFIER=false`, `NPM_CONFIG_FUND=false` and `HUSKY=0`, and for `pnpm` the setting above, in both spellings.
 - It has no time limit of its own: the plan has no field for one. A cancelled run stops it: its process group is sent `SIGTERM` and, 5 seconds later, `SIGKILL`.
 
-`result.setup.install` carries `mode`, `ignoreScripts` and `cache`. It is written only when the install ran and succeeded, and `cache` is `off` in this build.
+`result.setup.install` carries `mode`, `ignoreScripts` and `cache`. It is written only when the install ran and succeeded. `cache` says how the install's cache was restored: `exact`, `partial`, `miss`, or `off` when the plan has no `cache`. A restore that failed is a `miss`.
 
 ## Cache
-
-Status: this build decodes the section and does not act on it. A plan with a `cache` fails the setup phase with "this build cannot cache dependencies yet", after the runtimes and the package manager are set up and before the install runs, so no pushed build ignores a named section.
 
 `cache` names the namespaces the dependency install's cache is saved under and restored from. It belongs to the install, so it needs `setup.install`.
 
@@ -222,6 +221,51 @@ Rules between the fields. The decoder refuses a plan that breaks one:
 
 - A `cache` needs `setup.install`. The decode failure names the path `cache`.
 - A `cache` that can do nothing is refused: no `write` and an empty `read`. The decode failure names the path `cache`.
+
+### What is cached
+
+The package manager's own store, and nothing else. `node_modules` is never cached. The store is the directory the manager keeps downloaded packages in:
+
+| Manager | Linux | macOS |
+| --- | --- | --- |
+| `pnpm` | `~/.local/share/pnpm/store` | `~/Library/pnpm/store` |
+| `npm` | `~/.npm` | `~/.npm` |
+| `bun` | `~/.bun/install/cache` | `~/.bun/install/cache` |
+
+`~` is the runner's `HOME`. The action does not trust the manager to pick that directory. It tells the install where the store is, in every spelling the manager reads (`pnpm_config_store_dir` and `PNPM_CONFIG_STORE_DIR`, `npm_config_cache` and `NPM_CONFIG_CACHE`, `BUN_INSTALL_CACHE_DIR`), so the directory that is cached is the directory the install wrote, even when the runner sets `XDG_DATA_HOME` or the repository's own configuration names another store. A plan's commands are not given these variables.
+
+The macOS values were checked on 2026-12-09 against `pnpm` 12.10.1, `npm` 11.19.1 and `bun` 1.4.5 in a clean environment, and with `XDG_DATA_HOME` set, which moves the `pnpm` store. The Linux values are the kit's table and the managers' documentation, and were not run here. `pnpm` adds a `v11` directory under its store, which is inside what is cached.
+
+When `HOME` is not set, the store cannot be placed. The action logs one warning, restores nothing, and the install runs without a cache. Nothing is saved.
+
+### What identifies a store
+
+A store is identified by the namespace, the operating system, the CPU architecture and the package manager's name and version. No lockfile and no branch identify one. A store only gains what the installs need: a newer lockfile adds packages and never takes the old ones away. So the newest store of an identity is the best place to start, and it is saved again once it has grown. A new package manager version is a new store. A store that grew stale is replaced by the next save, because a restore takes the newest one.
+
+The key is `<namespace>-store-<platform>-<arch>-<manager>@<version>-<generation>`, for example `deps-store-linux-x64-pnpm@12.10.1-8d3d8993e3226943`. A pre-release version is written with `_` for its `-`, so the store of `12.10.1` is never found by the key of `12.10.1-beta.1`.
+
+The generation is there because of the cache service, not because of the store. The service cannot overwrite an entry, so a store that grew needs a new entry to be saved into. The generation is the first 16 hex characters of the hash of the manager's lockfile in the workspace (`pnpm-lock.yaml`, `package-lock.json` or `npm-shrinkwrap.json`, `bun.lock` or `bun.lockb`), the same hash `hashFiles` computes in a workflow, or `nolock` when there is none. A service that can overwrite would drop it. A plan with no lockfile therefore saves once and never again after an exact hit, which is accepted.
+
+A restore asks for the exact key first, then for the newest entry of each namespace in turn: the `write` namespace, then the `read` namespaces in order, each once. `exact` means the exact key was found. `partial` means another store of the identity was restored. `miss` means nothing was found, and the install starts from an empty store.
+
+### When it is saved
+
+The restore happens in the setup phase, before the install. The save happens in `post`, after the job's last step, from the state the setup phase recorded. A store is saved only when all of these hold:
+
+- the plan's `cache` has a `write` namespace;
+- the install finished;
+- the restore was not an exact hit, because an exact hit has nothing to add;
+- the store directory is not empty.
+
+A skipped save logs why. A plan with no `write` namespace records nothing for `post` to save and logs only at debug level.
+
+### A cache failure never fails the run
+
+The cache is an optimisation. A restore that fails is logged as one warning and counts as a miss, and the install runs. A save that fails is logged as one warning and the job's verdict is unchanged. The warning carries a reason (`misconfigured`, `unreachable`, `refused`, `archiveFailed`, `transferFailed`, or `lockfile` when the lockfile could not be read) and the HTTP status when the service gave one. It carries nothing else the service said.
+
+The cache service is reachable only from a `uses:` step. Under a `run:` step, or with a runner that has no service, the reason is `misconfigured` and the warning says so. A transport failure is retried by the kit before it is given up on, which can take tens of seconds a call.
+
+A restore puts the files on disk as the service gave them. A namespace that other workflows can write to can therefore put files into the store, so read only namespaces your own runs write.
 
 ## The events
 
@@ -291,7 +335,7 @@ The same document is the `result` output, the `result` field of the `run-finishe
 | `conclusion` | `success` only when every phase and every operation succeeded; otherwise `failure`. |
 | `phases` | The phases that ran, in order: `plan`, `checkout` (only when the plan has one), `setup` (only when the plan has one) and `operations`. A run that stops early lists only the phases that ran, with the failed one last. Each has a `name`, a `conclusion` (`success` or `failure`) and a `durationMs`. |
 | `checkout` | The `ref` and `sha` the checkout landed on. Absent when the plan has no checkout or the checkout did not happen. |
-| `setup` | Optional. Absent when the plan named no setup, and when the run stopped before the setup phase (a refused runner or a failed checkout). What the setup phase finished, by name and exact version only: `runtimes` (a list of `name` and `version`), `packageManager` (`name`, `version`, and `integrity` when the plan named one) and `install` (`mode`, `ignoreScripts` and `cache`, one of `exact`, `partial`, `miss` or `off`). After a failed setup it holds what finished. Every string in it is a closed set or one of the plan's own patterns, so it cannot carry free text. This build writes `runtimes` (the ones that finished, in plan order), `packageManager` (when it finished) and `install` (when it ran and succeeded, with `cache` always `off`). |
+| `setup` | Optional. Absent when the plan named no setup, and when the run stopped before the setup phase (a refused runner or a failed checkout). What the setup phase finished, by name and exact version only: `runtimes` (a list of `name` and `version`), `packageManager` (`name`, `version`, and `integrity` when the plan named one) and `install` (`mode`, `ignoreScripts` and `cache`, one of `exact`, `partial`, `miss` or `off`). After a failed setup it holds what finished. Every string in it is a closed set or one of the plan's own patterns, so it cannot carry free text. This build writes `runtimes` (the ones that finished, in plan order), `packageManager` (when it finished) and `install` (when it ran and succeeded, with `cache` saying how the cache was restored). |
 | `operations` | One entry per operation, in plan order: `id`, `conclusion`, `exitCode` (optional) and `durationMs`. |
 
 An operation's `conclusion` is `success`, `failure`, `timed_out` or `skipped`. `exitCode` is absent when there is none: the operation was skipped, was killed by a signal or on a timeout, or could not start.

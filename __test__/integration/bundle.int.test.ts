@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +9,7 @@ import { Schema } from "effect";
 import { PlanIdentity, ResultIdentity } from "../../src/contract/identity.js";
 import { manifest, runnerInputs } from "../utils/action-manifest.js";
 import { startFakeBot } from "../utils/fake-bot.js";
+import { startFakeCache } from "../utils/fake-cache.js";
 import type { ActionRun, RunBundleOptions } from "../utils/runner.js";
 import { runBundleAsync } from "../utils/runner.js";
 
@@ -309,8 +310,10 @@ describe("dist/ run as the runner runs it", () => {
 		//
 		// What the fake does for an install is what the tests read back: it records its arguments and a few
 		// variables it should and should not have, in `installed` in its working directory (the workspace), and
-		// answers as `install` says: `ok`, `fail` (exit 1) or `hang` (writes `$FAKE_PID_FILE`, ignores SIGTERM).
-		type InstallBehaviour = "ok" | "fail" | "hang";
+		// answers as `install` says: `ok`, `fail` (exit 1), `hang` (writes `$FAKE_PID_FILE`, ignores SIGTERM) or `store`
+		// (writes a file into the store directory the action named, `$FAKE_STORE_FILE` or `file`, as a real manager would).
+		// It always records the two spellings of the store directory it was given in `store-env`.
+		type InstallBehaviour = "ok" | "fail" | "hang" | "store";
 
 		const fakePnpm = (version: string, install: InstallBehaviour) =>
 			[
@@ -320,6 +323,13 @@ describe("dist/ run as the runner runs it", () => {
 				"install)",
 				`  printf 'FAKE-PNPM-INSTALL %s\\n' "$*"`,
 				`  printf 'args=%s husky=%s fund=%s notifier=%s inputs=%s runtime=%s oidc=%s\\n' "$*" "$HUSKY" "$NPM_CONFIG_FUND" "$NPM_CONFIG_UPDATE_NOTIFIER" "\${INPUT_PLAN:-unset}" "\${ACTIONS_RUNTIME_TOKEN:-unset}" "\${ACTIONS_ID_TOKEN_REQUEST_URL:-unset}" > installed`,
+				`  printf '%s|%s' "\${pnpm_config_store_dir:-unset}" "\${PNPM_CONFIG_STORE_DIR:-unset}" > store-env`,
+				...(install === "store"
+					? [
+							'  mkdir -p "$pnpm_config_store_dir/v11"',
+							`  printf 'data' > "$pnpm_config_store_dir/v11/\${FAKE_STORE_FILE:-file}"`,
+						]
+					: []),
 				...(install === "fail" ? ["  exit 1"] : []),
 				...(install === "hang"
 					? ["  trap '' TERM", `  printf '%s' "$$" > "$FAKE_PID_FILE"`, "  while :; do sleep 1; done"]
@@ -460,28 +470,174 @@ describe("dist/ run as the runner runs it", () => {
 			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
 		}, 30_000);
 
-		it("a plan with a cache is not supported yet: the setup phase fails before the install runs", async () => {
-			const plan = {
-				...withSetup(installSetup, [{ id: "one", command: "echo one" }]),
-				cache: { write: "deps", read: [] },
+		describe("the dependency cache", () => {
+			/** The plan: an install with the cache, and operations that read what the install and the restore left. */
+			const cachedPlan = (operations: ReadonlyArray<Op>, cache: unknown = { write: "deps", read: [] }) => ({
+				...withSetup(installSetup, operations),
+				cache,
+			});
+
+			/** A runner home and a workspace of the test's own, both removed afterwards. */
+			const scratch = async <A>(use: (dirs: { readonly home: string; readonly workspace: string }) => Promise<A>) => {
+				const root = mkdtempSync(join(tmpdir(), "action-cache-"));
+				const home = join(root, "home");
+				const workspace = join(root, "workspace");
+				mkdirSync(home);
+				mkdirSync(workspace);
+				try {
+					return await use({ home, workspace });
+				} finally {
+					rmSync(root, { recursive: true, force: true });
+				}
 			};
-			const run = await runBundleAsync({
-				distDir,
-				inputs: runnerInputs({ plan: JSON.stringify(plan) }),
-				toolCache: [...seeded, seededPnpm("12.10.1")],
-			});
-			assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
-			const result = await resultOf(run, "setup, cache");
-			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:failure"]);
-			assert.deepStrictEqual(result.setup, {
-				runtimes: [{ name: "node", version: "22.11.0" }],
-				packageManager: { name: "pnpm", version: "12.10.1" },
-			});
-			const output = run.main.stdout + run.main.stderr;
-			assert.include(output, "this build cannot cache dependencies yet");
-			assert.notInclude(output, "FAKE-PNPM-INSTALL");
-			assert.notInclude(output, "$ pnpm install");
-		}, 30_000);
+
+			const warningsOf = (run: ActionRun) =>
+				linesOf(run.main.stdout + run.main.stderr + run.post.stdout + run.post.stderr).filter((line) =>
+					line.startsWith("::warning::"),
+				);
+
+			it("with no cache service reachable from here it is one warning and a miss, and the install still runs", async () => {
+				await scratch(async ({ home, workspace }) => {
+					const run = await runBundleAsync({
+						distDir,
+						inputs: runnerInputs({ plan: JSON.stringify(cachedPlan([{ id: "seen", command: "cat installed" }])) }),
+						toolCache: [...seeded, seededPnpm("12.10.1", "store")],
+						runner: { HOME: home, GITHUB_WORKSPACE: workspace },
+						unset: ["ACTIONS_RESULTS_URL", "ACTIONS_RUNTIME_TOKEN"],
+					});
+					assert.strictEqual(run.main.status, 0, run.main.stdout + run.main.stderr);
+					const result = await resultOf(run, "setup, cache without a backend");
+					assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:success", "operations:success"]);
+					assert.deepStrictEqual((result.setup as { readonly install: unknown }).install, {
+						mode: "frozen",
+						ignoreScripts: true,
+						cache: "miss",
+					});
+					assert.deepStrictEqual(warningsOf(run), [
+						"::warning::Dependency cache: could not restore the store (misconfigured). The Actions cache is only reachable from a `uses:` step, never from `run:`. The install runs without it.",
+					]);
+					assert.include(run.main.stdout, "FAKE-PNPM-INSTALL");
+					// The backend is unreachable from here, so `post` has nothing to save and says nothing about it.
+					assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+					assert.notInclude(run.post.stdout, "Dependency cache");
+				});
+			}, 30_000);
+
+			it("restores, installs and saves across main and post, and an exact hit saves nothing again", async () => {
+				const service = await startFakeCache();
+				try {
+					await scratch(async ({ home, workspace }) => {
+						const store = `${home}/.local/share/pnpm/store`;
+						const key = "deps-store-linux-x64-pnpm@12.10.1-nolock";
+						const operations: ReadonlyArray<Op> = [{ id: "seen", command: `cat '${store}/v11/file'; echo` }];
+						const base = {
+							distDir,
+							inputs: runnerInputs({ plan: JSON.stringify(cachedPlan(operations)) }),
+							runner: { HOME: home, GITHUB_WORKSPACE: workspace, ...service.runnerEnv },
+						};
+						const cacheOf = (result: Record<string, unknown>) =>
+							(result.setup as { readonly install: { readonly cache: string } }).install.cache;
+
+						// 1. Nothing is cached: a miss. The install writes the store it was told about, and `post` saves it.
+						const first = await runBundleAsync({ ...base, toolCache: [...seeded, seededPnpm("12.10.1", "store")] });
+						assert.strictEqual(first.main.status, 0, first.main.stdout + first.main.stderr);
+						assert.strictEqual(cacheOf(await resultOf(first, "cache, first run")), "miss");
+						assert.include(first.main.stdout, "Dependency cache: miss");
+						assert.strictEqual(
+							readFileSync(join(workspace, "store-env"), "utf8"),
+							`${store}|${store}`,
+							"the install was not told the store directory in both spellings",
+						);
+						assert.strictEqual(first.post.status, 0, first.post.stdout + first.post.stderr);
+						assert.include(first.post.stdout, `Dependency cache: saved the store under ${key}`);
+						assert.deepStrictEqual(
+							service.entries().map(({ key: saved, finalized }) => ({ key: saved, finalized })),
+							[{ key, finalized: true }],
+						);
+						assert.isAbove(service.entries()[0]?.bytes ?? 0, 0);
+						assert.deepStrictEqual(warningsOf(first), []);
+
+						// 2. The store is gone from the runner and the cache holds it: an exact hit puts it back, and the
+						// install (which writes nothing this time) runs on top of it. Nothing is saved again.
+						rmSync(join(home, ".local"), { recursive: true, force: true });
+						const callsBefore = service.calls().length;
+						const second = await runBundleAsync({ ...base, toolCache: [...seeded, seededPnpm("12.10.1", "ok")] });
+						assert.strictEqual(second.main.status, 0, second.main.stdout + second.main.stderr);
+						assert.strictEqual(cacheOf(await resultOf(second, "cache, second run")), "exact");
+						assert.include(second.main.stdout, `Dependency cache: exact hit on ${key}`);
+						assert.include(linesOf(second.main.stdout), "data", "the restored store was not on disk for the operation");
+						assert.strictEqual(second.post.status, 0, second.post.stdout + second.post.stderr);
+						assert.include(second.post.stdout, "Dependency cache: not saved, the store was restored exactly");
+						assert.deepStrictEqual(service.calls().slice(callsBefore), ["GetCacheEntryDownloadURL"]);
+						assert.strictEqual(service.entries().length, 1);
+
+						// 3. A changed lockfile is a new generation: the older store of the same identity is restored (partial),
+						// the install grows it, and `post` saves it under the new key. The old entry stays.
+						rmSync(join(home, ".local"), { recursive: true, force: true });
+						writeFileSync(join(workspace, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+						const third = await runBundleAsync({
+							...base,
+							toolCache: [...seeded, seededPnpm("12.10.1", "store")],
+							runner: { ...base.runner, FAKE_STORE_FILE: "grown" },
+						});
+						assert.strictEqual(third.main.status, 0, third.main.stdout + third.main.stderr);
+						assert.strictEqual(cacheOf(await resultOf(third, "cache, third run")), "partial");
+						assert.include(third.main.stdout, `Dependency cache: restored the newest store from ${key}`);
+						assert.strictEqual(third.post.status, 0, third.post.stdout + third.post.stderr);
+						const keys = service.entries().map((entry) => entry.key);
+						assert.strictEqual(keys.length, 2, `expected a second entry, the cache holds ${JSON.stringify(keys)}`);
+						assert.strictEqual(keys[0], key);
+						assert.match(keys[1] ?? "", /^deps-store-linux-x64-pnpm@12\.10\.1-[0-9a-f]{16}$/u);
+						assert.deepStrictEqual(warningsOf(third), []);
+					});
+				} finally {
+					await service.close();
+				}
+			}, 90_000);
+
+			it("a failed install saves nothing: the state says the install did not finish", async () => {
+				const service = await startFakeCache();
+				try {
+					await scratch(async ({ home, workspace }) => {
+						const run = await runBundleAsync({
+							distDir,
+							inputs: runnerInputs({ plan: JSON.stringify(cachedPlan([{ id: "one", command: "echo one" }])) }),
+							toolCache: [...seeded, seededPnpm("12.10.1", "fail")],
+							runner: { HOME: home, GITHUB_WORKSPACE: workspace, ...service.runnerEnv },
+						});
+						assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
+						assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+						assert.include(run.post.stdout, "Dependency cache: not saved, the install did not finish");
+						assert.deepStrictEqual(service.entries(), []);
+					});
+				} finally {
+					await service.close();
+				}
+			}, 30_000);
+
+			it("a plan that only reads restores and never saves", async () => {
+				const service = await startFakeCache();
+				try {
+					await scratch(async ({ home, workspace }) => {
+						const run = await runBundleAsync({
+							distDir,
+							inputs: runnerInputs({
+								plan: JSON.stringify(cachedPlan([{ id: "one", command: "echo one" }], { read: ["main"] })),
+							}),
+							toolCache: [...seeded, seededPnpm("12.10.1", "store")],
+							runner: { HOME: home, GITHUB_WORKSPACE: workspace, ...service.runnerEnv },
+						});
+						assert.strictEqual(run.main.status, 0, run.main.stdout + run.main.stderr);
+						assert.include(run.main.stdout, "Dependency cache: miss");
+						assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+						assert.deepStrictEqual(service.entries(), []);
+						assert.deepStrictEqual(service.calls(), ["GetCacheEntryDownloadURL"]);
+					});
+				} finally {
+					await service.close();
+				}
+			}, 30_000);
+		});
 
 		it("a cancelled run does not leave its install running, even one that ignores SIGTERM", async () => {
 			const directory = mkdtempSync(join(tmpdir(), "action-cancel-install-"));
@@ -1256,6 +1412,18 @@ describe("dist/ carries no heavy engine", () => {
 		it(`contains no ${needle}`, () => {
 			for (const { file, source } of bundles) {
 				assert.notInclude(source.toLowerCase(), needle, `${needle} reached dist/${file}`);
+			}
+		});
+	}
+
+	// The dependency cache is in BOTH bundles: `main` restores the store and `post` saves it. The kit's blob
+	// transport is plain `HttpClient` (the `x-ms-blob-type` header names the Azure blob service it talks to,
+	// the SDK is not bundled), so the `@azure` absence above is a claim about a bundle that does carry the cache:
+	// these needles are its positive control. `CreateCacheEntry` is the Twirp method a save reserves with.
+	for (const needle of ["CreateCacheEntry", "GetCacheEntryDownloadURL", "x-ms-blob-type"]) {
+		it(`carries ${needle} in main.js and in post.js: the cache transport is the kit's own, over HttpClient`, () => {
+			for (const { file, source } of bundles) {
+				assert.include(source, needle, `${needle} is not in dist/${file}, so the cache is not where it should be`);
 			}
 		});
 	}

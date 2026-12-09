@@ -608,6 +608,251 @@ jobs:
             pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
           done
 
+  # The dependency cache, on a real runner against the real Actions cache service: the one place the
+  # restore, the save in `post` and the service's own rules (entries are immutable, restore keys are
+  # prefixes) meet. The unit and bundle suites run the same code against doubles. Each job runs the bundle
+  # through `uses:` because the cache is reachable only from a `uses:` step, never from `run:`. The three
+  # jobs run in order under one namespace per run attempt, and the last job deletes what they saved.
+  # `act` has no cache service, so run `act -j test` locally; these jobs are for the runner.
+
+  # Nothing is cached under this run's namespace: a miss, the install fills the store, and `post` saves it.
+  cache-save:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NAMESPACE: t${{ github.run_id }}a${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: action
+          persist-credentials: false
+
+      - name: Put the fixture project in the workspace
+        run: cp -R action/.github/fixtures/install-pnpm/. .
+
+      - name: Run a plan that installs with the cache
+        id: plan
+        uses: ./action/.github/actions/local
+        with:
+          plan: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-cache-save",
+              "setup": {
+                "runtimes": [{ "name": "node", "version": "26.14.0" }],
+                "packageManager": {
+                  "name": "pnpm",
+                  "version": "12.10.1",
+                  "integrity": "sha512.ba40a37eb1a370d60fea8c4cf1d364c13bcccef518e98ad2bcee954f539d38da37458e58261a3fa55e06523450ea0ffff9f497b135be41f2c15c1642bacace6c"
+                },
+                "install": { "mode": "frozen", "ignoreScripts": true }
+              },
+              "cache": { "write": "${{ env.NAMESPACE }}", "read": [] },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "resolves",
+                  "name": "The dependency resolves from node_modules",
+                  "command": "case \"$(node -p \"require.resolve('ms')\")\" in \"$PWD\"/node_modules/*) ;; *) echo \"ms does not resolve from node_modules\"; exit 1 ;; esac"
+                }
+              ]
+            }
+
+      - name: Assert the cache outcome is miss
+        env:
+          CONCLUSION: ${{ steps.plan.outputs.conclusion }}
+          RESULT: ${{ steps.plan.outputs.result }}
+        run: |
+          test "$CONCLUSION" = "success" || { echo "::error::expected conclusion success, got $CONCLUSION"; exit 1; }
+          got="$(echo "$RESULT" | jq -r '.setup.install.cache')"
+          test "$got" = "miss" || { echo "::error::expected setup.install.cache miss, got $got"; exit 1; }
+          echo "$RESULT" | jq -e '
+            (.phases | map(.name + ":" + .conclusion)) == ["plan:success", "setup:success", "operations:success"]
+            and (.setup.packageManager | .name + " " + .version) == "pnpm 12.10.1"
+            and .setup.install.mode == "frozen"' || { echo "::error::unexpected result: $RESULT"; exit 1; }
+
+      - name: Validate the result payload against the committed schema
+        env:
+          RESULT: ${{ steps.plan.outputs.result }}
+        run: |
+          url="$(echo "$RESULT" | jq -r '.["$schema"]')"
+          document="action/$(echo "$url" | sed -E 's#^https://raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+/##')"
+          test -f "$document" || { echo "::error::\$schema names $url, but $document is not committed"; exit 1; }
+          echo "$RESULT" > "$RUNNER_TEMP/result.json"
+          pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
+
+  # The same project: the store `cache-save` saved is found under the exact key (the same OS, architecture, pnpm version and lockfile).
+  cache-restore:
+    needs: cache-save
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NAMESPACE: t${{ github.run_id }}a${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: action
+          persist-credentials: false
+
+      - name: Put the fixture project in the workspace
+        run: cp -R action/.github/fixtures/install-pnpm/. .
+
+      - name: Run a plan that installs with the cache
+        id: plan
+        uses: ./action/.github/actions/local
+        with:
+          plan: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-cache-restore",
+              "setup": {
+                "runtimes": [{ "name": "node", "version": "26.14.0" }],
+                "packageManager": {
+                  "name": "pnpm",
+                  "version": "12.10.1",
+                  "integrity": "sha512.ba40a37eb1a370d60fea8c4cf1d364c13bcccef518e98ad2bcee954f539d38da37458e58261a3fa55e06523450ea0ffff9f497b135be41f2c15c1642bacace6c"
+                },
+                "install": { "mode": "frozen", "ignoreScripts": true }
+              },
+              "cache": { "write": "${{ env.NAMESPACE }}", "read": [] },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "resolves",
+                  "name": "The dependency resolves from node_modules",
+                  "command": "case \"$(node -p \"require.resolve('ms')\")\" in \"$PWD\"/node_modules/*) ;; *) echo \"ms does not resolve from node_modules\"; exit 1 ;; esac"
+                }
+              ]
+            }
+
+      - name: Assert the cache outcome is exact
+        env:
+          CONCLUSION: ${{ steps.plan.outputs.conclusion }}
+          RESULT: ${{ steps.plan.outputs.result }}
+        run: |
+          test "$CONCLUSION" = "success" || { echo "::error::expected conclusion success, got $CONCLUSION"; exit 1; }
+          got="$(echo "$RESULT" | jq -r '.setup.install.cache')"
+          test "$got" = "exact" || { echo "::error::expected setup.install.cache exact, got $got"; exit 1; }
+          echo "$RESULT" | jq -e '
+            (.phases | map(.name + ":" + .conclusion)) == ["plan:success", "setup:success", "operations:success"]
+            and (.setup.packageManager | .name + " " + .version) == "pnpm 12.10.1"
+            and .setup.install.mode == "frozen"' || { echo "::error::unexpected result: $RESULT"; exit 1; }
+
+      - name: Validate the result payload against the committed schema
+        env:
+          RESULT: ${{ steps.plan.outputs.result }}
+        run: |
+          url="$(echo "$RESULT" | jq -r '.["$schema"]')"
+          document="action/$(echo "$url" | sed -E 's#^https://raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+/##')"
+          test -f "$document" || { echo "::error::\$schema names $url, but $document is not committed"; exit 1; }
+          echo "$RESULT" > "$RUNNER_TEMP/result.json"
+          pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
+
+  # A project with one more dependency, so another lockfile and another key: the older store is restored through the restore key (partial), the install grows it, and `post` saves it under the new key.
+  cache-grow:
+    needs: cache-restore
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NAMESPACE: t${{ github.run_id }}a${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: action
+          persist-credentials: false
+
+      - name: Put the fixture project in the workspace
+        run: cp -R action/.github/fixtures/install-pnpm-grown/. .
+
+      - name: Run a plan that installs with the cache
+        id: plan
+        uses: ./action/.github/actions/local
+        with:
+          plan: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-cache-grow",
+              "setup": {
+                "runtimes": [{ "name": "node", "version": "26.14.0" }],
+                "packageManager": {
+                  "name": "pnpm",
+                  "version": "12.10.1",
+                  "integrity": "sha512.ba40a37eb1a370d60fea8c4cf1d364c13bcccef518e98ad2bcee954f539d38da37458e58261a3fa55e06523450ea0ffff9f497b135be41f2c15c1642bacace6c"
+                },
+                "install": { "mode": "frozen", "ignoreScripts": true }
+              },
+              "cache": { "write": "${{ env.NAMESPACE }}", "read": [] },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "resolves",
+                  "name": "The dependency resolves from node_modules",
+                  "command": "case \"$(node -p \"require.resolve('ms')\")\" in \"$PWD\"/node_modules/*) ;; *) echo \"ms does not resolve from node_modules\"; exit 1 ;; esac"
+                }
+              ]
+            }
+
+      - name: Assert the cache outcome is partial
+        env:
+          CONCLUSION: ${{ steps.plan.outputs.conclusion }}
+          RESULT: ${{ steps.plan.outputs.result }}
+        run: |
+          test "$CONCLUSION" = "success" || { echo "::error::expected conclusion success, got $CONCLUSION"; exit 1; }
+          got="$(echo "$RESULT" | jq -r '.setup.install.cache')"
+          test "$got" = "partial" || { echo "::error::expected setup.install.cache partial, got $got"; exit 1; }
+          echo "$RESULT" | jq -e '
+            (.phases | map(.name + ":" + .conclusion)) == ["plan:success", "setup:success", "operations:success"]
+            and (.setup.packageManager | .name + " " + .version) == "pnpm 12.10.1"
+            and .setup.install.mode == "frozen"' || { echo "::error::unexpected result: $RESULT"; exit 1; }
+
+      - name: Validate the result payload against the committed schema
+        env:
+          RESULT: ${{ steps.plan.outputs.result }}
+        run: |
+          url="$(echo "$RESULT" | jq -r '.["$schema"]')"
+          document="action/$(echo "$url" | sed -E 's#^https://raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+/##')"
+          test -f "$document" || { echo "::error::\$schema names $url, but $document is not committed"; exit 1; }
+          echo "$RESULT" > "$RUNNER_TEMP/result.json"
+          pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
+
+  # `post` saves after a job's last step, so what it saved can only be read from a later job. Two entries must
+  # exist under the run's namespace: the one `cache-save` made, and the one `cache-grow` added. An exact hit
+  # makes no entry, so `cache-restore` adding one would make three.
+  cache-verify:
+    needs: cache-grow
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    env:
+      NAMESPACE: t${{ github.run_id }}a${{ github.run_attempt }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: The run's namespace holds exactly two entries
+        run: |
+          keys="$(gh cache list --repo "$GITHUB_REPOSITORY" --key "$NAMESPACE-store-linux-x64-pnpm@12.10.1-" --limit 100 --json key --jq '.[].key' | sort)"
+          echo "entries under $NAMESPACE:"
+          echo "$keys"
+          count="$(printf '%s\n' "$keys" | grep -c . || true)"
+          test "$count" = "2" || { echo "::error::expected 2 cache entries under $NAMESPACE, got $count"; exit 1; }
+
+  # Deletes what the cache jobs saved, whether they passed or not. `actions: write` is on this job alone.
+  cache-cleanup:
+    if: ${{ always() }}
+    needs: [cache-save, cache-restore, cache-grow, cache-verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    env:
+      NAMESPACE: t${{ github.run_id }}a${{ github.run_attempt }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Delete the run's cache entries
+        run: |
+          gh cache list --repo "$GITHUB_REPOSITORY" --key "$NAMESPACE-" --limit 100 --json id --jq '.[].id' |
+            while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY"; done
+
   # A manual probe: dispatch with `cancel-probe` on, then cancel the run to see the action stop its command.
   # It is expected to be cancelled, and never runs on push or pull_request.
   cancel-probe:
