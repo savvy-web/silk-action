@@ -422,8 +422,7 @@ describe("the runner harness", () => {
 				{ phaseTimeoutMs: 3000 },
 			);
 			const elapsed = Date.now() - started;
-			const wrote = await until(() => existsSync(pidFile), 1000);
-			assert.isTrue(wrote, "the command had not started when the harness's timeout fired");
+			assert.isTrue(existsSync(pidFile), "the command had not started when the harness's timeout fired");
 			pids.push(...readFileSync(pidFile, "utf8").trim().split("\n").map(Number));
 			assert.lengthOf(pids, 2, "the command had not started when the harness's timeout fired");
 			// The run came back shortly after the timeout, not when the command would have ended.

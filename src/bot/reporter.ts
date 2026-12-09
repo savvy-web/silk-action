@@ -149,8 +149,7 @@ class Undelivered extends Data.TaggedError("Undelivered")<{
 }> {}
 
 /** A failure worth another attempt: no answer at all, or a transient status. */
-const isTransient = (error: Undelivered): boolean =>
-	error.reason === "transport" || isTransientStatus(Number(error.reason));
+const isTransient = (error: Undelivered): boolean => error.noAnswer || isTransientStatus(Number(error.reason));
 
 const deliver = (
 	issuer: Context.Service.Shape<typeof OidcTokenIssuer>,
