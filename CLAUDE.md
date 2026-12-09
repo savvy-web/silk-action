@@ -43,7 +43,7 @@ During development, work happens directly on `dev` (or `main`). There are no fea
 
 ### The kit link
 
-`pnpm-workspace.yaml` carries a machine-local `file:` override for `@effected/github-actions`, pointing at an unreleased build in a sibling checkout of `effected` (`../../spencerbeggs/effected/packages/github-actions/dist/prod/npm/pkg`). Upstream tracks the work in [effected#1632](https://github.com/spencerbeggs/effected/issues/1632). The build reports version `0.40.3` and will be released as `0.41.0`. This repository uses it for `Checkout` as a service and for `ActionEnvironment`'s `all` with `ChildEnv.withhold`. The dogfood mailbox under `.claude/dogfood/` (gitignored) carries the handoffs.
+`pnpm-workspace.yaml` carries two machine-local `file:` overrides, for `@effected/github-actions` and `@effected/git`, each pointing at an unreleased build in a sibling checkout of `effected` (`../../spencerbeggs/effected/packages/<package>/dist/prod/npm/pkg`). Upstream tracks the work in [effected#1632](https://github.com/spencerbeggs/effected/issues/1632). The `@effected/github-actions` build reports version `0.40.3` and will be released as `0.41.0`. This repository uses it for `Checkout` as a service, for `ActionEnvironment`'s `pickGitHub`, `pickRunner` and `all` (with `ChildEnv.withhold`), for `ActionInput.trimmed`, `Checkout.classify` and `TestOidcRunner`. `@effected/git` is linked because the kit's `Checkout` lists the remote with `git ls-remote --symref`, and only the unreleased build has that `symref` option: against the registry's `0.44.0` the option is ignored, the listing names no `HEAD`, and a default-branch checkout fails. A plan always pins a full commit, so this action's own checkouts list nothing; the link keeps the installed pair consistent with what the kit's `Checkout` was built and tested against. The dogfood mailbox under `.claude/dogfood/` (gitignored) carries the handoffs.
 
 While the link is in place:
 
@@ -52,10 +52,10 @@ While the link is in place:
 
 To remove the link, in this order:
 
-1. Wait for the upstream release of `@effected/github-actions`.
-2. Delete the override from `pnpm-workspace.yaml`.
+1. Wait for the upstream release of `@effected/github-actions` and of the `@effected/git` that carries `symref`.
+2. Delete both overrides from `pnpm-workspace.yaml`.
 3. Install from the registry with a clean `node_modules` (`pnpm install`).
-4. Move the hand-written `@effected/git` range in `package.json` into the catalog, if the release's catalog carries it. Check the other hand-written `@effected/*` ranges (`@effected/github`, `@effected/jwt`) the same way.
+4. Raise the hand-written `@effected/git` range in `package.json` to the release that carries `symref` (or move it into the catalog, if the release's catalog carries it). Check the other hand-written `@effected/*` ranges (`@effected/github`, `@effected/jwt`) the same way.
 5. Run the gates: `pnpm lint:md && pnpm lint && pnpm build && pnpm test`, `pnpm validate` and `pnpm schema:check`.
 
 ## Commands
@@ -79,11 +79,11 @@ To remove the link, in this order:
 - **Structural guards live in the suite** (`__test__/unit/structure.test.ts`): test placement (`unit/` or `integration/*.int.test.ts`, nowhere else), the `@effect/vitest` harness, engine confinement (`src/` imports neither `@effected/github` nor octokit), and contract purity (`src/contract/` imports only `effect` and `@effected/schemastore`).
 - **The contract rules** (also pinned by tests; see `docs/04-contract.md`): a command runs as exactly `bash --noprofile --norc -eo pipefail -c <command>`; no command output is ever sent to the bot (events and results carry ids, conclusions, exit codes and durations only); plans decode strictly, so an unknown key anywhere is an error; `api-url` must be `https`, with plain `http` only for `localhost`, `127.0.0.1` or `[::1]`; an OIDC token is minted fresh for every request to the bot, for the audience `api-url`.
 - **Command output is not filtered** (owner decision, 2026-12-08). A command's output goes to the runner unchanged, so workflow commands it prints take effect, as in a `run:` step. The environment a command receives has the action's inputs, state and credentials removed; that is hygiene, not a sandbox. Do not add filtering or sandboxing without the owner.
-- **Octokit in `dist/main.js` is expected.** The kit's `Checkout.layer` builds a REST client for two reads, so the bundle for an entry that checks out carries octokit; `post.js` does not. The bundle test (`__test__/integration/bundle.int.test.ts`, the case about `main.js` and the kit's `Checkout`) pins this with its removal condition. It is not a shim and not a leak.
+- **Octokit is in neither bundle.** The kit's `Checkout` is git-only, so nothing in `dist/main.js` or `dist/post.js` reaches `@effected/github` or octokit, and no bundle carries the YAML engine. The bundle test (`__test__/integration/bundle.int.test.ts`) scans both entries for octokit, ajv, Azure, Sigstore and the YAML engine, each with a positive control; `structure.test.ts` forbids `src/` from importing `@effected/github` or octokit. A needle appearing is a leak to chase, not an expectation to record.
 
 ## Shim register
 
-Local stand-ins for kit surfaces that were checked and found absent live in `src/shims/<contract>.ts`, one module per missing contract. **Re-audited 2026-12-08 against `@effected/github-actions@0.40.3` (the linked unreleased build, see the kit link above), `@effected/schemastore@0.36.0` and `@effected/plugin@0.8.2`: both removal conditions below read as MET upstream.** The shims are still in place pending their removal in a follow-up; the rows stay until then. Checked in the linked build's declarations: `Action.run` takes `stepDebugLogLevel` (default `true`) and lowers `References.MinimumLogLevel` to `Debug` under `RUNNER_DEBUG=1`, so the step-debug shim re-provides the level the kit already sets; and `ActionManifest` ships `decode`/`read` plus `ActionManifest.runnerInputs` and `ActionManifest.diff`, which the test-side manifest decoder duplicates. Restamp with the version and date at every kit bump; an unstamped register is the fossil it exists to prevent.
+Local stand-ins for kit surfaces that were checked and found absent live in `src/shims/<contract>.ts`, one module per missing contract. **Re-audited 2026-12-08 against `@effected/github-actions@0.40.3` (the linked unreleased build of round 3, see the kit link above), `@effected/schemastore@0.36.0` and `@effected/plugin@0.8.2`: both rows' declarations were read again in the linked build, and both removal conditions below read as MET upstream.** The shims are still in place pending their removal in a follow-up; the rows stay until then. Checked in the linked build's declarations: `Action.run` takes `stepDebugLogLevel` (default `true`) and lowers `References.MinimumLogLevel` to `Debug` under `RUNNER_DEBUG=1`, so the step-debug shim re-provides the level the kit already sets; and `ActionManifest` ships `decode`/`read` plus `ActionManifest.runnerInputs` and `ActionManifest.diff`, which the test-side manifest decoder duplicates. Restamp with the version and date at every kit bump; an unstamped register is the fossil it exists to prevent.
 
 | Shim | Stands in for | Upstream / tracking | Remove when |
 | --- | --- | --- | --- |
