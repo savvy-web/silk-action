@@ -27,8 +27,13 @@ import { Schema } from "effect";
 /**
  * An exact version: `major.minor.patch`, with an optional pre-release. A range,
  * a partial version, a build suffix and a tag (`latest`) are all refused.
+ *
+ * @remarks
+ * Each numeric part is `0` or has no leading zero, as semver says: `012.0.0` is not a version, and the package
+ * manager floor would otherwise read it as 12 and let a plan the kit's pin parser refuses through to the setup phase.
+ * The pre-release part is not held to semver's rule for numeric identifiers (`1.0.0-01` decodes): nothing reads it.
  */
-export const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
+export const EXACT_VERSION = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
 
 /**
  * A package manager's integrity in corepack's form: `sha512.` and the 64-byte digest as 128 lower-case hex
@@ -121,8 +126,8 @@ export class SetupInstall extends Schema.Class<SetupInstall>("SetupInstall")(
  * The oldest major version of each package manager the kit's installer supports. `bun` has no floor here.
  *
  * @remarks
- * The kit's `PackageManagerInstaller` installs pnpm 12 and npm 11 or 12 only, by the owner's decision, so a plan
- * naming an older one is refused when it is decoded, before anything is downloaded.
+ * The kit's `PackageManagerInstaller` supports pnpm from 12 and npm from 11, by the owner's decision, so a plan
+ * naming an older one is refused when it is decoded, before anything is downloaded. It is a floor: there is no ceiling.
  */
 const MAJOR_FLOORS: Readonly<Record<"npm" | "pnpm", number>> = { npm: 11, pnpm: 12 };
 

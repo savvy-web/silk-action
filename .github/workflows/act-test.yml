@@ -229,11 +229,10 @@ jobs:
 
       # The package manager, the kit's registry path: the tarball for pnpm and the native binary it
       # overlays, then a check that the installed pnpm reports the planned version. The wrong-integrity
-      # plans run FIRST on purpose: the kit answers a tool-cache hit with a matching record without
-      # hashing anything again, so once a later plan has put pnpm 12.10.1 in the cache with its real
-      # integrity, a wrong one is a download again (no matching record) and not the refusal these plans
-      # exist to show on a fresh download, which is the path this order keeps them on. Nothing is cached
-      # when the integrity does not match. 128 zeros after `sha512.` is the right form (so the plan
+      # plans run first so that the first contact with pnpm 12.10.1 is a plain fresh download. The order
+      # does not change what they show: a record never vouches for an integrity it does not hold, so a wrong
+      # integrity run after the right one is also a download again and ends in the same refusal. Nothing is
+      # cached when the integrity does not match. 128 zeros after `sha512.` is the right form (so the plan
       # decodes) and the wrong digest.
       #
       # The integrity is checked against the package the plan names. For pnpm 12 the native binary the

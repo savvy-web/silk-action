@@ -118,7 +118,7 @@ The order is fixed: runtimes, then the package manager, then the install. The ac
 | --- | --- | --- |
 | `setup.runtimes` | no | A non-empty list. A runtime name appears once. |
 | `setup.runtimes[].name` | yes | `node`, `bun` or `deno`. |
-| `setup.runtimes[].version` | yes | An exact version: `major.minor.patch` with an optional pre-release, matching `^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`. |
+| `setup.runtimes[].version` | yes | An exact version: `major.minor.patch` with an optional pre-release (`-`, then dot-separated identifiers of letters, digits and `-`). A numeric part is `0` or has no leading zero (`012.0.0` is refused), as in semver; the pre-release part is not held to that for its own numeric identifiers. The pattern is in the published document. |
 | `setup.packageManager` | no | The package manager to set up. |
 | `setup.packageManager.name` | yes | `npm`, `pnpm` or `bun`. |
 | `setup.packageManager.version` | yes | An exact version, as above. A `pnpm` must be version 12 or later and an `npm` version 11 or later. `bun` has no floor. |
@@ -133,7 +133,7 @@ Rules between the fields. The decoder refuses a plan that breaks one, before any
 - `install` needs `packageManager`.
 - A `packageManager` named `npm` or `pnpm` needs `runtimes` to include `node`.
 - A `packageManager` named `bun` needs `runtimes` to include `bun` at the same version.
-- A `packageManager` named `pnpm` must be version 12 or later, and one named `npm` version 11 or later. The plan decodes no earlier major, and the message names the manager, the version given and the floor. The reason is the kit's: the installer that provisions these managers supports pnpm 12 and npm 11 and 12 only, and `layoutUnexpected` is all it would say for an older pnpm. `bun` has no floor here.
+- A `packageManager` named `pnpm` must be version 12 or later, and one named `npm` version 11 or later. The plan decodes no earlier major, and the message names the manager, the version given and the floor. The reason is the kit's: the installer that provisions these managers supports pnpm from 12 and npm from 11, there is no ceiling, and `layoutUnexpected` is all it would say for an older pnpm. `bun` has no floor here.
 
 These rules, the floor included, are decoder rules only. The published plan document describes each field but cannot express a rule between fields, so a plan can validate against the document and still be refused here.
 

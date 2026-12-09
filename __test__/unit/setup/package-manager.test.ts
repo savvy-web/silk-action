@@ -100,12 +100,14 @@ describe("installPackageManager: what the kit is asked for", () => {
 		}),
 	);
 
+	// A numeric pre-release identifier with a leading zero is the one thing the plan decoder lets through that the
+	// pin grammar refuses (`012.0.0` is refused at decode now).
 	it.live("a version the pin grammar refuses fails before the kit is asked", () =>
 		Effect.gen(function* () {
-			const { exit, calls } = yield* install(managerOf("pnpm", "01.2.3"), [node]);
+			const { exit, calls } = yield* install(managerOf("pnpm", "1.2.3-01"), [node]);
 			const error = setupErrorOf(exit);
 			assert.deepStrictEqual(calls, []);
-			assert.include(error.message, "pnpm 01.2.3");
+			assert.include(error.message, "pnpm 1.2.3-01");
 		}),
 	);
 });

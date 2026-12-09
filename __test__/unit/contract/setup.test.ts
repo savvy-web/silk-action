@@ -38,7 +38,16 @@ const refuses = (schema: Schema.Top, input: unknown) =>
 	});
 
 describe("EXACT_VERSION", () => {
-	for (const version of ["24.11.0", "0.0.0", "10.20.1", "1.2.3-rc.1", "1.2.3-beta", "1.0.0-0.3.7"]) {
+	for (const version of [
+		"24.11.0",
+		"0.0.0",
+		"10.0.0",
+		"10.20.1",
+		"12.0.0-rc.1",
+		"1.2.3-rc.1",
+		"1.2.3-beta",
+		"1.0.0-0.3.7",
+	]) {
 		it(`accepts ${JSON.stringify(version)}`, () => {
 			assert.isTrue(EXACT_VERSION.test(version));
 		});
@@ -60,6 +69,12 @@ describe("EXACT_VERSION", () => {
 		"",
 		"1.2.3-",
 		"1.2.3-a..b",
+		// A leading zero is not a number in semver, and the package manager floor would read 012 as 12.
+		"012.0.0",
+		"12.01.0",
+		"12.0.00",
+		"00.0.0",
+		"0.00.0",
 	]) {
 		it(`refuses ${JSON.stringify(version)}`, () => {
 			assert.isFalse(EXACT_VERSION.test(version));
