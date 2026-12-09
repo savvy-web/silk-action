@@ -40,6 +40,7 @@
 	},
 	"dependencies": {
 		"@effect/platform-node": "catalog:effected",
+		"@effected/git": "^0.44.0",
 		"@effected/github-actions": "catalog:effected",
 		"@effected/schemastore": "catalog:effected",
 		"effect": "catalog:effected"

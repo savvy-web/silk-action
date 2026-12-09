@@ -1,7 +1,9 @@
 import { assert, describe, it } from "@effect/vitest";
-import type { ActionServices } from "@effected/github-actions";
+import type { Git } from "@effected/git";
+import type { ActionServices, Checkout } from "@effected/github-actions";
 import type { Effect, Layer } from "effect";
 import { makeAppLayer } from "../../../src/layers/app.js";
+import type { checkoutLayer } from "../../../src/layers/checkout.js";
 import type { program } from "../../../src/program.js";
 
 /**
@@ -58,6 +60,29 @@ const _layerNeedsNothingBeyondActionRun: [UnsatisfiedLayerRequirements] extends 
 const _programNeedsNothingBeyondActionRun: [UnsatisfiedProgramRequirements] extends [never]
 	? true
 	: UnsatisfiedProgramRequirements = true;
+
+/**
+ * `checkoutLayer` is `Checkout.layer` over `Git.layer`, so its requirements are
+ * exactly `Checkout.layer`'s without `Git` (and `Git.layer`'s own, which are a
+ * subset of them). Asserted both ways, so a dropped `Git` provision (the
+ * requirement would reappear) and a swallowed requirement both fail to compile.
+ */
+type CheckoutLayerRequirements = RequirementsOfLayer<typeof checkoutLayer>;
+type KitCheckoutRequirements = RequirementsOfLayer<typeof Checkout.layer>;
+type ExpectedCheckoutRequirements = Exclude<KitCheckoutRequirements, Git>;
+
+type MutuallyAssignable<A, B> = [A] extends [B] ? ([B] extends [A] ? true : A) : B;
+
+const _checkoutLayerRequiresCheckoutLayerMinusGit: MutuallyAssignable<
+	CheckoutLayerRequirements,
+	ExpectedCheckoutRequirements
+> = true;
+
+describe("checkoutLayer", () => {
+	it("requires Checkout.layer's requirements without Git", () => {
+		assert.isTrue(_checkoutLayerRequiresCheckoutLayerMinusGit);
+	});
+});
 
 describe("makeAppLayer", () => {
 	it("requires nothing beyond ActionServices", () => {
