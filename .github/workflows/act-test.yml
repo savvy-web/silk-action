@@ -844,12 +844,13 @@ jobs:
         run: |
           jobs="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" --paginate --jq '.jobs[] | [.name, .id] | @tsv')"
           # The message goes to stderr: this runs inside `$(...)`, whose stdout is the log and nothing else. A job's
-          # log can lag its completion, so the fetch is tried three times.
+          # log can lag its completion, so the fetch is tried three times. `--allow-escape-sequences` is there because
+          # a job log always holds terminal escapes, and `gh api` refuses to print a response that does without it.
           logof() {
             id="$(printf '%s\n' "$jobs" | awk -F'\t' -v name="$1" '$1 == name { print $2 }')"
             test -n "$id" || { echo "::error::no job named $1 in this run" >&2; return 1; }
             for attempt in 1 2 3; do
-              gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" && return 0
+              gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" && return 0
               echo "::warning::could not fetch the log of $1 (attempt $attempt of 3)" >&2
               sleep 5
             done
