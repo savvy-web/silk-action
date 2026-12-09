@@ -90,3 +90,13 @@ describe("EventEnvelope", () => {
 		}),
 	);
 });
+
+describe("durations", () => {
+	// `operation-finished` carries the same operation duration the result does, measured by
+	// `runOperation` on a monotonic clock, so no description in the event document may say wall clock.
+	it("no description in the whole event document says wall clock, and the operation duration says monotonic", () => {
+		const document = JSON.stringify(Schema.toJsonSchemaDocument(EventEnvelope));
+		assert.notMatch(document, /wall[- ]clock/i);
+		assert.include(document, "measured on a monotonic clock");
+	});
+});

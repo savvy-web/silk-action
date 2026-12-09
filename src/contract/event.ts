@@ -25,7 +25,9 @@ export const PlanEvent = Schema.Union([
 		exitCode: Schema.optionalKey(Schema.Int).annotateKey({
 			description: "The process exit code. Absent when there was none.",
 		}),
-		durationMs: Schema.Finite.annotate({ description: "Wall-clock milliseconds the operation took." }),
+		durationMs: Schema.Finite.annotate({
+			description: "Elapsed milliseconds the operation took, measured on a monotonic clock.",
+		}),
 	}).annotate({ description: "Posted when an operation ends, whatever the conclusion." }),
 	Schema.Struct({
 		type: Schema.Literal("run-finished"),

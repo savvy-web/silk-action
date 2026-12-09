@@ -184,7 +184,7 @@
 								},
 								"durationMs": {
 									"type": "number",
-									"description": "Wall-clock milliseconds the operation took."
+									"description": "Elapsed milliseconds the operation took, measured on a monotonic clock."
 								}
 							},
 							"required": ["type", "operationId", "conclusion", "durationMs"],

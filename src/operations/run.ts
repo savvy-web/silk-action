@@ -128,9 +128,8 @@ const execute = (operation: RunOperation, context: OperationContext) =>
  * Never fails. `durationMs` is measured with `Effect.timed`, which reads the
  * clock's monotonic time, from before the runner files are created to after
  * the process group is gone, so a wall clock set back mid-command cannot make
- * it negative. The `Error` line
- * logged when the command cannot start names the operation id and the reason,
- * never the command's environment.
+ * it negative. The `Error` line logged when the command cannot start names the
+ * operation id and the reason, never the command's environment.
  */
 export const runOperation = (
 	operation: RunOperation,

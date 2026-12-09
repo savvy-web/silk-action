@@ -126,7 +126,10 @@ describe("durations", () => {
 		it(`${name} describes durationMs as monotonic elapsed time`, () => {
 			const document = JSON.stringify(Schema.toJsonSchemaDocument(schema));
 			assert.include(document, "monotonic clock");
-			assert.notInclude(document, "Wall-clock");
 		});
 	}
+
+	it("no description in the whole result document says wall clock", () => {
+		assert.notMatch(JSON.stringify(Schema.toJsonSchemaDocument(RunResult)), /wall[- ]clock/i);
+	});
 });
