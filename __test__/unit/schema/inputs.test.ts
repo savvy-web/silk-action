@@ -1,27 +1,8 @@
 import { assert, describe, it } from "@effect/vitest";
-import { ActionInput } from "@effected/github-actions";
+import { ActionInput, ActionManifest } from "@effected/github-actions";
 import { Effect, Option, Redacted } from "effect";
 import { INPUT_NAMES, InputError, readInputs } from "../../../src/schema/inputs.js";
-import { readManifest, runnerInputs } from "../../utils/manifest.js";
-
-/**
- * An `ActionInput` environment that records every input name looked up.
- *
- * @remarks
- * Every value reads as absent while the set of names asked for is captured.
- * The provider is dual-accept (`INPUT_`-mangled first, then verbatim), so
- * repeated prefixes are stripped rather than counted: the assertion is about
- * which INPUTS are read, not how many spellings the provider tries.
- */
-const recordingEnv = (seen: Set<string>): Record<string, string> =>
-	new Proxy({} as Record<string, string>, {
-		get: (_target, property) => {
-			if (typeof property === "string" && property.startsWith("INPUT_")) {
-				seen.add(property.replace(/^(?:INPUT_)+/, "").toLowerCase());
-			}
-			return undefined;
-		},
-	});
+import { manifest, runnerInputs } from "../../utils/action-manifest.js";
 
 /**
  * Inputs whose manifest default is a workflow expression (`${{ ... }}`).
@@ -185,18 +166,22 @@ describe("readInputs", () => {
 
 describe("action.yml mirror", () => {
 	it("INPUT_NAMES matches the inputs action.yml declares", () => {
-		const declared = readManifest().inputs.map((input) => input.name);
-		assert.deepStrictEqual([...INPUT_NAMES].sort(), [...declared].sort());
+		const diff = ActionManifest.diff(manifest, { inputs: INPUT_NAMES });
+		assert.deepStrictEqual(diff.unreadInputs, [], "declared in action.yml, missing from INPUT_NAMES");
+		assert.deepStrictEqual(diff.undeclaredInputs, [], "in INPUT_NAMES, not declared in action.yml");
+		assert.isAbove(INPUT_NAMES.length, 0);
 	});
 
-	it.effect("INPUT_NAMES is exactly the set readInputs reads", () =>
+	it.effect("readInputs reads exactly the inputs action.yml declares", () =>
 		Effect.gen(function* () {
-			const seen = new Set<string>();
-			yield* Effect.exit(readInputs.pipe(Effect.provide(ActionInput.layer(recordingEnv(seen)))));
-			// Guard against the spread/ownKeys false green: an empty recording
-			// compared with an empty expectation proves nothing.
-			assert.isAbove(seen.size, 0, "the recorder saw no reads");
-			assert.deepStrictEqual([...seen].sort(), [...INPUT_NAMES].sort());
+			// The runner-shaped environment, journaled. `plan` is supplied so the read succeeds, but a refusal
+			// would not change what was read: every input is looked up before the cross-field checks.
+			const recording = ActionInput.recording(runnerInputs({ plan: "{}" }));
+			yield* readInputs.pipe(Effect.provide(recording.layer));
+			// An empty recording reports every declared input unread, so it cannot pass vacuously.
+			const diff = ActionManifest.diff(manifest, { inputs: yield* recording.names });
+			assert.deepStrictEqual(diff.unreadInputs, [], "declared in action.yml, never read by readInputs");
+			assert.deepStrictEqual(diff.undeclaredInputs, [], "read by readInputs, not declared in action.yml");
 		}),
 	);
 
@@ -218,15 +203,26 @@ describe("action.yml mirror", () => {
 	);
 
 	it("every manifest default outside EXPRESSION_DEFAULTS is none, so the comparison above covers it", () => {
-		const withDefault = readManifest()
-			.inputs.filter((input) => input.hasDefault)
-			.map((input) => input.name);
+		const withDefault = Object.entries(manifest.inputs ?? {})
+			.filter(([, input]) => input.default !== undefined)
+			.map(([name]) => name);
 		assert.deepStrictEqual(withDefault, [...EXPRESSION_DEFAULTS]);
 	});
 
 	it("token's manifest default is exactly the workflow expression", () => {
-		const token = readManifest().inputs.find((input) => input.name === "token");
 		// biome-ignore lint/suspicious/noTemplateCurlyInString: the manifest's literal workflow expression, not a template
-		assert.strictEqual(token?.default, "${{ github.token }}");
+		assert.strictEqual(manifest.inputs?.token?.default, "${{ github.token }}");
+	});
+
+	it("the runner-shaped environment carries the unevaluated expression, which is why the comparison blanks it", () => {
+		assert.strictEqual(
+			runnerInputs()[ActionInput.variable("token")],
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: the manifest's literal workflow expression, not a template
+			"${{ github.token }}",
+		);
+	});
+
+	it("a supplied name the manifest does not declare is refused, not silently dropped", () => {
+		assert.throws(() => runnerInputs({ "plan-idd": "x" }), /not declared in action\.yml: plan-idd/);
 	});
 });

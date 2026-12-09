@@ -19,7 +19,7 @@
  *   (`runnerContext`): a plan's commands run in the workspace and keep their
  *   runner files under the runner temp.
  * - The inputs exactly as the caller built them — use
- *   `manifest.ts`'s `runnerInputs`, so every declared input is present.
+ *   `action-manifest.ts`'s `runnerInputs`, so every declared input is present.
  * - The phase boundary: `main`'s `GITHUB_STATE` entries are republished to
  *   `post` as `STATE_<key>` variables, and nothing else crosses.
  *

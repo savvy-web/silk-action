@@ -7,8 +7,8 @@ import { promisify } from "node:util";
 import { assert, describe, it } from "@effect/vitest";
 import { Schema } from "effect";
 import { PlanIdentity, ResultIdentity } from "../../src/contract/identity.js";
+import { manifest, runnerInputs } from "../utils/action-manifest.js";
 import { startFakeBot } from "../utils/fake-bot.js";
-import { readManifest, runnerInputs } from "../utils/manifest.js";
 import type { ActionRun, RunBundleOptions } from "../utils/runner.js";
 import { runBundleAsync } from "../utils/runner.js";
 
@@ -161,7 +161,7 @@ describe("dist/ run as the runner runs it", () => {
 		assert.strictEqual(post.status, 0, post.stdout + post.stderr);
 
 		// Every output action.yml declares, written by the bundle.
-		assert.deepStrictEqual(Object.keys(main.outputs).sort(), [...readManifest().outputs].sort());
+		assert.deepStrictEqual(Object.keys(main.outputs).sort(), [...Object.keys(manifest.outputs ?? {})].sort());
 		assert.strictEqual(main.outputs.conclusion, "success");
 		const result = await resultOf({ main, post }, "success");
 

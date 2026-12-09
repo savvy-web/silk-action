@@ -20,6 +20,7 @@ import { RunResult, emptyResult } from "../../src/contract/result.js";
 import { RunFailedError, makeProgram } from "../../src/program.js";
 import { CheckoutStepError } from "../../src/steps/checkout.js";
 import { UnsupportedRunnerError } from "../../src/steps/operations.js";
+import { runnerInputs } from "../utils/action-manifest.js";
 import type { ActionOutputsRecording, ActionStateRecording, LogLine } from "../utils/doubles.js";
 import {
 	actionOutputsTestLayer,
@@ -29,7 +30,6 @@ import {
 	reporterRecordingLayer,
 	stepDebugLevel,
 } from "../utils/doubles.js";
-import { runnerInputs } from "../utils/manifest.js";
 
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 const REF = "refs/pull/128/head";

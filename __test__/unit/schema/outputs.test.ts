@@ -1,11 +1,12 @@
 import { assert, describe, it } from "@effect/vitest";
+import { ActionManifest } from "@effected/github-actions";
 import { Effect } from "effect";
 import { ResultIdentity } from "../../../src/contract/identity.js";
 import { OperationResult, RunResult, emptyResult } from "../../../src/contract/result.js";
 import { OUTPUT_NAMES, emitOutputs } from "../../../src/schema/outputs.js";
+import { manifest } from "../../utils/action-manifest.js";
 import type { ActionOutputsRecording } from "../../utils/doubles.js";
 import { actionOutputsTestLayer } from "../../utils/doubles.js";
-import { readManifest } from "../../utils/manifest.js";
 
 /** The `result` output as the runner sees it: the baseline that says nothing ran. */
 const emptyResultPayload = {
@@ -25,7 +26,11 @@ const emit = (result: RunResult) =>
 
 describe("OUTPUT_NAMES", () => {
 	it("matches the outputs action.yml declares", () => {
-		assert.deepStrictEqual([...OUTPUT_NAMES].sort(), [...readManifest().outputs].sort());
+		// `diff` without `inputs` reports every declared input as unread: only the output lists are the question here.
+		const diff = ActionManifest.diff(manifest, { outputs: OUTPUT_NAMES });
+		assert.deepStrictEqual(diff.unwrittenOutputs, [], "declared in action.yml, missing from OUTPUT_NAMES");
+		assert.deepStrictEqual(diff.undeclaredOutputs, [], "in OUTPUT_NAMES, not declared in action.yml");
+		assert.isAbove(OUTPUT_NAMES.length, 0);
 	});
 });
 
@@ -35,6 +40,15 @@ describe("emitOutputs", () => {
 			const recording = yield* emit(emptyResult);
 			assert.deepStrictEqual(recording.sets.map((entry) => entry.name).sort(), [...OUTPUT_NAMES].sort());
 			assert.strictEqual(recording.sets.length, OUTPUT_NAMES.length);
+		}),
+	);
+
+	it.effect("writes exactly the outputs action.yml declares", () =>
+		Effect.gen(function* () {
+			const recording = yield* emit(emptyResult);
+			const diff = ActionManifest.diff(manifest, { outputs: recording.sets.map((entry) => entry.name) });
+			assert.deepStrictEqual(diff.unwrittenOutputs, []);
+			assert.deepStrictEqual(diff.undeclaredOutputs, []);
 		}),
 	);
 

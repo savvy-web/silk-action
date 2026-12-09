@@ -37,11 +37,11 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-type Manifest = typeof import("../../__test__/utils/manifest.js");
+type Manifest = typeof import("../../__test__/utils/action-manifest.js");
 type Runner = typeof import("../../__test__/utils/runner.js");
 
 const helper = (name: string): string => new URL(`../../__test__/utils/${name}.ts`, import.meta.url).href;
-const { runnerInputs }: Manifest = await import(helper("manifest"));
+const { runnerInputs }: Manifest = await import(helper("action-manifest"));
 const { interruptRunning, runBundleAsync }: Runner = await import(helper("runner"));
 
 const USAGE = [

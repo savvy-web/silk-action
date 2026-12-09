@@ -14,11 +14,11 @@ import { PlanIdentity } from "../../../src/contract/identity.js";
 import { makeAppLayer } from "../../../src/layers/app.js";
 import type { checkoutLayer } from "../../../src/layers/checkout.js";
 import { program } from "../../../src/program.js";
+import { runnerInputs } from "../../utils/action-manifest.js";
 import type { SentRequest } from "../../utils/bot.js";
 import { fakeBot } from "../../utils/bot.js";
 import type { ActionOutputsRecording, LogLine } from "../../utils/doubles.js";
 import { actionOutputsTestLayer, actionStateTestLayer, captureLogger } from "../../utils/doubles.js";
-import { runnerInputs } from "../../utils/manifest.js";
 
 /**
  * The requirement-channel proof for this action's layers.
