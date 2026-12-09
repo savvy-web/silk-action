@@ -62,6 +62,12 @@ const refusals: ReadonlyArray<readonly [string, (plan: Json) => Json]> = [
 	["an empty command", (p) => withOp(p, { command: "" })],
 	["an absolute cwd", (p) => withOp(p, { cwd: "/etc" })],
 	["a cwd that climbs out", (p) => withOp(p, { cwd: "packages/../../x" })],
+	["a bare .. cwd", (p) => withOp(p, { cwd: ".." })],
+	["a cwd ending in a .. segment", (p) => withOp(p, { cwd: "a/.." })],
+	["a cwd starting with a .. segment", (p) => withOp(p, { cwd: "../x" })],
+	["a cwd that climbs out behind a newline", (p) => withOp(p, { cwd: "a\nb/../../x" })],
+	["a cwd with a newline before a .. segment", (p) => withOp(p, { cwd: "a\n../x" })],
+	["a cwd with a newline before a slash and a .. segment", (p) => withOp(p, { cwd: "x\n/../y" })],
 	["a zero timeout", (p) => withOp(p, { timeoutSeconds: 0 })],
 	["a non-string env value", (p) => withOp(p, { env: { CI: true } })],
 ];
@@ -90,6 +96,15 @@ describe("decodePlan", () => {
 			Effect.gen(function* () {
 				const exit = yield* Effect.exit(decodePlan(mutate(valid)));
 				assert.isTrue(exit._tag === "Failure");
+			}),
+		);
+	}
+
+	for (const cwd of ["a..b", "..a", "a/...", ".github", "packages/a", "a/."]) {
+		it.effect(`accepts the cwd ${JSON.stringify(cwd)}`, () =>
+			Effect.gen(function* () {
+				const plan = yield* decodePlan(withOp(valid, { cwd }));
+				assert.strictEqual(plan.operations[0]?.cwd, cwd);
 			}),
 		);
 	}

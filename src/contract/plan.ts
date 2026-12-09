@@ -57,10 +57,13 @@ export class RunOperation extends Schema.Class<RunOperation>("RunOperation")(
 			description: "Run as bash --noprofile --norc -eo pipefail -c <command>.",
 		}),
 		cwd: Schema.optionalKey(
-			// Not an absolute path, and no `..` segment: the path stays in the workspace.
-			Schema.String.check(Schema.isPattern(/^(?!\/)(?!(.*\/)?\.\.(\/|$))/u)),
+			// Not an absolute path, no line terminator (never a real directory name,
+			// and `.` stops at one, which would hide a `..` segment behind it), and no
+			// `..` segment: the path stays in the workspace.
+			Schema.String.check(Schema.isPattern(/^(?!\/)(?![\s\S]*[\n\r\u2028\u2029])(?![\s\S]*(?:^|\/)\.\.(?:\/|$))/u)),
 		).annotateKey({
-			description: "Working directory relative to the workspace. An absolute path or one containing .. is refused.",
+			description:
+				"Working directory relative to the workspace. An absolute path, a .. segment or a line break is refused.",
 		}),
 		env: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)).annotateKey({
 			description: "Variables added to the command's environment.",
