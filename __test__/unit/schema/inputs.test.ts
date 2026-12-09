@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import { ActionInput, ActionManifest } from "@effected/github-actions";
+import { ActionInput, ActionManifest, ActionManifestUndeclaredInputsError } from "@effected/github-actions";
 import { Effect, Option, Redacted } from "effect";
 import { INPUT_NAMES, InputError, readInputs } from "../../../src/schema/inputs.js";
 import { manifest, runnerInputs } from "../../utils/action-manifest.js";
@@ -228,6 +228,17 @@ describe("action.yml mirror", () => {
 	});
 
 	it("a supplied name the manifest does not declare is refused, not silently dropped", () => {
-		assert.throws(() => runnerInputs({ "plan-idd": "x" }), /not declared in action\.yml: plan-idd/);
+		assert.throws(() => runnerInputs({ "plan-idd": "x" }), /Not declared in action\.yml: plan-idd/);
+		// A declared name beside the typos must not mask them: the kit's error carries every undeclared name, in
+		// the order supplied.
+		let thrown: unknown;
+		try {
+			runnerInputs({ plan: "{}", "plan-idd": "pln_1", token: "t", nope: "x" });
+		} catch (error) {
+			thrown = error;
+		}
+		assert.instanceOf(thrown, ActionManifestUndeclaredInputsError);
+		assert.deepStrictEqual((thrown as ActionManifestUndeclaredInputsError).names, ["plan-idd", "nope"]);
+		assert.doesNotThrow(() => runnerInputs({ plan: "{}", token: "t" }));
 	});
 });

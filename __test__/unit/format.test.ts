@@ -304,7 +304,7 @@ describe("formatPlanPath", () => {
 	}
 });
 
-/** Every character `formatPlanPath` must not leave raw: C0 (JSON escapes these), DEL, C1, separators, bidi and zero-width. */
+/** Every character `formatPlanPath` must not leave raw: C0 (JSON escapes these), DEL, C1, separators, bidi, zero-width and look-alike spaces. */
 const INVISIBLES: ReadonlyArray<number> = [
 	...Array.from({ length: 0x20 }, (_, at) => at),
 	...Array.from({ length: 0x21 }, (_, at) => 0x7f + at),
@@ -320,6 +320,13 @@ const INVISIBLES: ReadonlyArray<number> = [
 	0x2060,
 	...Array.from({ length: 4 }, (_, at) => 0x2066 + at),
 	0xfeff,
+	// The kit's set is wider than the one this file used to carry: a no-break space, a soft hyphen, the braille
+	// blank, and other spaces all look like nothing or like a space.
+	0xa0,
+	0xad,
+	0x2003,
+	0x2800,
+	0x3000,
 ];
 
 describe("formatPlanPath, invisible characters", () => {
@@ -339,9 +346,20 @@ describe("formatPlanPath, invisible characters", () => {
 		assert.strictEqual(formatPlanPath(envKeyPath("caf\u00e9 \u{1F600}")), 'operations.0.env."caf\u00e9 \u{1F600}"');
 	});
 
-	it("keeps the rendered key within 6 characters a code point, so the bound on the key bounds the line", () => {
-		const longest = formatPlanPath(envKeyPath("\u0001".repeat(10_000)));
-		assert.isAtMost(longest.length, "operations.0.env.".length + 2 + 64 * 6 + "\u2026".length);
+	it("keeps the rendered key within 12 characters a code point, so the bound on the key bounds the line", () => {
+		// 6 for a code point in the BMP (`\uXXXX`), 12 for one outside it (a surrogate pair of escapes): the kit spells
+		// a private-use character of the astral planes as two escapes, where the old set left it raw.
+		const limit = "operations.0.env.".length + 2 + 64 * 12 + "\u2026".length;
+		const bmp = formatPlanPath(envKeyPath("\u0001".repeat(10_000)));
+		const astral = formatPlanPath(envKeyPath("\u{F0000}".repeat(10_000)));
+		assert.isAtMost(bmp.length, limit);
+		assert.isAtMost(astral.length, limit);
+		assert.isAbove(
+			astral.length,
+			"operations.0.env.".length + 2 + 64 * 6 + 1,
+			"an astral key is the worst case, not the BMP one",
+		);
+		assert.match(astral, /^[ -~\u2026]*$/u, "only printable ASCII and the ellipsis: no raw private-use character");
 	});
 });
 

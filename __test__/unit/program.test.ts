@@ -1,6 +1,7 @@
 import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
 import {
+	Action,
 	ActionEnvironment,
 	ActionEnvironmentError,
 	ActionInput,
@@ -30,7 +31,6 @@ import {
 	captureLogger,
 	planSourceLayer,
 	reporterRecordingLayer,
-	stepDebugLevel,
 } from "../utils/doubles.js";
 
 const SHA = "0123456789abcdef0123456789abcdef01234567";
@@ -148,7 +148,7 @@ const runProgram = (arrangement: Arrangement) =>
 							actionOutputsTestLayer(outputs),
 							actionStateTestLayer(state),
 							captureLogger(lines),
-							arrangement.stepDebug === true ? stepDebugLevel : Layer.empty,
+							arrangement.stepDebug === true ? Action.layerStepDebug : Layer.empty,
 							NodeServices.layer,
 						),
 					),

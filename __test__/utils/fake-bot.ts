@@ -15,8 +15,9 @@
  *   audience (the repository owner's URL when there is none), mints a token
  *   with its own `jti` and signs it as GitHub's issuer would, with a fresh key
  *   pair whose discovery document and JWKS are served in memory. This file only
- *   converts the request and the response between Node's and the web's shapes,
- *   and keeps each token the route minted (`tokensMinted`, `mintedTokens`).
+ *   converts the request and the response between Node's and the web's shapes.
+ *   The environment pointing at this port is the kit's `envFor`, and the tokens
+ *   the route minted are the kit's `tokens()` (`tokensMinted`, `mintedTokens`).
  * - `GET /plans/:id` and `POST /plans/:id/events` are the bot. Each verifies
  *   the bearer JWT with `ActionsOidc.verify` against that same issuer, with
  *   `apiUrl` as the audience, over the real `JwksResolver`: a bad signature, a
@@ -40,7 +41,7 @@ import { createServer } from "node:http";
 import { text } from "node:stream/consumers";
 import { ActionsOidc } from "@effected/github";
 import { TestOidcRunner } from "@effected/github-actions";
-import { Effect, Layer, ManagedRuntime, Schema } from "effect";
+import { Effect, Layer, ManagedRuntime } from "effect";
 import { SecureRandom, Signature } from "effect/crypto";
 
 /** A running fake bot. */
@@ -112,9 +113,6 @@ const bearerOf = (request: IncomingMessage): string | undefined => {
 	return match?.[1];
 };
 
-/** What the runner's token route answers with a 200. */
-const TokenEnvelope = Schema.Struct({ value: Schema.String });
-
 /** A Node request's headers as a web `Headers`. */
 const toHeaders = (request: IncomingMessage): Headers => {
 	const headers = new Headers();
@@ -133,10 +131,10 @@ export const startFakeBot = async (options: FakeBotOptions): Promise<FakeBot> =>
 	const runner = await Effect.runPromise(TestOidcRunner.make().pipe(Effect.provide(CryptoLive)));
 	// One runtime for verifying, so the resolver (and its key cache) is built once.
 	const runtime = ManagedRuntime.make(Layer.mergeAll(CryptoLive, runner.issuer.resolverLayer));
-	const tokenRoute = new URL(runner.env.ACTIONS_ID_TOKEN_REQUEST_URL ?? "");
-	const minted: Array<string> = [];
 
 	let apiUrl = "";
+	// The token route's path: the same on every origin, so it is read from the environment for this port.
+	let tokenPath = "";
 	const planRequests: Array<{ readonly planId: string; readonly planVersion: string | undefined }> = [];
 	const events: Array<unknown> = [];
 	let elsewhere = 0;
@@ -167,14 +165,12 @@ export const startFakeBot = async (options: FakeBotOptions): Promise<FakeBot> =>
 		const url = new URL(request.url ?? "/", "http://fake-bot.invalid");
 		const method = request.method ?? "GET";
 
-		if (url.pathname === tokenRoute.pathname) {
+		if (url.pathname === tokenPath) {
 			// The runner's route is the kit's handler; this is the socket in front of it.
 			const answered = await Effect.runPromise(
 				runner.handle(new Request(`${apiUrl}${request.url ?? "/"}`, { method, headers: toHeaders(request) })),
 			);
-			const body = await answered.text();
-			if (answered.status === 200) minted.push(Schema.decodeUnknownSync(TokenEnvelope)(JSON.parse(body)).value);
-			response.writeHead(answered.status, { "content-type": "application/json" }).end(body);
+			response.writeHead(answered.status, { "content-type": "application/json" }).end(await answered.text());
 			return;
 		}
 
@@ -208,17 +204,14 @@ export const startFakeBot = async (options: FakeBotOptions): Promise<FakeBot> =>
 		});
 	});
 	apiUrl = await listen(server);
+	const runnerEnv = runner.envFor(apiUrl);
+	tokenPath = new URL(runnerEnv.ACTIONS_ID_TOKEN_REQUEST_URL).pathname;
 
 	return {
 		apiUrl,
-		runnerEnv: {
-			// The kit appends `&audience=`, so the URL must already carry a query string:
-			// this server's origin with the path and query of the kit's own URL.
-			ACTIONS_ID_TOKEN_REQUEST_URL: `${apiUrl}${tokenRoute.pathname}${tokenRoute.search}`,
-			ACTIONS_ID_TOKEN_REQUEST_TOKEN: runner.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN ?? "",
-		},
-		tokensMinted: () => runner.audiences().length,
-		mintedTokens: () => [...minted],
+		runnerEnv,
+		tokensMinted: () => runner.tokens().length,
+		mintedTokens: () => runner.tokens(),
 		planRequests: () => [...planRequests],
 		events: () => [...events],
 		elsewhereRequests: () => elsewhere,

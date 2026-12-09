@@ -196,12 +196,37 @@ describe("the failure a kit checkout error becomes", () => {
 		);
 	});
 
-	it.effect("passes the kit error's own message through, except for git's, which is shown as `display`", () =>
+	it.effect("shows each member as the kit's `Checkout.show` does: one line, and no checkout directory", () =>
 		Effect.gen(function* () {
 			for (const [failure] of FAILURES) {
 				const error = yield* fails(failure);
-				assert.strictEqual(error.message, failure._tag === "GitCommandError" ? failure.display : failure.message);
+				assert.strictEqual(error.message, Checkout.show(failure));
+				assert.notMatch(error.message, /[\r\n]/, `${failure._tag} is more than one line`);
 			}
+			// Where the kit's own `message` names the checkout directory, `show` does not.
+			for (const failure of [
+				new NotARepositoryError({ cwd: "/w" }),
+				new UnknownRefError({ ref: spec.ref, cwd: "/w" }),
+			]) {
+				assert.include(failure.message, "/w", `control: ${failure._tag}'s message names the directory`);
+				assert.notInclude((yield* fails(failure)).message, "/w");
+			}
+		}),
+	);
+
+	it.effect("makes text from the remote inert in a log line: no line break, no workflow command", () =>
+		Effect.gen(function* () {
+			// The listing's detail is git's own text, which a remote can write: a `remote:` line is the remote's.
+			const failure = new CheckoutDefaultBranchError({
+				repository: "o/r",
+				reason: "listingFailed",
+				detail: "remote: no\n::add-mask::x\n##[error]y",
+			});
+			assert.include(failure.message, "\n", "control: the kit's own message holds the line breaks");
+			const error = yield* fails(failure);
+			assert.notMatch(error.message, /[\r\n]/);
+			assert.notInclude(error.message, "##[");
+			assert.notMatch(error.message, /^::|\n::/);
 		}),
 	);
 

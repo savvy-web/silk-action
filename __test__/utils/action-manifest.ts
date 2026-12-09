@@ -6,11 +6,10 @@
  *
  * @remarks
  * The decode, the runner-shaped environment and the name comparison are the
- * kit's `ActionManifest` (`decodeResult`, `runnerInputs`, `diff`). This file
- * only points them at the repo's own manifest, and adds one guard the kit's
- * `runnerInputs` does not have: a supplied name the manifest does not declare
- * throws, because the runner would drop it and a test relying on it would be
- * testing nothing.
+ * kit's `ActionManifest` (`decodeResult`, `runnerInputsStrict`, `diff`). This
+ * file only points them at the repo's own manifest. A supplied name the
+ * manifest does not declare throws, because the runner would drop it and a test
+ * relying on it would be testing nothing.
  *
  * No relative imports: `pnpm local` loads this file through Node's type
  * stripping.
@@ -32,12 +31,8 @@ export const manifest: ActionManifest = Result.getOrThrow(
 /**
  * The input environment a real runner builds for this repository's manifest:
  * every declared input present, carrying the supplied value, else its manifest
- * default, else `""`. Throws on a supplied name the manifest does not declare.
+ * default, else `""`. Throws the kit's `ActionManifestUndeclaredInputsError` on
+ * a supplied name the manifest does not declare.
  */
-export const runnerInputs = (supplied: Readonly<Record<string, string>> = {}): Record<string, string> => {
-	const { undeclaredInputs } = ActionManifest.diff(manifest, { inputs: Object.keys(supplied) });
-	if (undeclaredInputs.length > 0) {
-		throw new Error(`runnerInputs: not declared in action.yml: ${undeclaredInputs.join(", ")}`);
-	}
-	return ActionManifest.runnerInputs(manifest, supplied);
-};
+export const runnerInputs = (supplied: Readonly<Record<string, string>> = {}): Record<string, string> =>
+	Result.getOrThrow(ActionManifest.runnerInputsStrict(manifest, supplied));

@@ -44,19 +44,6 @@ export const captureLogger = (lines: Array<LogLine>): Layer.Layer<never> =>
 	);
 
 /**
- * The minimum log level `Action.run` provides under `RUNNER_DEBUG=1`.
- *
- * @remarks
- * A suite that drives a program directly never goes through `Action.run`, so
- * `Effect.logDebug` is filtered at the default `Info` unless the suite lowers
- * the level. This is that one provision, nothing more: it does not read
- * `RUNNER_DEBUG`. The gate itself (the runner's switch lowering the level) is
- * the kit's, and `integration/bundle.int.test.ts` proves it on the real
- * `dist/`.
- */
-export const stepDebugLevel: Layer.Layer<never> = Layer.succeed(References.MinimumLogLevel, "Debug");
-
-/**
  * The in-memory `ActionState` recording: encoded-JSON entries by key.
  */
 export interface ActionStateRecording {

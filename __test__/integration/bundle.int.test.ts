@@ -742,25 +742,19 @@ describe("dist/ and the token input", () => {
 	// nothing.
 	const TOKEN = "ghp_BUNDLE_TEST_TOKEN_1";
 	const SHA = "0123456789abcdef0123456789abcdef01234567";
-	/** What the kit's checkout reads from the runner before it will start. */
+	/**
+	 * What the kit's checkout needs from the runner before it will start, besides the workspace and temp directory
+	 * the harness sets: the repository and its owner, the ref, the commit and the event. `GITHUB_SERVER_URL` is
+	 * optional (it defaults to `https://github.com`), and is set here only so that the checkout talks to the fake
+	 * bot on loopback and never to the real GitHub.
+	 */
 	const checkoutEnv = (origin: string): Record<string, string> => ({
 		GITHUB_REPOSITORY: "o/r",
 		GITHUB_REPOSITORY_OWNER: "o",
-		GITHUB_SERVER_URL: origin,
-		GITHUB_API_URL: origin,
-		GITHUB_GRAPHQL_URL: `${origin}/graphql`,
 		GITHUB_EVENT_NAME: "workflow_dispatch",
 		GITHUB_REF: "refs/heads/main",
-		GITHUB_REF_NAME: "main",
-		GITHUB_REF_TYPE: "branch",
 		GITHUB_SHA: SHA,
-		GITHUB_RUN_ID: "1",
-		GITHUB_RUN_ATTEMPT: "1",
-		GITHUB_RUN_NUMBER: "1",
-		GITHUB_WORKFLOW: "w",
-		GITHUB_JOB: "j",
-		GITHUB_ACTION: "x",
-		GITHUB_ACTOR: "a",
+		GITHUB_SERVER_URL: origin,
 	});
 
 	/** The text of the first line the kit's checkout prints: its phase heading (styled, so matched by inclusion). */

@@ -1,18 +1,20 @@
 import { assert, describe, it } from "@effect/vitest";
-import { ActionState } from "@effected/github-actions";
+import { Action, ActionState } from "@effected/github-actions";
 import { Effect, Exit, Layer, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { post } from "../../src/post.js";
 import { StartTimeState } from "../../src/state.js";
 import type { ActionStateRecording, LogLine } from "../utils/doubles.js";
-import { actionStateTestLayer, captureLogger, stepDebugLevel } from "../utils/doubles.js";
+import { actionStateTestLayer, captureLogger } from "../utils/doubles.js";
 
 /** `debug`: run at the `Debug` minimum level, as `Action.run` does under `RUNNER_DEBUG=1`. */
 const runPost = (state: Layer.Layer<ActionState>, debug = false) =>
 	Effect.gen(function* () {
 		const lines: Array<LogLine> = [];
 		const exit = yield* Effect.exit(
-			post.pipe(Effect.provide(Layer.mergeAll(state, captureLogger(lines), debug ? stepDebugLevel : Layer.empty))),
+			post.pipe(
+				Effect.provide(Layer.mergeAll(state, captureLogger(lines), debug ? Action.layerStepDebug : Layer.empty)),
+			),
 		);
 		return { exit, lines };
 	});
