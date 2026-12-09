@@ -180,11 +180,9 @@ const toStandard = SchemaIssue.makeFormatterStandardSchemaV1();
 const segmentOf = (entry: PropertyKey | { readonly key: PropertyKey }): PathSegment => {
 	const key = typeof entry === "object" ? entry.key : entry;
 	if (typeof key === "number") return { _tag: "Index", index: key };
-	if (typeof key === "string") {
-		return KNOWN_KEYS.has(key) ? { _tag: "Key", name: key } : { _tag: "Other", name: boundKey(key) };
-	}
-	// A symbol cannot come out of a JSON document; anything else is shown as an unknown key.
-	return { _tag: "Other", name: boundKey(String(key)) };
+	// A property key from a JSON document is a string; `String` also covers a symbol the types allow.
+	const name = String(key);
+	return KNOWN_KEYS.has(name) ? { _tag: "Key", name } : { _tag: "Other", name: boundKey(name) };
 };
 
 /**
