@@ -184,6 +184,7 @@ describe("dist/ run as the runner runs it", () => {
 		assert.include(debug.post.stdout, "::debug::Running post-action script");
 		const quiet = await runInline(operations);
 		assert.notInclude(quiet.main.stdout, "::debug::");
+		assert.notInclude(quiet.post.stdout, "::debug::");
 	}, 30_000);
 
 	it("inline plan: two operations, one failing", async () => {

@@ -27,6 +27,7 @@ import {
 	captureLogger,
 	planSourceLayer,
 	reporterRecordingLayer,
+	stepDebugLevel,
 } from "../utils/doubles.js";
 import { runnerInputs } from "../utils/manifest.js";
 
@@ -52,8 +53,10 @@ const INLINE = { plan: "{}" } as const;
 interface Arrangement {
 	/** What the workflow supplied; runner-shaped on top of the manifest defaults. */
 	readonly supplied?: Record<string, string>;
-	/** Extra variables in the runner's environment (`RUNNER_DEBUG`, `RUNNER_OS`, ...). */
+	/** Extra variables in the runner's environment (`RUNNER_OS`, ...). */
 	readonly runner?: Record<string, string>;
+	/** Run at the `Debug` minimum level, as `Action.run` does under `RUNNER_DEBUG=1`. */
+	readonly stepDebug?: boolean;
 	/** What the plan source answers with. */
 	readonly plan: Plan | PlanSourceError;
 	readonly checkout?: ReturnType<typeof Checkout.recording>;
@@ -141,6 +144,7 @@ const runProgram = (arrangement: Arrangement) =>
 							actionOutputsTestLayer(outputs),
 							actionStateTestLayer(state),
 							captureLogger(lines),
+							arrangement.stepDebug === true ? stepDebugLevel : Layer.empty,
 							NodeServices.layer,
 						),
 					),
@@ -599,12 +603,12 @@ describe("program", () => {
 				const { lines, outputs, events, exit } = yield* runProgram({
 					...arrangement,
 					supplied: { ...INLINE, token: secret },
-					runner: { RUNNER_DEBUG: "1" },
+					stepDebug: true,
 				});
 				assert.isTrue(Exit.isSuccess(exit) || Exit.isFailure(exit));
-				// The control: step debugging is on and the decoded inputs were logged,
+				// The control: the level is at Debug and the decoded inputs were logged,
 				// so an empty search proves something.
-				assert.isTrue(lines.some(isDebugInputs), "step debug on: the decoded-inputs line must reach the log");
+				assert.isTrue(lines.some(isDebugInputs), "level Debug: the decoded-inputs line must reach the log");
 				for (const line of lines) {
 					assert.notInclude(line.message, secret, `a ${line.level} line carries the token`);
 				}
@@ -615,15 +619,18 @@ describe("program", () => {
 		}),
 	);
 
-	it.live("debug lines appear only under step debugging", () =>
+	// The runner's switch (`RUNNER_DEBUG=1` lowering the level) is `Action.run`'s, not the program's:
+	// this suite drives `makeProgram` directly, so it sets the level itself and the bundle test proves
+	// the switch on the real `dist/`. What it pins here is that the program logs these lines at Debug.
+	it.live("the decoded inputs are logged at Debug: present at the Debug level, filtered at the default", () =>
 		Effect.gen(function* () {
-			const debug = yield* runProgram({ plan: planOf([op("a", "true")]), runner: { RUNNER_DEBUG: "1" } });
+			const debug = yield* runProgram({ plan: planOf([op("a", "true")]), stepDebug: true });
 			assert.isTrue(Exit.isSuccess(debug.exit));
-			assert.isTrue(debug.lines.some(isDebugInputs), "step debug on: the debug line must reach the log");
+			assert.isTrue(debug.lines.some(isDebugInputs), "level Debug: the debug line must reach the log");
 			const quiet = yield* runProgram({ plan: planOf([op("a", "true")]) });
 			assert.isTrue(Exit.isSuccess(quiet.exit));
 			// The control: the same program, the same line, filtered at Info.
-			assert.isFalse(quiet.lines.some(isDebugInputs), "step debug off: the debug line must be filtered");
+			assert.isFalse(quiet.lines.some(isDebugInputs), "default level: the debug line must be filtered");
 			assert.isTrue(quiet.lines.some((line) => line.message.startsWith("Plan resolved")));
 		}),
 	);

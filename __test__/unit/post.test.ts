@@ -1,17 +1,18 @@
 import { assert, describe, it } from "@effect/vitest";
-import { ActionEnvironment, ActionState } from "@effected/github-actions";
+import { ActionState } from "@effected/github-actions";
 import { Effect, Exit, Layer, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { post } from "../../src/post.js";
 import { StartTimeState } from "../../src/state.js";
 import type { ActionStateRecording, LogLine } from "../utils/doubles.js";
-import { actionStateTestLayer, captureLogger } from "../utils/doubles.js";
+import { actionStateTestLayer, captureLogger, stepDebugLevel } from "../utils/doubles.js";
 
-const runPost = (state: Layer.Layer<ActionState>, runner: Record<string, string> = {}) =>
+/** `debug`: run at the `Debug` minimum level, as `Action.run` does under `RUNNER_DEBUG=1`. */
+const runPost = (state: Layer.Layer<ActionState>, debug = false) =>
 	Effect.gen(function* () {
 		const lines: Array<LogLine> = [];
 		const exit = yield* Effect.exit(
-			post.pipe(Effect.provide(Layer.mergeAll(state, ActionEnvironment.layerTest(runner), captureLogger(lines)))),
+			post.pipe(Effect.provide(Layer.mergeAll(state, captureLogger(lines), debug ? stepDebugLevel : Layer.empty))),
 		);
 		return { exit, lines };
 	});
@@ -39,10 +40,12 @@ describe("post", () => {
 		}),
 	);
 
-	it.effect("surfaces debug logs only in step-debug mode", () =>
+	// The runner's switch (`RUNNER_DEBUG=1` lowering the level) is `Action.run`'s: this drives `post`
+	// directly, so it sets the level itself, and the bundle test proves the switch on the real `dist/`.
+	it.effect("logs its progress at Debug: present at the Debug level, filtered at the default", () =>
 		Effect.gen(function* () {
 			const isPostDebug = (line: LogLine) => line.level === "Debug" && line.message === "Running post-action script";
-			const debug = yield* runPost(actionStateTestLayer({ entries: new Map() }), { RUNNER_DEBUG: "1" });
+			const debug = yield* runPost(actionStateTestLayer({ entries: new Map() }), true);
 			assert.isTrue(debug.lines.some(isPostDebug));
 			const quiet = yield* runPost(actionStateTestLayer({ entries: new Map() }));
 			assert.isFalse(quiet.lines.some(isPostDebug));

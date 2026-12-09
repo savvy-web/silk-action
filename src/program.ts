@@ -38,7 +38,6 @@ import { makeAppLayer } from "./layers/app.js";
 import type { InputError, Inputs, PlanInput } from "./schema/inputs.js";
 import { readInputs } from "./schema/inputs.js";
 import { emitOutputs } from "./schema/outputs.js";
-import { withStepDebug } from "./shims/step-debug.js";
 import { STATE_KEYS, StartTimeState } from "./state.js";
 import type { CheckoutStepError } from "./steps/checkout.js";
 import { runCheckout } from "./steps/checkout.js";
@@ -286,8 +285,8 @@ const runPhases = (
  * layer depends on the decoded plan input, so it is provided to the phases
  * from here.
  *
- * The whole phase runs under `withStepDebug` (a tracked shim, see
- * `shims/step-debug.ts`).
+ * Step debugging needs nothing here: `Action.run` lowers the minimum log level
+ * to `Debug` under `RUNNER_DEBUG=1`.
  */
 export const makeProgram = <R>(
 	layerFor: (plan: PlanInput) => Layer.Layer<PlanSource | Reporter | Checkout, never, R>,
@@ -305,7 +304,7 @@ export const makeProgram = <R>(
 		yield* state.save(STATE_KEYS.startTime, new StartTimeState({ startedAt }), StartTimeState);
 
 		yield* runPhases(inputs).pipe(Effect.provide(layerFor(inputs.plan)));
-	}).pipe(withStepDebug);
+	});
 
 /**
  * The main-phase program `Action.run` executes: {@link makeProgram} over the

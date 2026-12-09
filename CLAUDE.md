@@ -30,7 +30,6 @@ During development, work happens directly on `dev` (or `main`). There are no fea
   - `steps/`: one module per phase: `checkout.ts`, `operations.ts`, `report.ts`.
   - `layers/`: `app.ts` (the services the default runtime omits, built from the decoded plan input) and `checkout.ts` (the kit's `Checkout` over `Git`).
   - `schema/`: `inputs.ts` and `outputs.ts`.
-  - `shims/`: see the register below.
   - `state.ts`, `format.ts` (every rendered string).
   - There is no `src/services/`: nothing here is shared across steps in a way that needs one. `src/CLAUDE.md` holds the conventions.
 - `__test__/`: `unit/` mirrors `src/`; `integration/bundle.int.test.ts` runs the committed `dist/` as a runner would; `utils/` holds recording doubles, the manifest decoder, the runner harness and the fake bot (not tests). Conventions: `__test__/CLAUDE.md`.
@@ -78,7 +77,6 @@ Local stand-ins for kit surfaces that were checked and found absent live in `src
 
 | Shim | Stands in for | Upstream / tracking | Remove when |
 | --- | --- | --- | --- |
-| `src/shims/step-debug.ts` | step debugging (`RUNNER_DEBUG`) lowering `References.MinimumLogLevel` to `Debug`: `Action.run`/`ActionLogger` read `isDebug` into nothing | [effected#853](https://github.com/spencerbeggs/effected/issues/853) / [#113](https://github.com/savvy-web/github-action-template/issues/113) | `Action.run` (or `ActionLogger`) handles step-debug levels itself |
 | `__test__/utils/manifest.ts` (test-side) | an `ActionManifest` decode of `action.yml` plus a runner-shaped input environment for tests | [effected#856](https://github.com/spencerbeggs/effected/issues/856) / [#112](https://github.com/savvy-web/github-action-template/issues/112) | `@effected/github-actions` ships `ActionManifest` (decode + runner-shaped test env) |
 
 Each shim's header must record: the surfaces checked absent and at which kit versions, the tracking issue, and the removal condition. Protocol when you spot code that belongs upstream in `@effected/*`: **ask the user** whether to dogfood the change upstream now or shim it here, and either way file an issue in `spencerbeggs/effected` plus a linked tracking ticket in this repo. Re-audit this register (and every kit-surface claim in comments and docs) on every `@effected/*` version bump; a fossilized "the kit doesn't ship X" comment is the recorded failure mode.
