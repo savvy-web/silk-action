@@ -373,16 +373,18 @@ describe("dist/ runs a plan's commands", () => {
 			assert.strictEqual(run.main.status, 130, run.main.stdout + run.main.stderr);
 			assert.notInclude(run.main.stdout, "::error::");
 			assert.include(run.main.stdout, "Action interrupted by SIGINT; its finalizers have run.");
-			// A cancelled run publishes nothing further in this slice: the baseline stands.
+			// A cancelled run leaves the last interim result: the plan phase finished, and the run did
+			// not, so the conclusion is failure and no operation is listed.
 			assert.strictEqual(run.main.outputs.conclusion, "failure");
 			const result = await resultOf(run, "cancelled");
-			assert.deepStrictEqual(result, {
-				$schema: ResultIdentity.$id,
-				planId: "",
-				conclusion: "failure",
-				phases: [],
-				operations: [],
-			});
+			assert.strictEqual(result.conclusion, "failure");
+			assert.strictEqual(result.planId, "pln_test");
+			assert.deepStrictEqual(result.operations, []);
+			const phases = result.phases as ReadonlyArray<{ name: string; conclusion: string }>;
+			assert.deepStrictEqual(
+				phases.map(({ name, conclusion }) => `${name}:${conclusion}`),
+				["plan:success"],
+			);
 			// A runner runs post after a cancelled main, and it never fails the job.
 			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
 		} finally {
@@ -772,6 +774,27 @@ describe("dist/ and the token input", () => {
 		} finally {
 			await bot.close();
 		}
+	}, 30_000);
+
+	it("a failed checkout still writes the job summary and says which phase failed", async () => {
+		// The harness supplies no `GITHUB_REPOSITORY`, so the kit's checkout fails with an environment
+		// error before any git or network: a checkout failure that needs no remote and no retry.
+		const plan = { ...planOf([{ id: "a", command: "true" }]), checkout: { ref: "refs/heads/main", sha: SHA } };
+		const run = await runBundleAsync({
+			distDir,
+			inputs: runnerInputs({ plan: JSON.stringify(plan), token: TOKEN }),
+		});
+		assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
+		assert.notStrictEqual(run.main.summary.trim(), "", "the job summary is empty");
+		assert.isTrue(run.main.summary.startsWith("## Silk: failure"), run.main.summary);
+		const result = await resultOf(run, "a failed checkout");
+		const phases = result.phases as ReadonlyArray<{ name: string; conclusion: string }>;
+		assert.deepStrictEqual(
+			phases.map(({ name, conclusion }) => `${name}:${conclusion}`),
+			["plan:success", "checkout:failure"],
+		);
+		assert.strictEqual(result.conclusion, "failure");
+		assert.strictEqual(run.post.status, 0);
 	}, 30_000);
 
 	it("a plan with no checkout registers no mask for it", async () => {

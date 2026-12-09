@@ -30,11 +30,12 @@ import type { ChildProcessSpawner } from "effect/process";
 import type { PlanSourceError } from "./bot/plan-source.js";
 import { PlanSource } from "./bot/plan-source.js";
 import type { Reporter } from "./bot/reporter.js";
-import { ResultIdentity } from "./contract/identity.js";
-import type { OperationResult } from "./contract/result.js";
-import { PhaseResult, RunResult, emptyResult } from "./contract/result.js";
+import type { PhaseResult, RunResult } from "./contract/result.js";
+import { emptyResult } from "./contract/result.js";
 import { formatCheckedOut, formatDecodedInputs, formatPlanResolved, formatRunFailed, formatSkipped } from "./format.js";
 import { makeAppLayer } from "./layers/app.js";
+import type { RunState } from "./run.js";
+import { emptyRun, timedPhase, toResult, withPhase } from "./run.js";
 import type { InputError, Inputs, PlanInput } from "./schema/inputs.js";
 import { readInputs } from "./schema/inputs.js";
 import { emitOutputs } from "./schema/outputs.js";
@@ -42,7 +43,7 @@ import { STATE_KEYS, StartTimeState } from "./state.js";
 import type { CheckoutStepError } from "./steps/checkout.js";
 import { runCheckout } from "./steps/checkout.js";
 import type { UnsupportedRunnerError } from "./steps/operations.js";
-import { runOperations, skipAll } from "./steps/operations.js";
+import { requireSupportedRunner, runOperations, skipAll } from "./steps/operations.js";
 import { report, reportPlanFailure } from "./steps/report.js";
 
 /**
@@ -58,50 +59,6 @@ export class RunFailedError extends Data.TaggedError("RunFailedError")<{
 	readonly failed: ReadonlyArray<string>;
 	readonly message: string;
 }> {}
-
-/** What a phase did: how it ended, and how long it took on the `Clock`. */
-interface Timed<A, E> {
-	readonly outcome: Result.Result<A, E>;
-	readonly durationMs: number;
-}
-
-/**
- * Runs `effect` to its typed outcome and times it.
- *
- * @remarks
- * Catches only the typed failure: a defect and an interruption pass through, so
- * a cancelled run is still cancelled.
- */
-const timed = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<Timed<A, E>, never, R> =>
-	Effect.gen(function* () {
-		const start = yield* Clock.currentTimeMillis;
-		const outcome = yield* Effect.result(effect);
-		const end = yield* Clock.currentTimeMillis;
-		return { outcome, durationMs: end - start };
-	});
-
-const phaseOf = (name: PhaseResult["name"], conclusion: PhaseResult["conclusion"], durationMs: number): PhaseResult =>
-	new PhaseResult({ name, conclusion, durationMs });
-
-/** The run result for what happened so far: the conclusion follows from the phases and operations. */
-const buildResult = (params: {
-	readonly planId: string;
-	readonly phases: ReadonlyArray<PhaseResult>;
-	readonly checkout?: { readonly ref: string; readonly sha: string };
-	readonly operations: ReadonlyArray<OperationResult>;
-}): RunResult => {
-	const failed =
-		params.phases.some((phase) => phase.conclusion === "failure") ||
-		params.operations.some((operation) => operation.conclusion === "failure" || operation.conclusion === "timed_out");
-	return new RunResult({
-		$schema: ResultIdentity.$id,
-		planId: params.planId,
-		conclusion: failed ? "failure" : "success",
-		phases: params.phases,
-		...(params.checkout === undefined ? {} : { checkout: params.checkout }),
-		operations: params.operations,
-	});
-};
 
 /** Everything the phases need that `Action.run` supplies, besides what the app layer adds. */
 type RuntimeServices =
@@ -129,10 +86,14 @@ type ProgramError =
  * The phases, over the services the app layer supplied.
  *
  * @remarks
- * Every result is published with `emitOutputs` as soon as it exists, before
- * `report` tells the bot and before the program fails, and never from an error
- * handler: a handler that re-published would overwrite a result describing work
- * that actually happened.
+ * Each phase folds its result into one {@link RunState}. After every phase but
+ * the last the state is published as an interim result (`final: false`, so it
+ * says `failure`: the run is not over). A run ends in exactly one place,
+ * `finish`, which publishes the final result with `emitOutputs`, tells the bot
+ * through `report`, and fails the run when there is a failure to raise. Every
+ * result is published before `report` and before the program fails, and never
+ * from an error handler: a handler that re-published would overwrite a result
+ * describing work that actually happened.
  *
  * Nothing here is uninterruptible and no interruption is caught: `Action.run`
  * interrupts the program on `SIGINT` / `SIGTERM`, so the scopes below close and
@@ -155,10 +116,32 @@ const runPhases = (
 		const environment = yield* ActionEnvironment;
 		const source = yield* PlanSource;
 
+		/**
+		 * The one place a run ends: publish the final result, let `announce` tell
+		 * the bot or the job summary, then fail with `failure` when there is one.
+		 */
+		const finish = <E>(
+			state: RunState,
+			announce: (result: RunResult) => Effect.Effect<void, never, ActionOutputs | Reporter>,
+			failure?: E,
+		) =>
+			Effect.gen(function* () {
+				const result = toResult(state, { final: true });
+				yield* emitOutputs(result);
+				yield* announce(result);
+				if (failure !== undefined) {
+					return yield* Effect.fail(failure);
+				}
+			});
+
+		/** Publishes the state as an interim result: the run is not over. */
+		const interim = (state: RunState) => emitOutputs(toResult(state, { final: false }));
+
 		// Plan. With no plan there is nothing to run and nobody to report to: the
 		// result says the phase failed, the job summary says why, and no event is
 		// sent.
-		const resolved = yield* timed(
+		const planned = yield* timedPhase(
+			"plan",
 			logger.group(
 				"Plan",
 				source.resolve.pipe(
@@ -168,29 +151,44 @@ const runPhases = (
 				),
 			),
 		);
-		if (Result.isFailure(resolved.outcome)) {
-			yield* emitOutputs(
-				buildResult({ planId: "", phases: [phaseOf("plan", "failure", resolved.durationMs)], operations: [] }),
-			);
-			yield* reportPlanFailure(resolved.outcome.failure);
-			return yield* Effect.fail(resolved.outcome.failure);
+		if (Result.isFailure(planned.outcome)) {
+			const failure = planned.outcome.failure;
+			return yield* finish(withPhase(emptyRun, planned.phase("failure")), () => reportPlanFailure(failure), failure);
 		}
-		const resolvedPlan = resolved.outcome.success;
-		const planPhase = phaseOf("plan", "success", resolved.durationMs);
-		// Publish a result, then tell the bot: the output is set first, so it
-		// survives anything `report` does.
-		const publish = (result: RunResult) =>
-			emitOutputs(result).pipe(Effect.andThen(report(result, Option.some(resolvedPlan))));
+		const plan = planned.outcome.success;
+		const announce = (result: RunResult) => report(result, Option.some(plan));
+		let state = withPhase({ ...emptyRun, planId: plan.id }, planned.phase("success"));
+		/** The run stopped before any operation could start: every operation is skipped. */
+		const stopped = (phase: PhaseResult) => ({ ...withPhase(state, phase), operations: skipAll(plan) });
+		yield* interim(state);
+
+		// What the operations need from the runner, read, and the runner vetted,
+		// before anything is fetched or run: a runner that cannot run them must
+		// not have had a checkout. Only the variables the operations use: a runner
+		// that leaves an unrelated one unset or malformed does not stop the run.
+		const prepared = yield* timedPhase(
+			"operations",
+			Effect.gen(function* () {
+				const { workspace } = yield* environment.pickGitHub("workspace");
+				const { temp, os } = yield* environment.pickRunner("temp", "os");
+				yield* requireSupportedRunner(os);
+				const all = yield* environment.all;
+				return { workspace, tempDirectory: temp, environment: all, os };
+			}),
+		);
+		if (Result.isFailure(prepared.outcome)) {
+			return yield* finish(stopped(prepared.phase("failure")), announce, prepared.outcome.failure);
+		}
+		const context = prepared.outcome.success;
 
 		// Checkout, when the plan has one. A failure skips every operation and is
 		// still reported.
-		let checkedOut: { readonly ref: string; readonly sha: string } | undefined;
-		const checkoutPhases: Array<PhaseResult> = [];
-		if (resolvedPlan.checkout === undefined) {
+		if (plan.checkout === undefined) {
 			yield* Effect.logInfo(formatSkipped("Checkout", "the plan has no checkout section"));
 		} else {
-			const spec = resolvedPlan.checkout;
-			const attempt = yield* timed(
+			const spec = plan.checkout;
+			const attempt = yield* timedPhase(
+				"checkout",
 				logger.group(
 					"Checkout",
 					runCheckout(spec, inputs.token).pipe(
@@ -199,66 +197,26 @@ const runPhases = (
 				),
 			);
 			if (Result.isFailure(attempt.outcome)) {
-				const result = buildResult({
-					planId: resolvedPlan.id,
-					phases: [planPhase, phaseOf("checkout", "failure", attempt.durationMs)],
-					operations: skipAll(resolvedPlan),
-				});
-				yield* publish(result);
-				return yield* Effect.fail(attempt.outcome.failure);
+				return yield* finish(stopped(attempt.phase("failure")), announce, attempt.outcome.failure);
 			}
-			checkedOut = attempt.outcome.success;
-			checkoutPhases.push(phaseOf("checkout", "success", attempt.durationMs));
+			state = { ...withPhase(state, attempt.phase("success")), checkout: attempt.outcome.success };
+			yield* interim(state);
 		}
 
 		// Operations. Each opens its own group, and the runner cannot nest groups,
 		// so the phase around them is a heading.
-		const ran = yield* timed(
-			logger.phase(
-				"Operations",
-				Effect.gen(function* () {
-					// Only the variables the operations use: a runner that leaves an
-					// unrelated one unset or malformed does not stop the run.
-					const { workspace } = yield* environment.pickGitHub("workspace");
-					const { temp, os } = yield* environment.pickRunner("temp", "os");
-					const all = yield* environment.all;
-					return yield* runOperations(resolvedPlan, {
-						workspace,
-						tempDirectory: temp,
-						environment: all,
-						os,
-					});
-				}),
-			),
-		);
-		if (Result.isFailure(ran.outcome)) {
-			const result = buildResult({
-				planId: resolvedPlan.id,
-				phases: [planPhase, ...checkoutPhases, phaseOf("operations", "failure", ran.durationMs)],
-				...(checkedOut === undefined ? {} : { checkout: checkedOut }),
-				operations: skipAll(resolvedPlan),
-			});
-			yield* publish(result);
-			return yield* Effect.fail(ran.outcome.failure);
-		}
-		const operations = ran.outcome.success;
+		const ran = yield* timedPhase("operations", logger.phase("Operations", runOperations(plan, context)));
+		// `runOperations` has no typed failure, so the outcome is a success; `merge` reads it without a dead branch.
+		const operations = Result.merge(ran.outcome);
 		const failed = operations
 			.filter((operation) => operation.conclusion === "failure" || operation.conclusion === "timed_out")
 			.map((operation) => operation.id);
-		const result = buildResult({
-			planId: resolvedPlan.id,
-			phases: [
-				planPhase,
-				...checkoutPhases,
-				phaseOf("operations", failed.length === 0 ? "success" : "failure", ran.durationMs),
-			],
-			...(checkedOut === undefined ? {} : { checkout: checkedOut }),
-			operations,
-		});
-		yield* publish(result);
-		if (result.conclusion === "failure") {
-			return yield* Effect.fail(new RunFailedError({ failed, message: formatRunFailed(failed) }));
-		}
+		const ended = { ...withPhase(state, ran.phase(failed.length === 0 ? "success" : "failure")), operations };
+		return yield* finish(
+			ended,
+			announce,
+			failed.length === 0 ? undefined : new RunFailedError({ failed, message: formatRunFailed(failed) }),
+		);
 	});
 
 /**

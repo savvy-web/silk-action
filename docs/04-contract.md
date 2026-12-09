@@ -130,7 +130,7 @@ Events are sent only for a plan fetched with `plan-id`. An inline plan reports n
 Not every ending sends every event:
 
 - If the plan cannot be resolved, nothing is sent: there is no plan to report on. The bot sees the run fail through `workflow_run`.
-- If the checkout fails, or the operations phase cannot start (a Windows runner), no per-operation events are sent. `run-finished` is sent, and its result lists every operation as `skipped`.
+- If the checkout fails, or the operations phase cannot start (a Windows runner, which is refused before the checkout), no per-operation events are sent. `run-finished` is sent, and its result lists every operation as `skipped`.
 - If the run is cancelled, nothing further is sent, `run-finished` included. An `operation-started` can then stand with no `operation-finished`. The bot sees the cancellation through `workflow_run`.
 
 ## The run result
@@ -158,13 +158,19 @@ The same document is the `result` output, the `result` field of the `run-finishe
 | --- | --- |
 | `planId` | The plan the result is for. Empty when the run ended before a plan was resolved. |
 | `conclusion` | `success` only when every phase and every operation succeeded; otherwise `failure`. |
-| `phases` | The phases that ran, in order: `plan`, `checkout` (only when the plan has one) and `operations`. Each has a `name`, a `conclusion` (`success` or `failure`) and a `durationMs`. The schema also allows a `setup` phase, which version 1 never emits. |
+| `phases` | The phases that ran, in order: `plan`, `checkout` (only when the plan has one) and `operations`. A run that stops early lists only the phases that ran, with the failed one last. Each has a `name`, a `conclusion` (`success` or `failure`) and a `durationMs`. The schema also allows a `setup` phase, which version 1 never emits. |
 | `checkout` | The `ref` and `sha` the checkout landed on. Absent when the plan has no checkout or the checkout did not happen. |
 | `operations` | One entry per operation, in plan order: `id`, `conclusion`, `exitCode` (optional) and `durationMs`. |
 
 An operation's `conclusion` is `success`, `failure`, `timed_out` or `skipped`. `exitCode` is absent when there is none: the operation was skipped, was killed by a signal or on a timeout, or could not start.
 
 Before any work happens, the action publishes `emptyResult` as the `result` output: `planId` empty, `conclusion` `failure`, no phases and no operations. Every later write refines it, so the output has a value on every exit path.
+
+**Interim results.** After each phase that is not the last one, the action publishes the result so far: the phases that have finished, the `checkout` when it landed, and no operations. An interim result always says `conclusion` `failure`, because the run is not over and an interim result never claims success. A job that is cancelled or killed after a phase leaves the last interim result in the `result` output, so the output says how far the run got. The final result is published once, when the run ends, and it is the only one sent to the bot.
+
+**The runner is checked first.** Right after the plan phase, and before the checkout, the action reads the runner variables the operations need (`GITHUB_WORKSPACE`, `RUNNER_TEMP` and `RUNNER_OS`) and refuses a Windows runner. A refusal fails the `operations` phase: the phases are `plan: success` and `operations: failure`, there is no `checkout`, and every operation is `skipped`. Nothing has been fetched.
+
+Each `durationMs` is whole milliseconds on the monotonic clock, so a wall clock that is set back during a phase cannot make it negative.
 
 **No command output leaves the runner.** The runner masks secrets in its own log, but it cannot mask a body this action posts elsewhere, and the action cannot know which values the runner treats as secret. No field in the events or the result can carry output. The bot's check should link to the run for the log.
 

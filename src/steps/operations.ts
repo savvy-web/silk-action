@@ -4,9 +4,9 @@
  * @remarks
  * Failure posture: this step never fails for an operation. A command that
  * fails, times out or cannot start is an {@link OperationResult} (see
- * `runOperation`) and the run goes on, unless the plan said `failFast`. The one
- * way it fails is {@link UnsupportedRunnerError}, raised before anything runs,
- * so no event has been emitted and no process spawned.
+ * `runOperation`) and the run goes on, unless the plan said `failFast`. It
+ * never fails. The runner is vetted before this step, and before the checkout,
+ * by {@link requireSupportedRunner}, so a refused runner has had no side effect.
  *
  * Each operation runs inside the logger's `group`, not a `step`: the command
  * writes straight to the action's stdout, so only a group's `::group::` /
@@ -42,6 +42,19 @@ export class UnsupportedRunnerError extends Data.TaggedError("UnsupportedRunnerE
 	readonly message: string;
 }> {}
 
+/**
+ * Fails with {@link UnsupportedRunnerError} on a runner the action does not
+ * support (Windows), and succeeds otherwise.
+ *
+ * @remarks
+ * The program calls it right after the plan phase, before the checkout, so no
+ * event has been emitted, no process spawned and nothing fetched.
+ */
+export const requireSupportedRunner = (os: string): Effect.Effect<void, UnsupportedRunnerError> =>
+	os === "Windows"
+		? Effect.fail(new UnsupportedRunnerError({ os, message: "silk-action does not support Windows runners yet." }))
+		: Effect.void;
+
 /** The result of an operation that never started. */
 const skipped = (id: string): OperationResult => new OperationResult({ id, conclusion: "skipped", durationMs: 0 });
 
@@ -74,16 +87,10 @@ export const runOperations = (
 	context: OperationContext,
 ): Effect.Effect<
 	ReadonlyArray<OperationResult>,
-	UnsupportedRunnerError,
+	never,
 	Reporter | ActionLogger | ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
 > =>
 	Effect.gen(function* () {
-		if (context.os === "Windows") {
-			return yield* new UnsupportedRunnerError({
-				os: context.os,
-				message: "silk-action does not support Windows runners yet.",
-			});
-		}
 		const reporter = yield* Reporter;
 		const logger = yield* ActionLogger;
 		const results: Array<OperationResult> = [];

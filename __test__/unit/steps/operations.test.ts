@@ -6,7 +6,12 @@ import type { PlanEvent } from "../../../src/contract/event.js";
 import { PlanIdentity } from "../../../src/contract/identity.js";
 import { Plan, RunOperation } from "../../../src/contract/plan.js";
 import type { OperationContext } from "../../../src/operations/run.js";
-import { UnsupportedRunnerError, runOperations, skipAll } from "../../../src/steps/operations.js";
+import {
+	UnsupportedRunnerError,
+	requireSupportedRunner,
+	runOperations,
+	skipAll,
+} from "../../../src/steps/operations.js";
 import { reporterRecordingLayer } from "../../utils/doubles.js";
 
 /**
@@ -192,28 +197,24 @@ describe("runOperations", () => {
 			}).pipe(Effect.provide(NodeServices.layer)),
 		),
 	);
+});
 
-	it.live("refuses a Windows runner before running anything", () =>
-		Effect.scoped(
-			Effect.gen(function* () {
-				const fs = yield* FileSystem.FileSystem;
-				const marker = `${yield* fs.makeTempDirectoryScoped({ prefix: "silk-win-" })}/ran`;
-				const { exit, events, trail } = yield* arrange(plan([op("a", `touch ${marker}`)]), "Windows");
-				assert.strictEqual(exit._tag, "Failure");
-				if (exit._tag === "Failure") {
-					const error = exit.cause.reasons.find((reason) => reason._tag === "Fail")?.error;
-					if (error instanceof UnsupportedRunnerError) {
-						assert.strictEqual(error.os, "Windows");
-						assert.strictEqual(error.message, "silk-action does not support Windows runners yet.");
-					} else {
-						assert.fail(`expected UnsupportedRunnerError, got ${String(error)}`);
-					}
-				}
-				assert.deepStrictEqual(events, []);
-				assert.deepStrictEqual(trail, []);
-				assert.isFalse(yield* fs.exists(marker));
-			}).pipe(Effect.provide(NodeServices.layer)),
-		),
+describe("requireSupportedRunner", () => {
+	it.effect("refuses a Windows runner with the runner named", () =>
+		Effect.gen(function* () {
+			const error = yield* Effect.flip(requireSupportedRunner("Windows"));
+			assert.instanceOf(error, UnsupportedRunnerError);
+			assert.strictEqual(error.os, "Windows");
+			assert.strictEqual(error.message, "silk-action does not support Windows runners yet.");
+		}),
+	);
+
+	it.effect("accepts every other runner", () =>
+		Effect.gen(function* () {
+			for (const os of ["Linux", "macOS"]) {
+				yield* requireSupportedRunner(os);
+			}
+		}),
 	);
 });
 

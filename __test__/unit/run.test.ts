@@ -1,0 +1,94 @@
+import { assert, describe, it } from "@effect/vitest";
+import { Duration, Effect, Fiber, Result } from "effect";
+import { TestClock } from "effect/testing";
+import { OperationResult, PhaseResult } from "../../src/contract/result.js";
+import type { RunState } from "../../src/run.js";
+import { emptyRun, timedPhase, toResult, withPhase } from "../../src/run.js";
+
+const phase = (name: PhaseResult["name"], conclusion: PhaseResult["conclusion"]): PhaseResult =>
+	new PhaseResult({ name, conclusion, durationMs: 1 });
+
+const operation = (id: string, conclusion: OperationResult["conclusion"]): OperationResult =>
+	new OperationResult({ id, conclusion, durationMs: 1 });
+
+const succeeded: RunState = {
+	...emptyRun,
+	planId: "pln_1",
+	phases: [phase("plan", "success"), phase("operations", "success")],
+	operations: [operation("a", "success"), operation("b", "skipped")],
+};
+
+describe("emptyRun and withPhase", () => {
+	it("starts with nothing", () => {
+		assert.deepStrictEqual(emptyRun, { planId: "", phases: [], operations: [] });
+	});
+
+	it("appends a phase and leaves the rest of the state alone", () => {
+		const next = withPhase(succeeded, phase("setup", "success"));
+		assert.deepStrictEqual(
+			next.phases.map((entry) => entry.name),
+			["plan", "operations", "setup"],
+		);
+		assert.strictEqual(next.planId, "pln_1");
+		assert.strictEqual(next.operations, succeeded.operations);
+		assert.strictEqual(succeeded.phases.length, 2);
+	});
+});
+
+describe("toResult", () => {
+	it("an interim result never claims success", () => {
+		assert.strictEqual(toResult(succeeded, { final: false }).conclusion, "failure");
+		assert.strictEqual(toResult(emptyRun, { final: false }).conclusion, "failure");
+	});
+
+	it("a final result of a state that succeeded is success", () => {
+		assert.strictEqual(toResult(succeeded, { final: true }).conclusion, "success");
+	});
+
+	it("a final result is a failure when a phase failed", () => {
+		const state = { ...succeeded, phases: [phase("plan", "success"), phase("checkout", "failure")] };
+		assert.strictEqual(toResult(state, { final: true }).conclusion, "failure");
+	});
+
+	for (const conclusion of ["failure", "timed_out"] as const) {
+		it(`a final result is a failure when an operation is ${conclusion}`, () => {
+			const state = { ...succeeded, operations: [operation("a", "success"), operation("b", conclusion)] };
+			assert.strictEqual(toResult(state, { final: true }).conclusion, "failure");
+		});
+	}
+
+	it("carries every field of the state, and the checkout only when there is one", () => {
+		const result = toResult(succeeded, { final: true });
+		assert.strictEqual(result.planId, "pln_1");
+		assert.deepStrictEqual(result.phases, succeeded.phases);
+		assert.deepStrictEqual(result.operations, succeeded.operations);
+		assert.isFalse("checkout" in result);
+		const landed = toResult({ ...succeeded, checkout: { ref: "refs/heads/x", sha: "abc" } }, { final: true });
+		assert.deepStrictEqual(landed.checkout, { ref: "refs/heads/x", sha: "abc" });
+	});
+});
+
+describe("timedPhase", () => {
+	it.effect("measures a phase on the clock and names it", () =>
+		Effect.gen(function* () {
+			const fiber = yield* timedPhase("checkout", Effect.sleep(Duration.millis(1500)).pipe(Effect.as("done"))).pipe(
+				Effect.forkChild,
+			);
+			yield* TestClock.adjust(Duration.millis(1500));
+			const timed = yield* Fiber.join(fiber);
+			assert.deepStrictEqual(timed.outcome, Result.succeed("done"));
+			const result = timed.phase("success");
+			assert.strictEqual(result.name, "checkout");
+			assert.strictEqual(result.conclusion, "success");
+			assert.strictEqual(result.durationMs, 1500);
+		}),
+	);
+
+	it.effect("catches only the typed failure", () =>
+		Effect.gen(function* () {
+			const timed = yield* timedPhase("plan", Effect.fail("boom"));
+			assert.deepStrictEqual(timed.outcome, Result.fail("boom"));
+			assert.strictEqual(timed.phase("failure").conclusion, "failure");
+		}),
+	);
+});

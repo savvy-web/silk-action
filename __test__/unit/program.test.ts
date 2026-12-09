@@ -191,18 +191,58 @@ describe("program", () => {
 		Effect.gen(function* () {
 			const { exit, outputs } = yield* runProgram({ plan: planOf([op("a", "true")]) });
 			assert.isTrue(Exit.isSuccess(exit));
-			// The ordering IS the contract. Four writes: the baseline pair first,
-			// then the final pair. A program that emitted the baseline from
-			// `Effect.onError` would record only the final pair here, and would
-			// OVERWRITE it on a later failure with a false statement about work that
-			// actually happened.
-			assert.deepStrictEqual(names(outputs), ["conclusion", "result", "conclusion", "result"]);
+			// The ordering IS the contract. Six writes: the baseline pair first, the
+			// interim pair after the plan phase, then the final pair. A program that
+			// emitted the baseline from `Effect.onError` would record only the final
+			// pair here, and would OVERWRITE it on a later failure with a false
+			// statement about work that actually happened.
+			assert.deepStrictEqual(names(outputs), ["conclusion", "result", "conclusion", "result", "conclusion", "result"]);
 			assert.strictEqual(outputs.sets[0]?.value, "failure");
 			assert.deepStrictEqual(
 				resultPayload(outputs, 0),
 				JSON.parse(JSON.stringify(Schema.encodeUnknownSync(RunResult)(emptyResult))),
 			);
 			assert.strictEqual(conclusionOutput(outputs), "success");
+		}),
+	);
+
+	it.live("publishes an interim result after each phase, and the final one last", () =>
+		Effect.gen(function* () {
+			const { exit, outputs, events, atRunFinished } = yield* runProgram({
+				plan: planOf([op("a", "true"), op("b", "true")], withCheckout),
+			});
+			assert.isTrue(Exit.isSuccess(exit));
+			// The baseline, one after `plan`, one after `checkout`, and the final one.
+			assert.deepStrictEqual(names(outputs), [
+				"conclusion",
+				"result",
+				"conclusion",
+				"result",
+				"conclusion",
+				"result",
+				"conclusion",
+				"result",
+			]);
+			const writes = [0, 1, 2, 3].map((index) => resultPayload(outputs, index));
+			assert.deepStrictEqual(
+				writes.map((payload) => payload.phases.map((phase) => phase.name)),
+				[[], ["plan"], ["plan", "checkout"], ["plan", "checkout", "operations"]],
+			);
+			// Every write but the last decodes as a result and says failure: the run is not over.
+			for (const payload of writes.slice(0, -1)) {
+				assert.strictEqual(payload.conclusion, "failure");
+				Schema.decodeUnknownSync(RunResult)(payload);
+			}
+			assert.deepStrictEqual(
+				outputs.sets.filter((entry) => entry.name === "conclusion").map((entry) => entry.value),
+				["failure", "failure", "failure", "success"],
+			);
+			assert.deepStrictEqual(writes[1]?.operations, []);
+			assert.deepStrictEqual(writes[2]?.checkout, { ref: REF, sha: SHA });
+			// The bot is told once, after the final write and not before.
+			assert.strictEqual(atRunFinished.length, 1);
+			assert.strictEqual(atRunFinished[0]?.length, 8);
+			assert.strictEqual(events.filter((event) => event.type === "run-finished").length, 1);
 		}),
 	);
 
@@ -248,17 +288,19 @@ describe("program", () => {
 					const { events, atRunFinished, outputs } = yield* runProgram(arrangement);
 					assert.strictEqual(atRunFinished.length, 1, "run-finished must be emitted exactly once");
 					const written = atRunFinished[0] ?? [];
-					// The baseline pair, then the final pair: both already recorded.
+					// Pairs of `conclusion` and `result`: the baseline first, any interim
+					// results, and the final pair last, all already recorded.
+					assert.isAtLeast(written.length, 4);
 					assert.deepStrictEqual(
 						written.map((entry) => entry.name),
-						["conclusion", "result", "conclusion", "result"],
+						written.map((_, index) => (index % 2 === 0 ? "conclusion" : "result")),
 					);
 					const finished = events.find((event) => event.type === "run-finished");
 					assert.isDefined(finished);
 					if (finished?.type === "run-finished") {
 						const encoded = JSON.parse(JSON.stringify(Schema.encodeUnknownSync(RunResult)(finished.result)));
-						assert.deepStrictEqual(JSON.parse(written[3]?.value ?? "null"), encoded);
-						assert.strictEqual(written[2]?.value, finished.result.conclusion);
+						assert.deepStrictEqual(JSON.parse(written.at(-1)?.value ?? "null"), encoded);
+						assert.strictEqual(written.at(-2)?.value, finished.result.conclusion);
 					}
 					// Nothing was written after the report: the snapshot is the whole log.
 					assert.strictEqual(written.length, outputs.sets.length);
@@ -464,7 +506,15 @@ describe("program", () => {
 				if (error instanceof CheckoutStepError) {
 					assert.strictEqual(error.reason, "ref-not-found");
 				}
-				assert.deepStrictEqual(names(outputs), ["conclusion", "result", "conclusion", "result"]);
+				// The baseline, the interim after `plan`, and the final result.
+				assert.deepStrictEqual(names(outputs), [
+					"conclusion",
+					"result",
+					"conclusion",
+					"result",
+					"conclusion",
+					"result",
+				]);
 				assert.strictEqual(conclusionOutput(outputs), "failure");
 				assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "checkout:failure"]);
 				const payload = resultPayload(outputs);
@@ -543,6 +593,29 @@ describe("program", () => {
 		}),
 	);
 
+	it.live("refuses a Windows runner before the checkout", () =>
+		Effect.gen(function* () {
+			const { exit, outputs, events, checkout } = yield* runProgram({
+				runner: { RUNNER_OS: "Windows" },
+				plan: planOf([op("a", "true"), op("b", "true")], withCheckout),
+			});
+			assert.instanceOf(failureOf(exit), UnsupportedRunnerError);
+			// Nothing was fetched into the workspace.
+			assert.strictEqual(checkout.checkouts().length, 0);
+			assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "operations:failure"]);
+			const payload = resultPayload(outputs);
+			assert.isUndefined(payload.checkout);
+			assert.deepStrictEqual(
+				payload.operations.map((entry) => `${entry.id}:${entry.conclusion}`),
+				["a:skipped", "b:skipped"],
+			);
+			assert.deepStrictEqual(
+				events.map((event) => event.type),
+				["run-finished"],
+			);
+		}),
+	);
+
 	for (const name of ["GITHUB_WORKSPACE", "RUNNER_TEMP"]) {
 		it.live(`an unreadable ${name} fails the operations phase with every operation skipped`, () =>
 			Effect.gen(function* () {
@@ -556,8 +629,16 @@ describe("program", () => {
 					assert.strictEqual(error.reason, "missing");
 					assert.strictEqual(error.name, name);
 				}
-				// Published before the job fails, and nothing ran.
-				assert.deepStrictEqual(names(outputs), ["conclusion", "result", "conclusion", "result"]);
+				// Published before the job fails, and nothing ran: the baseline, the
+				// interim after `plan`, and the final result.
+				assert.deepStrictEqual(names(outputs), [
+					"conclusion",
+					"result",
+					"conclusion",
+					"result",
+					"conclusion",
+					"result",
+				]);
 				assert.strictEqual(conclusionOutput(outputs), "failure");
 				assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "operations:failure"]);
 				assert.deepStrictEqual(
@@ -573,6 +654,18 @@ describe("program", () => {
 			}),
 		);
 	}
+
+	it.live("an unreadable runner variable fails the operations phase before the checkout", () =>
+		Effect.gen(function* () {
+			const { exit, outputs, checkout } = yield* runProgram({
+				runner: { RUNNER_TEMP: "" },
+				plan: planOf([op("a", "true")], withCheckout),
+			});
+			assert.instanceOf(failureOf(exit), ActionEnvironmentError);
+			assert.strictEqual(checkout.checkouts().length, 0);
+			assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "operations:failure"]);
+		}),
+	);
 
 	it.live("reads only the variables it uses: an unrelated broken variable does not stop the run", () =>
 		Effect.gen(function* () {
