@@ -47,6 +47,9 @@ describe("EXACT_VERSION", () => {
 		"1.2.3-rc.1",
 		"1.2.3-beta",
 		"1.0.0-0.3.7",
+		"1.0.0-0",
+		"1.0.0-0a",
+		"1.0.0-x-y",
 	]) {
 		it(`accepts ${JSON.stringify(version)}`, () => {
 			assert.isTrue(EXACT_VERSION.test(version));
@@ -75,6 +78,10 @@ describe("EXACT_VERSION", () => {
 		"12.0.00",
 		"00.0.0",
 		"0.00.0",
+		// The same rule for a pre-release identifier: a number has no leading zero, one with a letter may.
+		"12.0.0-rc.01",
+		"1.0.0-01",
+		"1.0.0-0.01",
 	]) {
 		it(`refuses ${JSON.stringify(version)}`, () => {
 			assert.isFalse(EXACT_VERSION.test(version));

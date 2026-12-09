@@ -24,16 +24,27 @@
 
 import { Schema } from "effect";
 
+/** A numeric version part: `0`, or digits with no leading zero. */
+const NUMBER = String.raw`(?:0|[1-9]\d*)`;
+
+/** A pre-release identifier: a number as above, or one holding a letter or a `-`, which may start with a zero. */
+const IDENTIFIER = String.raw`(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)`;
+
 /**
  * An exact version: `major.minor.patch`, with an optional pre-release. A range,
  * a partial version, a build suffix and a tag (`latest`) are all refused.
  *
  * @remarks
- * Each numeric part is `0` or has no leading zero, as semver says: `012.0.0` is not a version, and the package
- * manager floor would otherwise read it as 12 and let a plan the kit's pin parser refuses through to the setup phase.
- * The pre-release part is not held to semver's rule for numeric identifiers (`1.0.0-01` decodes): nothing reads it.
+ * Semver's own grammar, with no build part. Each numeric part is `0` or has no leading zero (`012.0.0` is not a
+ * version, and the package manager floor would otherwise read it as 12). Each dot-separated pre-release identifier
+ * is a number with no leading zero or one that holds a letter or a `-`, which may start with a zero (`rc.1`, `0a`
+ * and `x-y` are identifiers, `rc.01` and `01` are not). The kit's pin parser and `RuntimeDistribution` agree with
+ * it on every shape the tests list, so a plan that decodes is not turned away later for the shape of its version.
  */
-export const EXACT_VERSION = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
+export const EXACT_VERSION = new RegExp(
+	String.raw`^${NUMBER}\.${NUMBER}\.${NUMBER}(?:-${IDENTIFIER}(?:\.${IDENTIFIER})*)?$`,
+	"u",
+);
 
 /**
  * A package manager's integrity in corepack's form: `sha512.` and the 64-byte digest as 128 lower-case hex

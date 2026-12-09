@@ -358,7 +358,7 @@ describe("package manager version floors", () => {
 
 	// A leading zero must not read as the floor's major: `012.0.0` is 12 to `Number`, and the kit's pin parser
 	// refuses it, so it would otherwise decode and fail only after the runtimes were downloaded.
-	for (const version of ["012.0.0", "12.01.0", "12.0.00"]) {
+	for (const version of ["012.0.0", "12.01.0", "12.0.00", "12.0.0-rc.01", "12.0.0-01", "12.0.0-0.01"]) {
 		it.effect(`refuses pnpm ${version} at the version, for a manager and for a runtime`, () =>
 			Effect.gen(function* () {
 				assert.deepStrictEqual(yield* refusedAt(withManager("pnpm", version)), [
@@ -390,12 +390,15 @@ describe("package manager version floors", () => {
 		}),
 	);
 
-	it.effect("still accepts 0.0.0, 10.0.0 and a pre-release of the floor's major", () =>
+	it.effect("still accepts 0.0.0, 10.0.0 and the valid pre-releases, for a manager and for a runtime", () =>
 		Effect.gen(function* () {
 			yield* decodePlan({ ...valid, setup: { runtimes: [{ name: "node", version: "0.0.0" }] } });
 			yield* decodePlan({ ...valid, setup: { runtimes: [{ name: "node", version: "10.0.0" }] } });
-			const plan = yield* decodePlan(withManager("pnpm", "12.0.0-rc.1"));
-			assert.strictEqual(plan.setup?.packageManager?.version, "12.0.0-rc.1");
+			for (const version of ["12.0.0-rc.1", "12.0.0-0", "12.0.0-0a", "12.0.0-0.3.7", "12.0.0-beta", "12.0.0-x-y"]) {
+				const plan = yield* decodePlan(withManager("pnpm", version));
+				assert.strictEqual(plan.setup?.packageManager?.version, version);
+				yield* decodePlan({ ...valid, setup: { runtimes: [{ name: "node", version }] } });
+			}
 		}),
 	);
 

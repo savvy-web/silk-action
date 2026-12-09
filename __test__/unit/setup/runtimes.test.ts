@@ -108,7 +108,13 @@ describe("installRuntime: a distribution that cannot be resolved", () => {
 	for (const [name, runtime, host, says] of [
 		["a version below the kit's minimum", runtimeOf("node", "15.0.0"), LINUX, "version is not supported"],
 		["a prerelease the publisher does not carry", runtimeOf("node", "26.14.0-rc.1"), LINUX, "version is not supported"],
-		["a version that is not a valid semantic version", runtimeOf("node", "1.2.3-01"), LINUX, "version is not valid"],
+		// Does not decode as a plan any more (a leading zero is refused there); the class is built with its checks off.
+		[
+			"a version that is not a valid semantic version",
+			new SetupRuntime({ name: "node", version: "01.2.3" }, { disableChecks: true }),
+			LINUX,
+			"version is not valid",
+		],
 		[
 			"a host the runtime has no build for at that version",
 			runtimeOf("node", "27.0.0"),

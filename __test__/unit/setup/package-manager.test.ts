@@ -100,14 +100,15 @@ describe("installPackageManager: what the kit is asked for", () => {
 		}),
 	);
 
-	// A numeric pre-release identifier with a leading zero is the one thing the plan decoder lets through that the
-	// pin grammar refuses (`012.0.0` is refused at decode now).
+	// This input no longer decodes as a plan (a leading zero is refused there): the class is built with its checks
+	// off, so the installer's own refusal, for the kit's pin grammar, is still shown.
 	it.live("a version the pin grammar refuses fails before the kit is asked", () =>
 		Effect.gen(function* () {
-			const { exit, calls } = yield* install(managerOf("pnpm", "1.2.3-01"), [node]);
+			const unchecked = new SetupPackageManager({ name: "pnpm", version: "01.2.3" }, { disableChecks: true });
+			const { exit, calls } = yield* install(unchecked, [node]);
 			const error = setupErrorOf(exit);
 			assert.deepStrictEqual(calls, []);
-			assert.include(error.message, "pnpm 1.2.3-01");
+			assert.include(error.message, "pnpm 01.2.3");
 		}),
 	);
 });
