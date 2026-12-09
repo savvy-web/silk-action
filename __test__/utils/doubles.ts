@@ -14,6 +14,8 @@
 
 import { ActionOutputs, ActionState } from "@effected/github-actions";
 import { Effect, Layer, Logger, Option, References, Schema } from "effect";
+import { PlanSource, PlanSourceError } from "../../src/bot/plan-source.js";
+import type { Plan } from "../../src/contract/plan.js";
 
 /**
  * One captured log line.
@@ -104,4 +106,16 @@ export const actionOutputsTestLayer = (recording: ActionOutputsRecording): Layer
 			Effect.sync(() => {
 				recording.summaries.push(content);
 			}),
+	});
+
+/**
+ * A `PlanSource` that answers with this plan, or fails with this error.
+ *
+ * @remarks
+ * Resolution happens inside the effect, so a source that is provided but never
+ * resolved leaves no trace.
+ */
+export const planSourceLayer = (answer: Plan | PlanSourceError): Layer.Layer<PlanSource> =>
+	Layer.succeed(PlanSource, {
+		resolve: answer instanceof PlanSourceError ? Effect.fail(answer) : Effect.succeed(answer),
 	});
