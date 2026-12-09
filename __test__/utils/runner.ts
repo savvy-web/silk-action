@@ -14,10 +14,10 @@
  * - Fresh, empty `GITHUB_OUTPUT` / `GITHUB_STATE` / `GITHUB_STEP_SUMMARY` /
  *   `GITHUB_ENV` / `GITHUB_PATH` files per phase, in a temp directory
  *   removed afterwards (on every path, including a failing test).
- * - Its own empty `GITHUB_WORKSPACE` and `RUNNER_TEMP` under that directory,
- *   `RUNNER_OS=Linux`, and the rest of the `github` and `runner` contexts the
- *   action reads (`runnerContext`): a plan's commands run in the workspace and
- *   keep their runner files under the runner temp.
+ * - Its own empty `GITHUB_WORKSPACE` and `RUNNER_TEMP` under that directory
+ *   and `RUNNER_OS=Linux`, the three context variables the action reads
+ *   (`runnerContext`): a plan's commands run in the workspace and keep their
+ *   runner files under the runner temp.
  * - The inputs exactly as the caller built them — use
  *   `manifest.ts`'s `runnerInputs`, so every declared input is present.
  * - The phase boundary: `main`'s `GITHUB_STATE` entries are republished to
@@ -204,32 +204,21 @@ export const interruptRunning = (signal: NodeJS.Signals): boolean => {
 };
 
 /**
- * The `github` and `runner` contexts a real runner sets, which the action reads
- * through `ActionEnvironment` (every one is required: a missing variable fails
- * the operations phase), pointing at this run's own workspace and temp.
+ * The runner variables the built action reads, pointing at this run's own
+ * workspace and temp.
+ *
+ * @remarks
+ * `GITHUB_ACTIONS` opens the entry guards. The action reads exactly three
+ * context variables (`GITHUB_WORKSPACE`, `RUNNER_TEMP` and `RUNNER_OS`, through
+ * `pickGitHub` and `pickRunner`), and a plan's command sees them in its own
+ * environment. Anything else a test needs a command to see goes through
+ * `RunBundleOptions.runner`.
  */
 const runnerContext = (workspace: string, runnerTemp: string): Record<string, string> => ({
 	GITHUB_ACTIONS: "true",
-	GITHUB_REPOSITORY: "savvy-web/example",
-	GITHUB_REPOSITORY_OWNER: "savvy-web",
-	GITHUB_REF: "refs/heads/main",
-	GITHUB_REF_NAME: "main",
-	GITHUB_SHA: "0123456789abcdef0123456789abcdef01234567",
-	GITHUB_WORKFLOW: "Plan",
-	GITHUB_JOB: "run",
-	GITHUB_RUN_ID: "1",
-	GITHUB_RUN_ATTEMPT: "1",
-	GITHUB_EVENT_NAME: "workflow_dispatch",
-	GITHUB_ACTOR: "octocat",
-	GITHUB_SERVER_URL: "https://github.com",
-	GITHUB_API_URL: "https://api.github.com",
-	GITHUB_GRAPHQL_URL: "https://api.github.com/graphql",
 	GITHUB_WORKSPACE: workspace,
 	RUNNER_OS: "Linux",
-	RUNNER_ARCH: "X64",
-	RUNNER_NAME: "harness",
 	RUNNER_TEMP: runnerTemp,
-	RUNNER_TOOL_CACHE: join(runnerTemp, "tool-cache"),
 });
 
 /**

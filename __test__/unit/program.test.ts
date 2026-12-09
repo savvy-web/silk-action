@@ -2,6 +2,7 @@ import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
 import {
 	ActionEnvironment,
+	ActionEnvironmentError,
 	ActionInput,
 	ActionLogger,
 	Checkout,
@@ -513,6 +514,50 @@ describe("program", () => {
 				events.map((event) => event.type),
 				["run-finished"],
 			);
+		}),
+	);
+
+	for (const name of ["GITHUB_WORKSPACE", "RUNNER_TEMP"]) {
+		it.live(`an unreadable ${name} fails the operations phase with every operation skipped`, () =>
+			Effect.gen(function* () {
+				const { exit, outputs, events, lines } = yield* runProgram({
+					runner: { [name]: "" },
+					plan: planOf([op("a", "true"), op("b", "true")]),
+				});
+				const error = failureOf(exit);
+				assert.instanceOf(error, ActionEnvironmentError);
+				if (error instanceof ActionEnvironmentError) {
+					assert.strictEqual(error.reason, "missing");
+					assert.strictEqual(error.name, name);
+				}
+				// Published before the job fails, and nothing ran.
+				assert.deepStrictEqual(names(outputs), ["conclusion", "result", "conclusion", "result"]);
+				assert.strictEqual(conclusionOutput(outputs), "failure");
+				assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "operations:failure"]);
+				assert.deepStrictEqual(
+					resultPayload(outputs).operations.map((entry) => `${entry.id}:${entry.conclusion}`),
+					["a:skipped", "b:skipped"],
+				);
+				// Only the report went out: no operation started.
+				assert.deepStrictEqual(
+					events.map((event) => event.type),
+					["run-finished"],
+				);
+				assert.isFalse(lines.some((line) => line.message.includes("Name of a")));
+			}),
+		);
+	}
+
+	it.live("reads only the variables it uses: an unrelated broken variable does not stop the run", () =>
+		Effect.gen(function* () {
+			// A full `github` / `runner` read would fail on either of these.
+			const { exit, outputs } = yield* runProgram({
+				runner: { GITHUB_RUN_ID: "x", RUNNER_ARCH: "" },
+				plan: planOf([op("a", "true")]),
+			});
+			assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+			assert.strictEqual(conclusionOutput(outputs), "success");
+			assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "operations:success"]);
 		}),
 	);
 

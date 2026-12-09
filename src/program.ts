@@ -218,14 +218,16 @@ const runPhases = (
 			logger.phase(
 				"Operations",
 				Effect.gen(function* () {
-					const github = yield* environment.github;
-					const runner = yield* environment.runner;
+					// Only the variables the operations use: a runner that leaves an
+					// unrelated one unset or malformed does not stop the run.
+					const { workspace } = yield* environment.pickGitHub("workspace");
+					const { temp, os } = yield* environment.pickRunner("temp", "os");
 					const all = yield* environment.all;
 					return yield* runOperations(resolvedPlan, {
-						workspace: github.workspace,
-						tempDirectory: runner.temp,
+						workspace,
+						tempDirectory: temp,
 						environment: all,
-						os: runner.os,
+						os,
 					});
 				}),
 			),
