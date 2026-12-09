@@ -79,8 +79,6 @@ export interface RunBundleOptions {
 	readonly inputs: Readonly<Record<string, string>>;
 	/** Extra runner variables (`RUNNER_DEBUG`, `ACTIONS_ID_TOKEN_REQUEST_URL`, …); these win over the harness's own. */
 	readonly runner?: Readonly<Record<string, string>>;
-	/** Sends `SIGINT` to the `main` process after this many milliseconds, if it is still running. */
-	readonly signalMainAfterMs?: number;
 	/**
 	 * Sends `SIGINT` to the `main` process once this file exists and is not empty (polled every 50 ms), if
 	 * it is still running: for a test that must signal only after a command has started.
@@ -233,10 +231,7 @@ const runPhase = (
 	phase: "main" | "post",
 	script: string,
 	env: Readonly<Record<string, string>>,
-	options: Pick<
-		RunBundleOptions,
-		"signalMainAfterMs" | "signalMainWhenFile" | "discardStdout" | "phaseTimeoutMs" | "echo" | "onPhase"
-	>,
+	options: Pick<RunBundleOptions, "signalMainWhenFile" | "discardStdout" | "phaseTimeoutMs" | "echo" | "onPhase">,
 ): Promise<PhaseRun> => {
 	const files = {
 		GITHUB_OUTPUT: join(directory, `${phase}.output`),
@@ -271,9 +266,6 @@ const runPhase = (
 				if (child.pid !== undefined) killTree(child.pid);
 			}, options.phaseTimeoutMs ?? 20_000),
 		];
-		if (phase === "main" && options.signalMainAfterMs !== undefined) {
-			timers.push(setTimeout(() => child.kill("SIGINT"), options.signalMainAfterMs));
-		}
 		const watched = options.signalMainWhenFile;
 		if (phase === "main" && watched !== undefined) {
 			const poll = setInterval(() => {

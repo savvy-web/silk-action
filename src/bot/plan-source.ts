@@ -24,8 +24,8 @@ import { isTransientStatus, planRoute, sendWithToken } from "./request.js";
  *
  * - `oidc`: the runner issued no token. `detail` is the issuer's own reason
  *   (`unavailable` is a job without `id-token: write`; `requestFailed` is a
- *   token service that failed to answer, which is retried like a transport
- *   failure).
+ *   token service that could not be reached or refused the request, which is
+ *   retried like a transport failure).
  * - `refused`: the bot answered outside 2xx (and not 404 or 409). `detail` is
  *   the status.
  * - `not-found`: the bot has no such plan (404).
@@ -133,10 +133,11 @@ export class PlanSource extends Context.Service<PlanSource, PlanSourceShape>()("
 	 * `apiUrl` is what `parseApiUrl` returned; this layer does not re-check it.
 	 *
 	 * The token is minted inside each attempt, so a retried request never
-	 * reuses the earlier one. A transport failure, a 429 and a 5xx are retried:
-	 * three attempts, one second then two apart. One 30-second timeout covers
-	 * the whole resolve, every attempt and wait included, and runs on the
-	 * `Clock`.
+	 * reuses the earlier one. A transport failure, a 429, a 5xx and a failed
+	 * token request (the kit's `requestFailed`: the runner's token service could
+	 * not be reached or refused the request) are retried: three attempts, one
+	 * second then two apart. One 30-second timeout covers the whole resolve,
+	 * every attempt and wait included, and runs on the `Clock`.
 	 *
 	 * @param options - the bot's base URL and the plan to ask for
 	 */

@@ -68,8 +68,9 @@ export class Reporter extends Context.Service<Reporter, ReporterShape>()("silk-a
 	 * `transport` that never reached the network (a defect, an event the
 	 * contract cannot encode, a dot-segment plan id). The event that trips it
 	 * logs one warning that says so. While degraded, an `operation-*` event gets
-	 * one attempt inside 2 seconds, and any failure logs at `Info`. A delivered
-	 * event clears the flag. `run-finished` always gets the full budget.
+	 * one attempt inside 2 seconds, and its failure logs at `Info`. A delivered
+	 * event clears the flag. `run-finished` always gets the full budget, and its
+	 * failure always logs a warning: only `operation-*` events are quietened.
 	 *
 	 * @param options - the bot's base URL and the plan the events belong to
 	 */
@@ -95,18 +96,21 @@ export class Reporter extends Context.Service<Reporter, ReporterShape>()("silk-a
 									onSuccess: () => Ref.set(degraded, false),
 									onFailure: (error) => {
 										const line = `Event not delivered [${event.type} #${sequence}]: ${error.reason}`;
-										if (wasDegraded) {
+										// Only an operation event is quietened while the breaker is tripped:
+										// a failed `run-finished` is the one event that matters, and it
+										// had the full budget.
+										if (wasDegraded && event.type !== "run-finished") {
 											return Effect.logInfo(line);
 										}
-										if (!error.noAnswer) {
+										if (wasDegraded || !error.noAnswer) {
 											return Effect.logWarning(line);
 										}
+										// The one warning that says the bot is not answering. After a
+										// `run-finished` there is no further event to promise.
+										const outlook =
+											event.type === "run-finished" ? "" : " Further operation events will be tried once each.";
 										return Ref.set(degraded, true).pipe(
-											Effect.andThen(
-												Effect.logWarning(
-													`${line}. Events are not reaching the bot. Further operation events will be tried once each.`,
-												),
-											),
+											Effect.andThen(Effect.logWarning(`${line}. Events are not reaching the bot.${outlook}`)),
 										);
 									},
 								}),

@@ -39,6 +39,9 @@ const noContent = (): Answer => status(204);
 /** What the warning that trips the breaker adds after the event's own reason. */
 const DEGRADED = ". Events are not reaching the bot. Further operation events will be tried once each.";
 
+/** The same warning when the event that trips the breaker is `run-finished`: no operation event can follow it. */
+const DEGRADED_AT_THE_END = ". Events are not reaching the bot.";
+
 /** The envelope a request carried, decoded through the contract's own schema. */
 const envelopeOf = (request: SentRequest | undefined) =>
 	Effect.gen(function* () {
@@ -434,8 +437,39 @@ describe("Reporter.layerRemote: the breaker", () => {
 				lines.map((line) => `${line.level} ${line.message}`),
 				[
 					`Warn Event not delivered [operation-started #0]: timeout${DEGRADED}`,
-					"Info Event not delivered [run-finished #1]: timeout",
+					"Warn Event not delivered [run-finished #1]: timeout",
 				],
+			);
+		}),
+	);
+
+	it.effect("breaker: a run-finished that fails while degraded warns; only operation events are quietened", () =>
+		Effect.gen(function* () {
+			const { fiber, lines } = yield* forkEmits(
+				[started("a"), started("b"), runFinished],
+				[{ kind: "never" }, status(503), status(503), status(503), status(503)],
+			);
+			yield* TestClock.adjust("30 seconds");
+			yield* Fiber.join(fiber);
+			assert.deepStrictEqual(
+				lines.map((line) => `${line.level} ${line.message}`),
+				[
+					`Warn Event not delivered [operation-started #0]: timeout${DEGRADED}`,
+					"Info Event not delivered [operation-started #1]: 503",
+					"Warn Event not delivered [run-finished #2]: 503",
+				],
+			);
+		}),
+	);
+
+	it.effect("breaker: a run-finished that trips it says so without promising more operation events", () =>
+		Effect.gen(function* () {
+			const { fiber, lines } = yield* forkEmits([runFinished], [{ kind: "never" }]);
+			yield* TestClock.adjust("30 seconds");
+			yield* Fiber.join(fiber);
+			assert.deepStrictEqual(
+				lines.map((line) => `${line.level} ${line.message}`),
+				[`Warn Event not delivered [run-finished #0]: timeout${DEGRADED_AT_THE_END}`],
 			);
 		}),
 	);
