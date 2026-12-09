@@ -1,0 +1,64 @@
+/**
+ * The environment one operation's command receives.
+ *
+ * @remarks
+ * What a workflow `run:` step would see, minus what belongs to this action
+ * alone: its inputs and saved state (`INPUT_*`, `STATE_*`), the Actions
+ * runtime credentials and the OIDC request credentials. Those are removed,
+ * not blanked, so a command asking whether a name is set does not find it.
+ * The runner's file commands point at the operation's own throwaway files, so
+ * the command cannot write this action's outputs or the state `post` reads.
+ * `GITHUB_STEP_SUMMARY` is carried, so a command can add to the job summary as
+ * a `run:` step can.
+ *
+ * This is hygiene, not a boundary: a process on the same runner, as the same
+ * user, can read the action's environment by other means.
+ *
+ * Pure: no service, nothing read from the ambient process.
+ *
+ * @module operations/child-env
+ */
+
+import { ChildEnv } from "@effected/github-actions";
+
+/** The runner files one operation's command writes to instead of the action's own. */
+export interface RunnerFiles {
+	readonly GITHUB_OUTPUT: string;
+	readonly GITHUB_ENV: string;
+	readonly GITHUB_PATH: string;
+	readonly GITHUB_STATE: string;
+}
+
+/** `RUNNER_OS` values and the Node platform each names. */
+const PLATFORMS: ReadonlyMap<string, string> = new Map([
+	["Linux", "linux"],
+	["macOS", "darwin"],
+	["Windows", "win32"],
+]);
+
+/**
+ * The Node-style platform for a runner's `RUNNER_OS` value: `Linux` is
+ * `linux`, `macOS` is `darwin`, `Windows` is `win32`, and anything else is
+ * `linux`.
+ */
+export const platformOf = (os: string): string => PLATFORMS.get(os) ?? "linux";
+
+/**
+ * A command's whole environment.
+ *
+ * @remarks
+ * `base` without {@link ChildEnv.actionPrivate}'s variables, then the four
+ * runner files, then `extra` (the plan's `env`) on top. The plan wins over
+ * everything, the runner files included: the plan is the bot's statement of
+ * what to run. Pass the answer to the spawn as a pair; `extendEnv: false`
+ * keeps the parent's own block out.
+ */
+export const buildChildEnv = (params: {
+	readonly base: Readonly<Record<string, string>>;
+	readonly platform: string;
+	readonly files: RunnerFiles;
+	readonly extra: Readonly<Record<string, string>>;
+}): { readonly env: Readonly<Record<string, string>>; readonly extendEnv: false } => {
+	const withheld = ChildEnv.withhold(params.base, { ...ChildEnv.actionPrivate, platform: params.platform });
+	return { env: { ...withheld.env, ...params.files, ...params.extra }, extendEnv: false };
+};

@@ -1,0 +1,96 @@
+import { assert, describe, it } from "@effect/vitest";
+import { ChildEnv } from "@effected/github-actions";
+import type { RunnerFiles } from "../../../src/operations/child-env.js";
+import { buildChildEnv, platformOf } from "../../../src/operations/child-env.js";
+
+/** A small runner environment: what every case starts from. */
+const base: Readonly<Record<string, string>> = {
+	PATH: "/usr/local/bin:/usr/bin:/bin",
+	HOME: "/home/runner",
+	GITHUB_REPOSITORY: "savvy-web/example",
+	GITHUB_STEP_SUMMARY: "/runner/_temp/_runner_file_commands/step_summary_1",
+};
+
+/** The operation's own runner files. */
+const files: RunnerFiles = {
+	GITHUB_OUTPUT: "/runner/_temp/silk/op/output",
+	GITHUB_ENV: "/runner/_temp/silk/op/env",
+	GITHUB_PATH: "/runner/_temp/silk/op/path",
+	GITHUB_STATE: "/runner/_temp/silk/op/state",
+};
+
+const build = (extraBase: Readonly<Record<string, string>> = {}, extra: Readonly<Record<string, string>> = {}) =>
+	buildChildEnv({ base: { ...base, ...extraBase }, platform: "linux", files, extra });
+
+describe("buildChildEnv", () => {
+	it("removes the runtime and OIDC credentials", () => {
+		const credentials = Object.fromEntries(ChildEnv.actionPrivate.names.map((name) => [name, `value-of-${name}`]));
+		assert.isAbove(ChildEnv.actionPrivate.names.length, 0);
+		const { env } = build(credentials);
+		for (const name of ChildEnv.actionPrivate.names) {
+			assert.notProperty(env, name);
+		}
+	});
+
+	it("removes every input, declared or not", () => {
+		const { env } = build({ "INPUT_PLAN-ID": "pln_1", INPUT_TOKEN: "ghs_secret", INPUT_SOMETHING_ELSE: "x" });
+		assert.deepStrictEqual(
+			Object.keys(env).filter((key) => key.startsWith("INPUT_")),
+			[],
+		);
+	});
+
+	it("removes saved state", () => {
+		const { env } = build({ STATE_startTime: "1765238400000" });
+		assert.deepStrictEqual(
+			Object.keys(env).filter((key) => key.startsWith("STATE_")),
+			[],
+		);
+	});
+
+	it("carries everything else, the job summary file included", () => {
+		const { env } = build();
+		assert.strictEqual(env.PATH, base.PATH);
+		assert.strictEqual(env.HOME, base.HOME);
+		assert.strictEqual(env.GITHUB_REPOSITORY, base.GITHUB_REPOSITORY);
+		assert.strictEqual(env.GITHUB_STEP_SUMMARY, base.GITHUB_STEP_SUMMARY);
+	});
+
+	it("carries a variable the workflow itself supplied", () => {
+		const { env } = build({ NPM_TOKEN: "x" });
+		assert.strictEqual(env.NPM_TOKEN, "x");
+	});
+
+	it("points the runner files at the operation's own", () => {
+		const { env } = build({
+			GITHUB_OUTPUT: "/runner/action/output",
+			GITHUB_ENV: "/runner/action/env",
+			GITHUB_PATH: "/runner/action/path",
+			GITHUB_STATE: "/runner/action/state",
+		});
+		assert.strictEqual(env.GITHUB_OUTPUT, files.GITHUB_OUTPUT);
+		assert.strictEqual(env.GITHUB_ENV, files.GITHUB_ENV);
+		assert.strictEqual(env.GITHUB_PATH, files.GITHUB_PATH);
+		assert.strictEqual(env.GITHUB_STATE, files.GITHUB_STATE);
+	});
+
+	it("lets the plan's env win", () => {
+		const { env } = build({ CI: "true" }, { CI: "1", GITHUB_ENV: "/x" });
+		assert.strictEqual(env.CI, "1");
+		assert.strictEqual(env.GITHUB_ENV, "/x");
+	});
+
+	it("does not extend the parent environment", () => {
+		const result = build();
+		assert.strictEqual(result.extendEnv, false);
+	});
+});
+
+describe("platformOf", () => {
+	it("maps the runner OS to a platform", () => {
+		assert.strictEqual(platformOf("Linux"), "linux");
+		assert.strictEqual(platformOf("macOS"), "darwin");
+		assert.strictEqual(platformOf("Windows"), "win32");
+		assert.strictEqual(platformOf(""), "linux");
+	});
+});
