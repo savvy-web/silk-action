@@ -12,8 +12,9 @@ import { OidcTokenIssuer } from "@effected/github-actions";
 import { Context, Data, Effect, Layer, Predicate, Schedule } from "effect";
 import { HttpClient, HttpClientRequest } from "effect/http";
 import { PLAN_VERSION, PlanIdentity } from "../contract/identity.js";
-import type { Plan } from "../contract/plan.js";
+import type { IssuePath, Plan } from "../contract/plan.js";
 import { decodePlan, issuePaths } from "../contract/plan.js";
+import { formatPlanInvalid } from "../format.js";
 import type { BotRequestError } from "./request.js";
 import { OIDC_UNAVAILABLE, isTransientStatus, planRoute, sendWithToken } from "./request.js";
 
@@ -45,8 +46,12 @@ import { OIDC_UNAVAILABLE, isTransientStatus, planRoute, sendWithToken } from ".
  * error echoes the values it rejected. So `detail` is only ever a status code
  * or one of the issuer's reason literals (a refusal's status follows it), and
  * everything else about a failure is dropped here rather than trusted not to
- * be logged later. `paths` is built by `issuePaths`, which keeps only the
- * contract's own key names and array indexes.
+ * be logged later. `paths` is built by `issuePaths`: the contract's own key
+ * names, array indexes, and a key the plan wrote that the contract does not
+ * define, carried as data and cut at 64 characters. That key is the one piece
+ * of the plan's text in a failure, so each place that shows it makes it inert
+ * for that place (`format.ts`); nothing from `paths` is sent to the bot or
+ * written to the result.
  */
 export class PlanSourceError extends Data.TaggedError("PlanSourceError")<{
 	readonly reason:
@@ -59,27 +64,18 @@ export class PlanSourceError extends Data.TaggedError("PlanSourceError")<{
 		| "malformed"
 		| "id-mismatch";
 	readonly detail?: string;
-	readonly paths?: ReadonlyArray<string>;
+	readonly paths?: ReadonlyArray<IssuePath>;
 }> {
 	override get message(): string {
 		return describe(this.reason, this.detail, this.paths);
 	}
 }
 
-/** The most paths a `malformed` message lists. */
-const MAX_PATHS = 5;
-
-/** Where a plan failed, bounded: `a, b and 3 more`. */
-const listPaths = (paths: ReadonlyArray<string>): string => {
-	const shown = paths.slice(0, MAX_PATHS).join(", ");
-	return paths.length > MAX_PATHS ? `${shown} and ${paths.length - MAX_PATHS} more` : shown;
-};
-
-/** The sentence for a failure: fixed text, plus the status or issuer literal, or the plan's failing paths. */
+/** The sentence for a failure: fixed text, plus the status or issuer literal, or where the plan failed to decode. */
 const describe = (
 	reason: PlanSourceError["reason"],
 	detail: string | undefined,
-	paths: ReadonlyArray<string> | undefined,
+	paths: ReadonlyArray<IssuePath> | undefined,
 ): string => {
 	switch (reason) {
 		case "oidc":
@@ -95,9 +91,7 @@ const describe = (
 		case "transport":
 			return "Could not reach the bot.";
 		case "malformed":
-			return paths === undefined || paths.length === 0
-				? "The plan is not valid."
-				: `The plan is not valid at ${listPaths(paths)}.`;
+			return formatPlanInvalid(paths ?? []);
 		case "id-mismatch":
 			return "The bot sent a different plan than the one requested.";
 	}

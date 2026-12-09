@@ -19,6 +19,7 @@ import { Data, Effect, Option } from "effect";
 import { Reporter } from "../bot/reporter.js";
 import type { Plan } from "../contract/plan.js";
 import type { RunResult } from "../contract/result.js";
+import type { PlanFailure } from "../format.js";
 import { buildPlanFailedSummary, buildRunSummary, formatSummaryDegraded } from "../format.js";
 
 /**
@@ -47,12 +48,12 @@ const writeSummary = (content: string): Effect.Effect<void, never, ActionOutputs
 	appendSummary(content).pipe(Effect.catch((error) => Effect.logWarning(formatSummaryDegraded(error.message))));
 
 /**
- * Writes the job summary of a run whose plan could not be resolved: why, in
- * the error's own message. Never fails, and tells the bot nothing: with no
+ * Writes the job summary of a run whose plan could not be resolved: why, from
+ * the error (see `buildPlanFailedSummary`). Never fails, and tells the bot nothing: with no
  * plan there is nothing to report on.
  */
-export const reportPlanFailure = (message: string): Effect.Effect<void, never, ActionOutputs> =>
-	writeSummary(buildPlanFailedSummary(message));
+export const reportPlanFailure = (failure: PlanFailure): Effect.Effect<void, never, ActionOutputs> =>
+	writeSummary(buildPlanFailedSummary(failure));
 
 /**
  * Writes the run summary to the job summary, then emits `run-finished` with

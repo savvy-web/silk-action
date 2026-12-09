@@ -173,7 +173,7 @@ const runPhases = (
 			yield* emitOutputs(
 				buildResult({ planId: "", phases: [phaseOf("plan", "failure", resolved.durationMs)], operations: [] }),
 			);
-			yield* reportPlanFailure(resolved.outcome.failure.message);
+			yield* reportPlanFailure(resolved.outcome.failure);
 			return yield* Effect.fail(resolved.outcome.failure);
 		}
 		const resolvedPlan = resolved.outcome.success;

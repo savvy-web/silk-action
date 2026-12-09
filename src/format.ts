@@ -13,6 +13,7 @@
 
 import { GitHubMarkdown } from "@effected/github-actions";
 import { Option } from "effect";
+import type { IssuePath, PathSegment } from "./contract/plan.js";
 import type { OperationResult, RunResult } from "./contract/result.js";
 import type { Inputs } from "./schema/inputs.js";
 
@@ -113,14 +114,84 @@ export const buildRunSummary = (result: RunResult, names: Readonly<Record<string
 	return [heading, GitHubMarkdown.table(["Operation", "Conclusion", "Exit", "Duration"], rows)].join("\n\n");
 };
 
+/** The most paths a plan failure lists; the rest are counted. */
+const MAX_PATHS = 5;
+
+/** What a path reads as when the plan is not even an object. */
+const PLAN_ITSELF = "the plan itself";
+
+const formatSegment = (segment: PathSegment): string => {
+	switch (segment._tag) {
+		case "Key":
+			return segment.name;
+		case "Index":
+			return String(segment.index);
+		case "Other":
+			// `\u005b` is `[`, JSON's own spelling of it: the runner's legacy command syntax is `##[` anywhere
+			// in a line, so no line this action writes holds one from a plan, whichever parser reads it.
+			return JSON.stringify(segment.name).replaceAll("##[", "##\\u005b");
+	}
+};
+
+/**
+ * Where a plan failed to decode, as plain text: the contract's key names and
+ * array indexes joined by dots, and a key the contract does not define as a
+ * JSON string, so nothing the plan wrote can break the line or read as
+ * anything but characters (`operations.0.env."FOO"`, and `##[` spelled
+ * `##\u005b`). The text is for the
+ * failure line and the log; the kit's logger neutralizes an `Info` line, and
+ * its failure line escapes `%` and line endings.
+ */
+export const formatPlanPath = (path: IssuePath): string =>
+	path.length === 0 ? PLAN_ITSELF : path.map(formatSegment).join(".");
+
+/** The sentence that lists the failing paths, each shown by `render`, bounded. */
+const planInvalidSentence = (paths: ReadonlyArray<IssuePath>, render: (path: IssuePath) => string): string => {
+	if (paths.length === 0) {
+		return "The plan is not valid.";
+	}
+	const shown = paths.slice(0, MAX_PATHS).map(render).join(", ");
+	return `The plan is not valid at ${paths.length > MAX_PATHS ? `${shown} and ${paths.length - MAX_PATHS} more` : shown}.`;
+};
+
+/** The sentence for a plan that did not decode, in plain text: `The plan is not valid at a, b and 3 more.` */
+export const formatPlanInvalid = (paths: ReadonlyArray<IssuePath>): string =>
+	planInvalidSentence(paths, formatPlanPath);
+
+/**
+ * The same sentence as Markdown, for the job summary: each path is inline
+ * code. A key from the plan is not ours to trust as Markdown. Inline code
+ * shows it literally (the delimiter widens around a backtick, markup and a
+ * pipe stay text, a line ending becomes a space) and, unlike
+ * `GitHubMarkdown.text`, no `@mention`, issue reference or `:emoji:` in it is
+ * linked afterwards.
+ */
+export const formatPlanInvalidMarkdown = (paths: ReadonlyArray<IssuePath>): string =>
+	planInvalidSentence(paths, (path) => (path.length === 0 ? PLAN_ITSELF : GitHubMarkdown.code(formatPlanPath(path))));
+
+/** The part of a plan failure the job summary reads. */
+export interface PlanFailure {
+	/** The failure's own sentence, fixed text plus a status or an issuer literal. */
+	readonly message: string;
+	/** Where the plan failed to decode, when it was JSON. */
+	readonly paths?: ReadonlyArray<IssuePath> | undefined;
+}
+
 /**
  * The job summary of a run whose plan could not be resolved: the heading, then
- * the error's own message.
+ * why.
  *
  * @remarks
- * `message` is a `PlanSourceError` message: fixed text plus a status, an issuer
- * literal or contract key names, never text from the plan or the bot, so it
- * goes in as it is.
+ * A failure carrying paths is a plan that did not decode, and the sentence is
+ * rebuilt from them as Markdown ({@link formatPlanInvalidMarkdown}), since a
+ * key from the plan must not be read as Markdown. Any other failure's message
+ * is fixed text plus a status, an issuer literal or the contract's key names,
+ * never text from the plan or the bot, so it goes in as it is.
  */
-export const buildPlanFailedSummary = (message: string): string =>
-	[GitHubMarkdown.heading("Silk: failure"), message].join("\n\n");
+export const buildPlanFailedSummary = (failure: PlanFailure): string =>
+	[
+		GitHubMarkdown.heading("Silk: failure"),
+		failure.paths === undefined || failure.paths.length === 0
+			? failure.message
+			: formatPlanInvalidMarkdown(failure.paths),
+	].join("\n\n");

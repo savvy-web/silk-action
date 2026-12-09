@@ -1,7 +1,8 @@
 import { assert, describe, it } from "@effect/vitest";
 import { Effect, Schema } from "effect";
 import { PlanIdentity } from "../../../src/contract/identity.js";
-import { OTHER_KEY, Plan, decodePlan, issuePaths } from "../../../src/contract/plan.js";
+import type { IssuePath } from "../../../src/contract/plan.js";
+import { KEY_ELLIPSIS, MAX_KEY_LENGTH, Plan, boundKey, decodePlan, issuePaths } from "../../../src/contract/plan.js";
 
 /**
  * The plan contract, spec section 7.1: every rule has a refusal below that
@@ -128,34 +129,102 @@ describe("issuePaths", () => {
 	const issuesOf = (plan: Json) =>
 		Effect.flip(Schema.decodeUnknownEffect(Plan, { onExcessProperty: "error", errors: "all" })(plan));
 
-	it.effect("names the failing path, never the value", () =>
+	const key = (name: string) => ({ _tag: "Key", name }) as const;
+	const index = (at: number) => ({ _tag: "Index", index: at }) as const;
+	const other = (name: string) => ({ _tag: "Other", name }) as const;
+
+	/** The paths a plan with this extra top-level key decodes to. */
+	const pathsOfExcess = (name: string) =>
+		Effect.map(Effect.flip(decodePlan({ ...valid, [name]: 1 })), (error) => issuePaths(error));
+
+	it.effect("names the failing path as structure, never the value", () =>
 		Effect.gen(function* () {
 			const paths = issuePaths(yield* Effect.flip(decodePlan(withOp(valid, { timeoutSeconds: 4.25 }))));
-			assert.deepStrictEqual(paths, ["operations.0.timeoutSeconds"]);
+			assert.deepStrictEqual(paths, [[key("operations"), index(0), key("timeoutSeconds")]]);
+			assert.notInclude(JSON.stringify(paths), "4.25");
 		}),
 	);
 
-	it.effect("shows a key the contract does not define as a placeholder, never as written", () =>
+	it.effect("carries a key the contract does not define as data, as written", () =>
 		Effect.gen(function* () {
-			const excess = issuePaths(yield* Effect.flip(decodePlan({ ...valid, "::error::evil": 1 })));
-			assert.deepStrictEqual(excess, [OTHER_KEY]);
+			assert.deepStrictEqual(yield* pathsOfExcess("nme"), [[other("nme")]]);
 			const envKey = issuePaths(yield* Effect.flip(decodePlan(withOp(valid, { env: { SECRET_NAME: 7 } }))));
-			assert.deepStrictEqual(envKey, [`operations.0.env.${OTHER_KEY}`]);
+			assert.deepStrictEqual(envKey, [[key("operations"), index(0), key("env"), other("SECRET_NAME")]]);
 		}),
 	);
 
-	it.effect("a document that is not an object is the plan itself", () =>
+	it.effect("carries a hostile key verbatim: it is data, and each sink makes it inert", () =>
 		Effect.gen(function* () {
-			assert.deepStrictEqual(issuePaths(yield* Effect.flip(decodePlan("a string"))), ["the plan itself"]);
+			for (const name of [
+				"a\n::error::x",
+				"::stop-commands::x",
+				"%0A::warning::x",
+				"`b`",
+				"<script>",
+				"a|b",
+				"@mention",
+				"",
+			]) {
+				assert.deepStrictEqual(yield* pathsOfExcess(name), [[other(name)]], JSON.stringify(name));
+			}
 		}),
 	);
 
-	it.effect("lists every distinct path, in order", () =>
+	it.effect("a document that is not an object is the plan itself: the empty path", () =>
+		Effect.gen(function* () {
+			assert.deepStrictEqual(issuePaths(yield* Effect.flip(decodePlan("a string"))), [[]]);
+		}),
+	);
+
+	it.effect("lists every distinct path, in order, once", () =>
 		Effect.gen(function* () {
 			const paths = issuePaths(
 				yield* issuesOf(withCheckout(withOp({ ...valid, id: "" }, { kind: "x", name: 3 }), { depth: -1 })),
 			);
-			assert.deepStrictEqual(paths, ["id", "checkout.depth", "operations.0.kind", "operations.0.name"]);
+			assert.deepStrictEqual(paths, [
+				[key("id")],
+				[key("checkout"), key("depth")],
+				[key("operations"), index(0), key("kind")],
+				[key("operations"), index(0), key("name")],
+			]);
+			// Two keys that bound to the same text are one location.
+			const longer = issuePaths(
+				yield* issuesOf({
+					...valid,
+					[`${"k".repeat(MAX_KEY_LENGTH + 5)}1`]: 1,
+					[`${"k".repeat(MAX_KEY_LENGTH + 5)}2`]: 1,
+				}),
+			);
+			assert.deepStrictEqual(longer, [
+				[other(`${"k".repeat(MAX_KEY_LENGTH)}${KEY_ELLIPSIS}`)],
+			] satisfies ReadonlyArray<IssuePath>);
 		}),
 	);
+
+	it.effect("bounds an unknown key, so a 10 kB key is one short segment", () =>
+		Effect.gen(function* () {
+			const paths = yield* pathsOfExcess("x".repeat(10_000));
+			assert.deepStrictEqual(paths, [[other(`${"x".repeat(MAX_KEY_LENGTH)}${KEY_ELLIPSIS}`)]]);
+			assert.isBelow(JSON.stringify(paths).length, 200);
+		}),
+	);
+});
+
+describe("boundKey", () => {
+	it("keeps a key of up to 64 characters and cuts a longer one to 64 then an ellipsis", () => {
+		assert.strictEqual(MAX_KEY_LENGTH, 64);
+		assert.strictEqual(KEY_ELLIPSIS, "\u2026");
+		assert.strictEqual(boundKey(""), "");
+		assert.strictEqual(boundKey("a".repeat(63)), "a".repeat(63));
+		assert.strictEqual(boundKey("a".repeat(64)), "a".repeat(64));
+		assert.strictEqual(boundKey("a".repeat(65)), `${"a".repeat(64)}\u2026`);
+	});
+
+	it("counts characters, not UTF-16 units, so a surrogate pair is never cut in two", () => {
+		const pair = "\u{1F600}";
+		assert.strictEqual(boundKey(pair.repeat(64)), pair.repeat(64));
+		assert.strictEqual(boundKey(pair.repeat(65)), `${pair.repeat(64)}\u2026`);
+		// The cut falls between whole code points: re-encoding is lossless.
+		assert.strictEqual(Array.from(boundKey(pair.repeat(70))).length, 65);
+	});
 });

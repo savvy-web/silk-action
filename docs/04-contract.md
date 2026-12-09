@@ -90,7 +90,7 @@ A command runs much as a `run:` step with `shell: bash` does, with these differe
 
 Decoding is strict: an unknown key anywhere in a plan is an error. A plan carrying a section this build does not know would otherwise run without it, which is worse than failing.
 
-A plan that does not decode fails the job. The message names where it failed, as paths such as `operations.0.timeoutSeconds`, up to five of them. It never quotes a value from the plan, and a key the contract does not define shows as `(other key)`.
+A plan that does not decode fails the job. The message names where it failed, as paths such as `operations.0.timeoutSeconds`, up to five of them. It never quotes a value from the plan. A key the contract does not define is shown, so the author can find the typo: as a JSON string in the log and the failure line (`operations.0.env."FOO"`), cut at 64 characters with `…` after them, and in one inline code span in the job summary. The failure line escapes line endings and `%`, so a key cannot start a workflow command, and no line holds `##[` from a plan. No path, key or message from a plan goes to the bot or into `result`.
 
 ## The events
 

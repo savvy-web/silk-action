@@ -113,12 +113,26 @@ describe("PlanSource.layerInline", () => {
 		}),
 	);
 
-	it.effect("inline: a key the contract does not define is never echoed", () =>
+	it.effect("inline: a key the contract does not define is shown, quoted, so the author can find the typo", () =>
 		Effect.gen(function* () {
-			const error = yield* Effect.flip(resolveInline(JSON.stringify(planJson({ "::error::evil": 1 }))));
-			assert.strictEqual(error.reason, "malformed");
-			assert.notInclude(error.message, "evil");
-			assert.include(error.message, "(other key)");
+			const typo = yield* Effect.flip(resolveInline(JSON.stringify(planJson({ nme: 1 }))));
+			assert.strictEqual(typo.reason, "malformed");
+			assert.strictEqual(typo.message, 'The plan is not valid at "nme".');
+			assert.isUndefined(typo.detail);
+		}),
+	);
+
+	it.effect("inline: a hostile key is shown on one line, quoted, and bounded", () =>
+		Effect.gen(function* () {
+			const hostile = yield* Effect.flip(
+				resolveInline(JSON.stringify(planJson({ "x\n::error::evil": 1, [`${"k".repeat(10_000)}`]: 1 }))),
+			);
+			assert.notMatch(hostile.message, /[\r\n]/);
+			assert.include(hostile.message, '"x\\n::error::evil"');
+			assert.isBelow(hostile.message.length, 300);
+			// The value of a key is never shown, only the key.
+			const valued = yield* Effect.flip(resolveInline(JSON.stringify(planJson({ extra: "VALUE-7f3a" }))));
+			assert.notInclude(valued.message, "VALUE-7f3a");
 		}),
 	);
 });

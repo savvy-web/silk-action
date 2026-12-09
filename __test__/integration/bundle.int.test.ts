@@ -620,6 +620,78 @@ describe("dist/ does not print the tokens it mints", () => {
 	}, 60_000);
 });
 
+describe("dist/ shows a key the plan wrote, safely", () => {
+	// A plan that does not decode fails the job, and the author needs to see
+	// the key that is wrong (a typo is the common mistake). The key is the
+	// plan's own text, so every place it appears makes it inert: the failure
+	// line the kit writes escapes `%` and line endings, so one `::error::` line
+	// carries it; the job summary holds it in one inline code span; and nothing
+	// of it reaches the result or the bot.
+	const KEYS: ReadonlyArray<readonly [label: string, key: string]> = [
+		["a newline then an error command", "a\n::error::x"],
+		["a stop-commands command", "::stop-commands::x"],
+		["an escaped newline then a warning command", "%0A::warning::x"],
+		["a carriage return then a command", "a\r::add-mask::x"],
+		["a legacy command", "##[error]x"],
+		["10 kB of text", "x".repeat(10_000)],
+		["backticks", "``a`b```"],
+		["a script tag", "<script>alert(1)</script>"],
+		["a pipe", "a|b"],
+		["a mention", "@octocat"],
+		["an empty key", ""],
+		["a plain typo", "nme"],
+	];
+
+	/** The workflow commands the runner would read in this output: the lines that start with `::`. */
+	const commandsIn = (output: string): ReadonlyArray<string> =>
+		linesOf(output).filter((line) => line.trimStart().startsWith("::"));
+
+	for (const [label, key] of KEYS) {
+		it(`a key that is ${label}: one error line, one code span, nothing sent`, async () => {
+			const bot = await startFakeBot({ plans: { pln_test: { ...planOf([]), [key]: 1 } } });
+			try {
+				const run = await runBundleAsync({
+					distDir,
+					inputs: runnerInputs({ "plan-id": "pln_test", "api-url": bot.apiUrl }),
+					runner: bot.runnerEnv,
+				});
+				assert.strictEqual(run.main.status, 1);
+				// The runner reads only the commands the action means to write: the failure line is ONE
+				// `::error::` line, and nothing the key holds became a command of its own.
+				const commands = commandsIn(run.main.stdout);
+				const names = commands.map((line) => /^\s*::([a-z-]+)/.exec(line)?.[1]);
+				assert.deepStrictEqual(
+					names.filter((name) => name !== "group" && name !== "endgroup" && name !== "debug"),
+					["error"],
+					commands.join("\n"),
+				);
+				// And no line holds `##[`, the runner's legacy command syntax, which it reads anywhere in a line.
+				assert.notInclude(run.main.stdout, "##[");
+				const failure = commands.find((line) => line.startsWith("::error::")) ?? "";
+				assert.include(failure, "::error::Action failed: [PlanSourceError]: The plan is not valid at ");
+				assert.isBelow(failure.length, 1_000);
+				if (key === "%0A::warning::x") {
+					// `%` is escaped, so the runner shows the text it was given, not a line ending.
+					assert.include(failure, "%250A::warning::x");
+				}
+				// The job summary: the heading and one sentence, the key inside one code span.
+				const summary = run.main.summary.trim().split("\n");
+				assert.strictEqual(summary.length, 3, run.main.summary);
+				assert.strictEqual(summary[0], "## Silk: failure");
+				assert.match(summary[2] ?? "", /^The plan is not valid at (`+) ?.*? ?\1\.$/);
+				// Nothing of the plan's text goes to the bot or the result.
+				assert.strictEqual(bot.events().length, 0);
+				if (key !== "") {
+					assert.notInclude(run.main.outputs.result ?? "", key);
+				}
+				assert.strictEqual(run.post.status, 0);
+			} finally {
+				await bot.close();
+			}
+		}, 60_000);
+	}
+});
+
 describe("dist/ and the token input", () => {
 	// The action registers no mask of its own for the `token` input: the runner
 	// already masks a secret it passes in, and the kit's `Checkout` registers the

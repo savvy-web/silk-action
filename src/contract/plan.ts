@@ -134,8 +134,28 @@ export const decodePlan: (input: unknown) => Effect.Effect<Plan, Schema.SchemaEr
 	},
 );
 
-/** What {@link issuePaths} shows in place of a key the contract does not define. */
-export const OTHER_KEY = "(other key)";
+/** The most characters of a key the contract does not define that {@link issuePaths} carries. */
+export const MAX_KEY_LENGTH = 64;
+
+/** What {@link issuePaths} appends to a key it cut at {@link MAX_KEY_LENGTH}. */
+export const KEY_ELLIPSIS = "\u2026";
+
+/**
+ * One step of where a plan failed to decode.
+ *
+ * @remarks
+ * `Key` is a key the contract defines. `Index` is a position in an array.
+ * `Other` is a key the contract does not define (an unknown key, an `env`
+ * name): the plan's own text, so it is carried as data for each sink to make
+ * inert, bounded here by {@link boundKey}.
+ */
+export type PathSegment =
+	| { readonly _tag: "Key"; readonly name: string }
+	| { readonly _tag: "Index"; readonly index: number }
+	| { readonly _tag: "Other"; readonly name: string };
+
+/** Where a plan failed to decode, from the document's root. Empty is the plan itself (it is not an object). */
+export type IssuePath = ReadonlyArray<PathSegment>;
 
 /** Every key the plan contract defines, at any depth. */
 const KNOWN_KEYS: ReadonlySet<string> = new Set([
@@ -144,31 +164,51 @@ const KNOWN_KEYS: ReadonlySet<string> = new Set([
 	...Object.keys(RunOperation.fields),
 ]);
 
+/**
+ * A key from the plan, bounded: at most {@link MAX_KEY_LENGTH} characters
+ * (Unicode code points, so a surrogate pair is never cut in two), and when it
+ * was longer, those characters then {@link KEY_ELLIPSIS}. An empty key stays
+ * empty.
+ */
+export const boundKey = (key: string): string => {
+	const characters = Array.from(key);
+	return characters.length <= MAX_KEY_LENGTH ? key : `${characters.slice(0, MAX_KEY_LENGTH).join("")}${KEY_ELLIPSIS}`;
+};
+
 const toStandard = SchemaIssue.makeFormatterStandardSchemaV1();
 
+const segmentOf = (entry: PropertyKey | { readonly key: PropertyKey }): PathSegment => {
+	const key = typeof entry === "object" ? entry.key : entry;
+	if (typeof key === "number") return { _tag: "Index", index: key };
+	if (typeof key === "string") {
+		return KNOWN_KEYS.has(key) ? { _tag: "Key", name: key } : { _tag: "Other", name: boundKey(key) };
+	}
+	// A symbol cannot come out of a JSON document; anything else is shown as an unknown key.
+	return { _tag: "Other", name: boundKey(String(key)) };
+};
+
 /**
- * Where a plan failed to decode: one dotted path per distinct failing
- * location, in the order the decoder reported them, and nothing else.
+ * Where a plan failed to decode: one path per distinct failing location, in
+ * the order the decoder reported them, and nothing else.
  *
  * @remarks
- * A plan may be untrusted input, and the paths go to the log and the job
- * summary, so no value from the document appears: not the value that failed,
- * not the decoder's message (which can quote it), and not a key the contract
- * does not define (an unknown key, an `env` name), which shows as
- * {@link OTHER_KEY}. What remains is the contract's own key names, array
- * indexes, and `the plan itself` for a document that is not an object.
+ * A plan may be untrusted input, so no value from the document appears: not
+ * the value that failed, and not the decoder's message (which can quote it).
+ * What remains is structure: the contract's own key names, array indexes, and
+ * keys the contract does not define, carried as `Other` data and bounded by
+ * {@link boundKey}. This module only describes the failure; every sink decides
+ * how to make an `Other` key inert where it renders it (see `format.ts`).
  */
-export const issuePaths = (error: Schema.SchemaError): ReadonlyArray<string> => {
-	const paths = toStandard(error.issue).issues.map(({ path }) =>
-		path === undefined || path.length === 0
-			? "the plan itself"
-			: path
-					.map((entry) => {
-						const segment = typeof entry === "object" ? entry.key : entry;
-						if (typeof segment === "number") return String(segment);
-						return typeof segment === "string" && KNOWN_KEYS.has(segment) ? segment : OTHER_KEY;
-					})
-					.join("."),
-	);
-	return [...new Set(paths)];
+export const issuePaths = (error: Schema.SchemaError): ReadonlyArray<IssuePath> => {
+	const seen = new Set<string>();
+	const paths: Array<IssuePath> = [];
+	for (const { path } of toStandard(error.issue).issues) {
+		const segments = (path ?? []).map(segmentOf);
+		const identity = JSON.stringify(segments);
+		if (!seen.has(identity)) {
+			seen.add(identity);
+			paths.push(segments);
+		}
+	}
+	return paths;
 };

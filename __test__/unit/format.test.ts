@@ -1,13 +1,18 @@
 import { assert, describe, it } from "@effect/vitest";
 import { Option, Redacted } from "effect";
 import { ResultIdentity } from "../../src/contract/identity.js";
+import type { IssuePath } from "../../src/contract/plan.js";
+import { boundKey } from "../../src/contract/plan.js";
 import { OperationResult, RunResult } from "../../src/contract/result.js";
 import {
+	buildPlanFailedSummary,
 	buildRunSummary,
 	formatCheckedOut,
 	formatDecodedInputs,
 	formatDuration,
 	formatDurationLine,
+	formatPlanInvalid,
+	formatPlanPath,
 	formatPlanResolved,
 	formatRunFailed,
 	formatSkipped,
@@ -200,4 +205,123 @@ describe("buildRunSummary", () => {
 		assert.include(rows[2] ?? "", "`build test all`");
 		assert.notInclude(summary, "<br>");
 	});
+});
+
+/**
+ * Where a plan failed, with this text as an `env` key the contract does not
+ * define. The segment is built as `issuePaths` builds it: bounded.
+ */
+const envKeyPath = (name: string): IssuePath => [
+	{ _tag: "Key", name: "operations" },
+	{ _tag: "Index", index: 0 },
+	{ _tag: "Key", name: "env" },
+	{ _tag: "Other", name: boundKey(name) },
+];
+
+/** What a plan author can write as a key, to test every sink with. */
+const HOSTILE_KEYS: ReadonlyArray<readonly [label: string, key: string]> = [
+	["a newline then an error command", "a\n::error::x"],
+	["a stop-commands command", "::stop-commands::x"],
+	["an escaped newline then a warning command", "%0A::warning::x"],
+	["a carriage return then a command", "a\r::add-mask::x"],
+	["a legacy command", "##[error]x"],
+	["10 kB of text", "x".repeat(10_000)],
+	["backticks", "``a`b```"],
+	["a script tag", "<script>alert(1)</script>"],
+	["a pipe", "a|b"],
+	["a mention", "@octocat"],
+	["an issue reference and a shortcode", "#123 :tada:"],
+	["an empty key", ""],
+];
+
+describe("formatPlanPath", () => {
+	it("joins the contract's own keys and indexes with dots, and shows the plan itself for the empty path", () => {
+		assert.strictEqual(
+			formatPlanPath([
+				{ _tag: "Key", name: "operations" },
+				{ _tag: "Index", index: 2 },
+				{ _tag: "Key", name: "timeoutSeconds" },
+			]),
+			"operations.2.timeoutSeconds",
+		);
+		assert.strictEqual(formatPlanPath([]), "the plan itself");
+	});
+
+	it("shows a key the contract does not define as a JSON string, so the author sees it exactly", () => {
+		assert.strictEqual(formatPlanPath(envKeyPath("FOO")), 'operations.0.env."FOO"');
+		assert.strictEqual(formatPlanPath(envKeyPath("")), 'operations.0.env.""');
+		assert.strictEqual(formatPlanPath(envKeyPath("a\nb")), 'operations.0.env."a\\nb"');
+		// `##\u005b` is JSON's own spelling of `##[`: a reader decodes it to the key as written.
+		assert.strictEqual(formatPlanPath(envKeyPath("##[error]x")), 'operations.0.env."##\\u005berror]x"');
+		assert.strictEqual(JSON.parse('"##\\u005berror]x"'), "##[error]x");
+	});
+
+	for (const [label, key] of HOSTILE_KEYS) {
+		it(`stays one bounded line for a key that is ${label}`, () => {
+			const text = formatPlanPath(envKeyPath(key));
+			assert.notMatch(text, /[\r\n]/);
+			assert.isBelow(text.length, 200);
+			// The key is shown, quoted: it is the offending text, so the author must see it.
+			assert.include(text, JSON.stringify(boundKey(key)).replaceAll("##[", "##\\u005b"));
+			// No `##[` (the runner's legacy command syntax, read anywhere in a line) comes from a plan.
+			assert.notInclude(text, "##[");
+		});
+	}
+});
+
+describe("formatPlanInvalid", () => {
+	const at = (...names: ReadonlyArray<string>): ReadonlyArray<IssuePath> =>
+		names.map((name) => [{ _tag: "Key", name }]);
+
+	it("names where the plan failed, bounded to five paths", () => {
+		assert.strictEqual(formatPlanInvalid([]), "The plan is not valid.");
+		assert.strictEqual(formatPlanInvalid(at("id", "checkout")), "The plan is not valid at id, checkout.");
+		assert.strictEqual(
+			formatPlanInvalid(at("a", "b", "c", "d", "e", "f", "g")),
+			"The plan is not valid at a, b, c, d, e and 2 more.",
+		);
+	});
+});
+
+describe("buildPlanFailedSummary", () => {
+	it("shows a failure that is not about the plan's content as its own message", () => {
+		assert.strictEqual(
+			buildPlanFailedSummary({ message: "The bot has no such plan." }),
+			"## Silk: failure\n\nThe bot has no such plan.",
+		);
+		assert.strictEqual(
+			buildPlanFailedSummary({ message: "The plan is not valid.", paths: [] }),
+			"## Silk: failure\n\nThe plan is not valid.",
+		);
+	});
+
+	it("shows each path as inline code, the plan itself as plain text", () => {
+		assert.strictEqual(
+			buildPlanFailedSummary({
+				message: "ignored",
+				paths: [[{ _tag: "Key", name: "id" }], envKeyPath("FOO"), []],
+			}),
+			'## Silk: failure\n\nThe plan is not valid at `id`, `operations.0.env."FOO"`, the plan itself.',
+		);
+	});
+
+	for (const [label, key] of HOSTILE_KEYS) {
+		it(`holds a key that is ${label} inside one code span, and nothing else of it`, () => {
+			const summary = buildPlanFailedSummary({ message: "ignored", paths: [envKeyPath(key)] });
+			const [heading, sentence, ...rest] = summary.split("\n\n");
+			assert.strictEqual(heading, "## Silk: failure");
+			assert.deepStrictEqual(rest, []);
+			// One line: nothing the key holds starts a new block (a heading, a list, a table row, a fence).
+			assert.notMatch(sentence ?? "", /[\r\n]/);
+			// The sentence is fixed text around exactly one code span.
+			const span = /^The plan is not valid at (`+) ?(.*?) ?\1\.$/.exec(sentence ?? "");
+			assert.isNotNull(span, sentence);
+			const [, delimiter = "", content = ""] = span ?? [];
+			// The span's content is the path as plain text, and no run of backticks in it can close the span.
+			assert.strictEqual(content, formatPlanPath(envKeyPath(key)));
+			const longestRun = Math.max(0, ...(content.match(/`+/g) ?? []).map((run) => run.length));
+			assert.isAbove(delimiter.length, longestRun);
+			assert.isBelow(summary.length, 300);
+		});
+	}
 });
