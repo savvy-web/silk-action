@@ -18,11 +18,14 @@
  *    owner decision), and the version probe below is the only check on what
  *    came down.
  * 3. **Probe.** `<binDir>/<binary> --version` runs by absolute path with the
- *    action's inputs, state and credentials removed from its environment, and
- *    the version it reports must be the one asked for. Whatever the cache or the
- *    network handed over, a binary that does not say it is that version is not
- *    put on `PATH`. The probe reads at most 1 KiB of what the binary prints,
- *    gives up after 30 seconds and is stopped when it does.
+ *    action's inputs, state, credentials and runner command files
+ *    (`GITHUB_OUTPUT`, `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_STATE`,
+ *    `GITHUB_STEP_SUMMARY`) removed from its environment, and the version it
+ *    reports must be the one asked for. Whatever the cache or the network handed
+ *    over, a binary that does not say it is that version is not put on `PATH`.
+ *    The probe reads at most 1 KiB of what the binary prints and gives up after
+ *    30 seconds. Either way its process group is sent `SIGTERM` and, 2 seconds
+ *    later, `SIGKILL`, so a binary that ignores `SIGTERM` is gone too.
  *
  * **What a failure says.** Every message is fixed text plus the plan's runtime
  * name and version, the host, and the kit's reason literal. It never carries a
@@ -61,6 +64,39 @@ const PROBE_LIMIT_BYTES = 1024;
 /** How long a version probe may take before it is given up on and stopped. */
 const PROBE_TIMEOUT = Duration.seconds(30);
 
+/**
+ * How long a probe that was sent `SIGTERM` has to exit before its process group is sent `SIGKILL`.
+ *
+ * @remarks
+ * Without it the spawner waits for the exit with no limit, so a binary that ignores `SIGTERM` would
+ * hold the setup phase (and, past the job's end, outlive it) however short the deadline.
+ */
+const PROBE_KILL_GRACE = Duration.seconds(2);
+
+/** The two time bounds of a version probe; a test passes shorter ones. */
+export interface ProbeLimits {
+	/** How long the probe may take before it is given up on. */
+	readonly timeout: Duration.Duration;
+	/** How long a stopped probe has to exit on `SIGTERM` before it is killed. */
+	readonly killGrace: Duration.Duration;
+}
+
+const DEFAULT_LIMITS: ProbeLimits = { timeout: PROBE_TIMEOUT, killGrace: PROBE_KILL_GRACE };
+
+/**
+ * What a probe's environment must not hold: the action's inputs, state and credentials
+ * (`ChildEnv.actionPrivate`) and the five runner command files (`ChildEnv.runnerFiles`).
+ *
+ * @remarks
+ * A plan's command is given throwaway runner files (`operations/child-env.ts`). A probe runs a
+ * binary that has not yet been vouched for and has no business with the step's outputs, state,
+ * environment or `PATH`, so it is given none at all, not throwaway ones.
+ */
+const PROBE_WITHHELD = {
+	names: [...ChildEnv.actionPrivate.names, ...ChildEnv.runnerFiles],
+	prefixes: ChildEnv.actionPrivate.prefixes,
+} as const;
+
 /** How a version probe ended, before its output is judged. */
 type Probe =
 	| { readonly _tag: "Reported"; readonly text: string }
@@ -98,15 +134,21 @@ const unresolvable = (runtime: SetupRuntime, host: Host, error: DistributionErro
  * @remarks
  * Stdin and stderr are ignored. The read stops one chunk past the limit, so a
  * binary that never stops printing costs a bounded amount of memory, and the
- * scope that holds the process ends it. The process's exit status is read only
+ * scope that holds the process ends it: `SIGTERM` to its process group, then `SIGKILL` after
+ * `killGrace` if anything in the group is still alive. The process's exit status is read only
  * when its output ended inside the limit.
  */
-const probe = (file: string, env: WithheldEnv) =>
+const probe = (file: string, env: WithheldEnv, killGrace: Duration.Duration) =>
 	Effect.scoped(
 		Effect.gen(function* () {
 			const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 			const handle = yield* spawner.spawn(
-				ChildProcess.make(file, ["--version"], { ...env, stdin: "ignore", stderr: "ignore" }),
+				ChildProcess.make(file, ["--version"], {
+					...env,
+					stdin: "ignore",
+					stderr: "ignore",
+					forceKillAfter: killGrace,
+				}),
 			);
 			const read = yield* handle.stdout.pipe(
 				Stream.mapAccum(
@@ -172,11 +214,12 @@ const verifyVersion = (
 	host: Host,
 	file: string,
 	environment: Readonly<Record<string, string>>,
+	limits: ProbeLimits,
 ): Effect.Effect<void, SetupError, ChildProcessSpawner.ChildProcessSpawner> =>
 	Effect.gen(function* () {
-		const env = ChildEnv.withhold(environment, { ...ChildEnv.actionPrivate, platform: host.platform });
-		const outcome = yield* probe(file, env).pipe(
-			Effect.timeoutOption(PROBE_TIMEOUT),
+		const env = ChildEnv.withhold(environment, { ...PROBE_WITHHELD, platform: host.platform });
+		const outcome = yield* probe(file, env, limits.killGrace).pipe(
+			Effect.timeoutOption(limits.timeout),
 			Effect.map((finished) => Option.getOrElse(finished, (): Probe => ({ _tag: "TimedOut" }))),
 			Effect.orElseSucceed((): Probe => ({ _tag: "CouldNotRun" })),
 		);
@@ -188,7 +231,7 @@ const verifyVersion = (
 			case "TimedOut":
 				return yield* Effect.fail(
 					failed(
-						`${subject} did not answer within ${Duration.toSeconds(PROBE_TIMEOUT)} seconds when asked for its version.`,
+						`${subject} did not answer within ${Duration.toSeconds(limits.timeout)} seconds when asked for its version.`,
 					),
 				);
 			case "Signaled":
@@ -229,6 +272,7 @@ export const installRuntime = (
 	runtime: SetupRuntime,
 	host: Host,
 	environment: Readonly<Record<string, string>>,
+	limits: ProbeLimits = DEFAULT_LIMITS,
 ): Effect.Effect<InstalledRuntime, SetupError, ToolInstaller | ChildProcessSpawner.ChildProcessSpawner> =>
 	Effect.gen(function* () {
 		const distribution = yield* Result.match(
@@ -246,6 +290,6 @@ export const installRuntime = (
 					failed(`Cannot install ${named(runtime)} on ${onHost(host)}: the installer failed (${error.reason}).`),
 				),
 			);
-		yield* verifyVersion(runtime, host, `${binDir}/${distribution.binary}`, environment);
+		yield* verifyVersion(runtime, host, `${binDir}/${distribution.binary}`, environment, limits);
 		return { name: runtime.name, version: runtime.version, binDir };
 	});

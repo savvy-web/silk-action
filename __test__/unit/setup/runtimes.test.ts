@@ -2,11 +2,12 @@ import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
 import { ToolInstaller, ToolInstallerError } from "@effected/github-actions";
 import { RuntimeDistribution } from "@effected/runtimes/distribution";
-import { Cause, Effect, Exit, Fiber, FileSystem, Option, Result } from "effect";
+import { Cause, Duration, Effect, Exit, Fiber, FileSystem, Option, Result } from "effect";
 import { TestClock } from "effect/testing";
 import { SetupRuntime } from "../../../src/contract/setup.js";
 import { SetupError } from "../../../src/setup/error.js";
 import type { Host } from "../../../src/setup/host.js";
+import type { ProbeLimits } from "../../../src/setup/runtimes.js";
 import { installRuntime } from "../../../src/setup/runtimes.js";
 import type { ProvisionCall } from "../../utils/runtimes.js";
 import {
@@ -44,6 +45,7 @@ const install = (
 	options: {
 		readonly script?: string;
 		readonly environment?: Readonly<Record<string, string>>;
+		readonly limits?: ProbeLimits;
 	} = {},
 ) =>
 	Effect.scoped(
@@ -51,7 +53,7 @@ const install = (
 			const staged = yield* stageRuntime(runtime.name, options.script ?? versionScript(runtime.name, runtime.version));
 			const calls: Array<ProvisionCall> = [];
 			const exit = yield* Effect.exit(
-				installRuntime(runtime, host, options.environment ?? {}).pipe(
+				installRuntime(runtime, host, options.environment ?? {}, options.limits).pipe(
 					Effect.provide(recordingInstaller(calls, () => staged)),
 				),
 			);
@@ -355,27 +357,36 @@ describe("installRuntime: the version probe", () => {
 		}),
 	);
 
-	it.live("the probe's environment has the action's inputs, state and credentials removed, and keeps the rest", () =>
-		Effect.gen(function* () {
-			const script = [
-				"#!/bin/sh",
-				'if [ -n "$INPUT_TOKEN$STATE_startTime$ACTIONS_ID_TOKEN_REQUEST_TOKEN$ACTIONS_RUNTIME_TOKEN" ]; then printf "leaked\\n"; exit 0; fi',
-				'if [ "$KEPT" != "yes" ]; then printf "stripped-too-much\\n"; exit 0; fi',
-				`printf 'v${VERSIONS.node}\\n'`,
-				"",
-			].join("\n");
-			const { exit } = yield* install(runtimeOf("node"), LINUX, {
-				script,
-				environment: {
-					INPUT_TOKEN: "SECRET-INPUT",
-					STATE_startTime: "1",
-					ACTIONS_ID_TOKEN_REQUEST_TOKEN: "SECRET-OIDC",
-					ACTIONS_RUNTIME_TOKEN: "SECRET-RUNTIME",
-					KEPT: "yes",
-				},
-			});
-			assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
-		}),
+	it.live(
+		"the probe's environment has the action's inputs, state, credentials and runner files removed, and keeps the rest",
+		() =>
+			Effect.gen(function* () {
+				const script = [
+					"#!/bin/sh",
+					'if [ -n "$INPUT_TOKEN$STATE_startTime$ACTIONS_ID_TOKEN_REQUEST_TOKEN$ACTIONS_RUNTIME_TOKEN" ]; then printf "leaked\\n"; exit 0; fi',
+					// The runner's command files are the step's own: a binary that is still being vouched for may write none of them.
+					'if [ -n "$GITHUB_OUTPUT$GITHUB_ENV$GITHUB_PATH$GITHUB_STATE$GITHUB_STEP_SUMMARY" ]; then printf "leaked-runner-file\\n"; exit 0; fi',
+					'if [ "$KEPT" != "yes" ]; then printf "stripped-too-much\\n"; exit 0; fi',
+					`printf 'v${VERSIONS.node}\\n'`,
+					"",
+				].join("\n");
+				const { exit } = yield* install(runtimeOf("node"), LINUX, {
+					script,
+					environment: {
+						INPUT_TOKEN: "SECRET-INPUT",
+						STATE_startTime: "1",
+						ACTIONS_ID_TOKEN_REQUEST_TOKEN: "SECRET-OIDC",
+						ACTIONS_RUNTIME_TOKEN: "SECRET-RUNTIME",
+						GITHUB_OUTPUT: "/runner/output",
+						GITHUB_ENV: "/runner/env",
+						GITHUB_PATH: "/runner/path",
+						GITHUB_STATE: "/runner/state",
+						GITHUB_STEP_SUMMARY: "/runner/summary",
+						KEPT: "yes",
+					},
+				});
+				assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+			}),
 	);
 
 	it.effect("a probe that never answers is given up on after 30 seconds, and stopped", () =>
@@ -409,6 +420,68 @@ describe("installRuntime: the version probe", () => {
 				assert.isFalse(isAlive(pid), "the probe was left running");
 			}),
 		).pipe(Effect.provide(NodeServices.layer)),
+	);
+});
+
+/** A real deadline and a real grace short enough for a test, in place of the 30 seconds and the 2 the action uses. */
+const QUICK: ProbeLimits = { timeout: Duration.millis(300), killGrace: Duration.millis(200) };
+
+describe("installRuntime: a probe that ignores SIGTERM", () => {
+	/**
+	 * Installs node from a script that ignores `SIGTERM` and then does `body`, and answers how
+	 * long that took, the error, and whether the script is still running afterwards. A survivor is
+	 * killed before the test ends, so a failure cannot leave a spinning process behind.
+	 */
+	const stubborn = (body: string) =>
+		Effect.scoped(
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const marker = yield* fs.makeTempDirectoryScoped({ prefix: "silk-runtime-term-" });
+				const script = `#!/bin/sh\ntrap '' TERM\nprintf '%s' "$$" > '${marker}/pid'\n${body}\n`;
+				const staged = yield* stageRuntime("node", script);
+				const started = Date.now();
+				const exit = yield* Effect.exit(
+					installRuntime(runtimeOf("node"), LINUX, {}, QUICK).pipe(
+						Effect.provide(recordingInstaller([], () => staged)),
+					),
+				);
+				const elapsed = Date.now() - started;
+				const pid = Number(yield* fs.readFileString(`${marker}/pid`));
+				for (let attempt = 0; attempt < 200 && isAlive(pid); attempt++) {
+					yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 25)));
+				}
+				const survived = isAlive(pid);
+				if (survived) {
+					process.kill(pid, "SIGKILL");
+				}
+				return { exit, elapsed, survived };
+			}),
+		).pipe(Effect.provide(NodeServices.layer));
+
+	it.live(
+		"one that never answers is given up on at the deadline and killed after the grace",
+		() =>
+			Effect.gen(function* () {
+				const { exit, elapsed, survived } = yield* stubborn("while :; do :; done");
+				assert.include(setupErrorOf(exit).message, "did not answer");
+				assert.isBelow(elapsed, 5_000, "the deadline did not bound the probe");
+				assert.isFalse(survived, "the probe was left running");
+			}),
+		20_000,
+	);
+
+	it.live(
+		"one that never stops printing is cut off at the cap and killed after the grace",
+		() =>
+			Effect.gen(function* () {
+				const { exit, elapsed, survived } = yield* stubborn(
+					"while :; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; done",
+				);
+				assert.include(setupErrorOf(exit).message, "could not be read");
+				assert.isBelow(elapsed, 5_000, "the cap did not bound the probe");
+				assert.isFalse(survived, "the probe was left running");
+			}),
+		20_000,
 	);
 });
 
