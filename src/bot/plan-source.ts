@@ -14,7 +14,8 @@ import { HttpClient, HttpClientRequest } from "effect/http";
 import { PLAN_VERSION, PlanIdentity } from "../contract/identity.js";
 import type { Plan } from "../contract/plan.js";
 import { decodePlan, issuePaths } from "../contract/plan.js";
-import { isTransientStatus, planRoute, sendWithToken } from "./request.js";
+import type { BotRequestError } from "./request.js";
+import { OIDC_UNAVAILABLE, isTransientStatus, planRoute, sendWithToken } from "./request.js";
 
 /**
  * Raised when a plan cannot be resolved.
@@ -23,9 +24,10 @@ import { isTransientStatus, planRoute, sendWithToken } from "./request.js";
  * A closed `reason` union, since every reason carries the same fields:
  *
  * - `oidc`: the runner issued no token. `detail` is the issuer's own reason
- *   (`unavailable` is a job without `id-token: write`; `requestFailed` is a
- *   token service that could not be reached or refused the request, which is
- *   retried like a transport failure).
+ *   (`unavailable` is a job without `id-token: write`; `unreachable` is a token
+ *   service that gave no answer; `refused 503` is one that answered with that
+ *   status). The request is retried when the token service gave no answer or
+ *   answered 429 or 5xx, and not otherwise.
  * - `refused`: the bot answered outside 2xx (and not 404 or 409). `detail` is
  *   the status.
  * - `not-found`: the bot has no such plan (404).
@@ -41,7 +43,7 @@ import { isTransientStatus, planRoute, sendWithToken } from "./request.js";
  * from core's `HttpClient` holds the request it was sending, bearer token
  * included; a refusal's body is whatever the far side chose to write; a schema
  * error echoes the values it rejected. So `detail` is only ever a status code
- * or one of the issuer's reason literals, both spelled by this module, and
+ * or one of the issuer's reason literals (a refusal's status follows it), and
  * everything else about a failure is dropped here rather than trusted not to
  * be logged later. `paths` is built by `issuePaths`, which keeps only the
  * contract's own key names and array indexes.
@@ -81,7 +83,7 @@ const describe = (
 ): string => {
 	switch (reason) {
 		case "oidc":
-			return `Could not get a GitHub OIDC token to ask the bot for the plan${detail === undefined ? "" : ` (${detail})`}.${detail === "unavailable" ? ' The job needs "permissions: id-token: write".' : ""}`;
+			return `Could not get a GitHub OIDC token to ask the bot for the plan${detail === undefined ? "" : ` (${detail})`}.${detail === OIDC_UNAVAILABLE ? ' The job needs "permissions: id-token: write".' : ""}`;
 		case "refused":
 			return `The bot refused the plan request${detail === undefined ? "" : ` (HTTP ${detail})`}.`;
 		case "not-found":
@@ -133,11 +135,13 @@ export class PlanSource extends Context.Service<PlanSource, PlanSourceShape>()("
 	 * `apiUrl` is what `parseApiUrl` returned; this layer does not re-check it.
 	 *
 	 * The token is minted inside each attempt, so a retried request never
-	 * reuses the earlier one. A transport failure, a 429, a 5xx and a failed
-	 * token request (the kit's `requestFailed`: the runner's token service could
-	 * not be reached or refused the request) are retried: three attempts, one
-	 * second then two apart. One 30-second timeout covers the whole resolve,
-	 * every attempt and wait included, and runs on the `Clock`.
+	 * reuses the earlier one. A transport failure, a 429 and a 5xx are retried,
+	 * and so is a failed token request when the token service gave no answer
+	 * (`unreachable`) or refused with a 429 or a 5xx: the rule the action applies
+	 * to the bot itself. Any other refusal of the token request is permanent, as
+	 * is a job without `id-token: write` (`unavailable`). Retries are three
+	 * attempts, one second then two apart. One 30-second timeout covers the
+	 * whole resolve, every attempt and wait included, and runs on the `Clock`.
 	 *
 	 * @param options - the bot's base URL and the plan to ask for
 	 */
@@ -176,11 +180,17 @@ const refusal = (status: number): PlanSourceError => {
 	}
 };
 
-/** A failure worth another attempt: no answer at all (from the bot or the token service), or a transient status. */
-const isTransient = (error: PlanSourceError): boolean =>
-	error.reason === "transport" ||
-	(error.reason === "oidc" && error.detail === "requestFailed") ||
-	(error.reason === "refused" && error.detail !== undefined && isTransientStatus(Number(error.detail)));
+/**
+ * A failure worth another attempt: no answer from the bot, a transient status
+ * from it, or a token request that the issuer's rule marks transient (see
+ * `BotRequestError`). The token request's verdict is carried as data, not read
+ * back from a string.
+ */
+const isTransient = (error: PlanSourceError | BotRequestError): boolean =>
+	error._tag === "BotRequestError"
+		? error.transient
+		: error.reason === "transport" ||
+			(error.reason === "refused" && error.detail !== undefined && isTransientStatus(Number(error.detail)));
 
 /**
  * Reads plan text into a {@link Plan}.
@@ -225,12 +235,6 @@ const resolveRemote = (
 			HttpClientRequest.get(url).pipe(
 				HttpClientRequest.setHeaders({ accept: "application/json", "silk-plan-version": PLAN_VERSION }),
 			),
-		).pipe(
-			Effect.mapError((error) =>
-				error.detail === undefined
-					? new PlanSourceError({ reason: error.reason })
-					: new PlanSourceError({ reason: error.reason, detail: error.detail }),
-			),
 		);
 		if (response.status < 200 || response.status >= 300) {
 			return yield* refusal(response.status);
@@ -246,6 +250,13 @@ const resolveRemote = (
 
 	return attempt.pipe(
 		Effect.retry({ schedule: Schedule.exponential(RETRY_BASE), times: RETRIES, while: isTransient }),
+		Effect.mapError((error) =>
+			error._tag === "PlanSourceError"
+				? error
+				: error.detail === undefined
+					? new PlanSourceError({ reason: error.reason })
+					: new PlanSourceError({ reason: error.reason, detail: error.detail }),
+		),
 		Effect.timeoutOrElse({
 			duration: RESOLVE_TIMEOUT,
 			orElse: () => Effect.fail(new PlanSourceError({ reason: "timeout" })),

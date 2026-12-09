@@ -270,6 +270,33 @@ describe("Reporter.layerRemote", () => {
 		}),
 	);
 
+	// A plan request retries a token request that a 5xx or no answer failed; an
+	// event does not, and a token failure is no sign the bot has stopped answering.
+	for (const [label, failure] of [
+		["unreachable", new OidcTokenError({ reason: "unreachable" })],
+		["refused with 503", new OidcTokenError({ reason: "refused", status: 503 })],
+		["refused with 429", new OidcTokenError({ reason: "refused", status: 429 })],
+	] as const) {
+		it.effect(`remote: a token request that is ${label} is not retried, and does not trip the breaker`, () =>
+			Effect.gen(function* () {
+				const calls = { count: 0 };
+				const { exits, sent, lines } = yield* emitAll([started()], [noContent()], {
+					issuer: OidcTokenIssuer.layerTest({
+						token: () =>
+							Effect.suspend(() => {
+								calls.count += 1;
+								return Effect.fail(failure);
+							}),
+					}),
+				});
+				assert.strictEqual(exits[0]?._tag, "Success");
+				assert.strictEqual(calls.count, 1);
+				assert.strictEqual(sent.length, 0);
+				assert.strictEqual(warningOf(lines), "Event not delivered [operation-started #0]: oidc");
+			}),
+		);
+	}
+
 	it.effect("remote: a hung bot costs at most 10 seconds", () =>
 		Effect.gen(function* () {
 			const harness = remoteHarness([{ kind: "never" }]);

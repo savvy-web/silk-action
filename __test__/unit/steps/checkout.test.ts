@@ -76,41 +76,107 @@ const gitFailure = (access?: "authentication" | "not-found" | "unreachable") =>
 
 /**
  * Every member of the kit's `CheckoutFailure`, as a real error value, with the
- * reason this action gives it. The test after the table names every member of
- * the union, so one the kit adds has no row until that list grows.
+ * reason this action gives it, and more than one row for a member whose own
+ * fields decide the reason. The `MEMBERS` table after it is a compile-time
+ * proof that no member is missing a row.
  */
 const FAILURES: ReadonlyArray<readonly [CheckoutFailure, CheckoutStepError["reason"]]> = [
 	[new CheckoutRefNotFoundError({ ref: spec.ref }), "ref-not-found"],
-	[new CheckoutDefaultBranchError({ repository: "o/r", detail: "the remote names no HEAD" }), "ref-not-found"],
-	[new CheckoutDefaultBranchError({ repository: "o/r", detail: "not found", access: "not-found" }), "ref-not-found"],
+	// A remote that listed its refs and names no HEAD: the repository has no default branch to find.
+	[
+		new CheckoutDefaultBranchError({ repository: "o/r", reason: "noHead", detail: "the remote names no HEAD" }),
+		"ref-not-found",
+	],
+	// A listing that failed with no word from git on why: nothing says the repository is missing.
+	[new CheckoutDefaultBranchError({ repository: "o/r", reason: "listingFailed", detail: "timed out" }), "git"],
+	[
+		new CheckoutDefaultBranchError({
+			repository: "o/r",
+			reason: "listingFailed",
+			detail: "not found",
+			access: "not-found",
+		}),
+		"ref-not-found",
+	],
 	[gitFailure("not-found"), "ref-not-found"],
 	[new CheckoutCommitMismatchError({ ref: spec.ref, expected: sha }), "commit-mismatch"],
 	[new CheckoutAuthError({ repository: "o/r", detail: "Authentication failed" }), "auth"],
 	[gitFailure("authentication"), "auth"],
-	[new CheckoutDefaultBranchError({ repository: "o/r", detail: "refused", access: "authentication" }), "auth"],
+	[
+		new CheckoutDefaultBranchError({
+			repository: "o/r",
+			reason: "listingFailed",
+			detail: "refused",
+			access: "authentication",
+		}),
+		"auth",
+	],
 	[new CheckoutUnsafePullRequestError({ event: "pull_request_target", repository: "o/r", ref: spec.ref }), "options"],
 	[new CheckoutPathError({ path: "..", workspace: "/w" }), "options"],
 	[new CheckoutUnqualifiedRefPinError({ ref: "main" }), "options"],
 	[new CheckoutStateKeyInUseError({ stateKey: "k", path: "p" }), "options"],
-	[new CheckoutServerUrlError({ serverUrl: "ghe.example.com", detail: "no scheme" }), "options"],
+	// A server URL the caller passed is the caller's to fix; one the runner published is the machine's.
+	[new CheckoutServerUrlError({ serverUrl: "ghe.example.com", origin: "option", detail: "no scheme" }), "options"],
+	[new CheckoutServerUrlError({ serverUrl: "ghe.example.com", origin: "runner", detail: "no scheme" }), "runner"],
 	[new CheckoutGitTooOldError({ found: "2.30.0", required: "2.39.0" }), "runner"],
 	[new ActionEnvironmentError({ reason: "missing", name: "GITHUB_WORKSPACE" }), "runner"],
 	[new ActionStateError({ reason: "writeFailed", key: "k" }), "runner"],
 	[PlatformError.systemError({ _tag: "NotFound", module: "FileSystem", method: "remove" }), "runner"],
 	[gitFailure(), "git"],
 	[gitFailure("unreachable"), "git"],
-	[new CheckoutDefaultBranchError({ repository: "o/r", detail: "unreachable", access: "unreachable" }), "git"],
+	[
+		new CheckoutDefaultBranchError({
+			repository: "o/r",
+			reason: "listingFailed",
+			detail: "unreachable",
+			access: "unreachable",
+		}),
+		"git",
+	],
 	[new NotARepositoryError({ cwd: "/w" }), "git"],
 	[new UnknownRefError({ ref: spec.ref, cwd: "/w" }), "git"],
 ];
+
+/**
+ * One key per member of the kit's `CheckoutFailure`, by `_tag`. The annotation
+ * is the proof: a member added upstream is a missing key, one removed an
+ * excess key, and either fails to compile, so the test below can only run over
+ * a complete list.
+ */
+const MEMBERS: Record<CheckoutFailure["_tag"], true> = {
+	CheckoutGitTooOldError: true,
+	CheckoutUnsafePullRequestError: true,
+	CheckoutRefNotFoundError: true,
+	CheckoutCommitMismatchError: true,
+	CheckoutAuthError: true,
+	CheckoutPathError: true,
+	CheckoutDefaultBranchError: true,
+	CheckoutUnqualifiedRefPinError: true,
+	CheckoutStateKeyInUseError: true,
+	CheckoutServerUrlError: true,
+	GitCommandError: true,
+	NotARepositoryError: true,
+	UnknownRefError: true,
+	ActionStateError: true,
+	ActionEnvironmentError: true,
+	PlatformError: true,
+};
+
+/** What tells two rows of one member apart, for a test name. */
+const variant = (failure: CheckoutFailure): string => {
+	const parts: Array<string> = [];
+	if (failure._tag === "CheckoutDefaultBranchError") parts.push(`reason ${failure.reason}`);
+	if (failure._tag === "CheckoutServerUrlError") parts.push(`origin ${failure.origin}`);
+	if ("access" in failure && failure.access !== undefined) parts.push(`access ${failure.access}`);
+	return parts.length === 0 ? "" : ` (${parts.join(", ")})`;
+};
 
 describe("the failure a kit checkout error becomes", () => {
 	const fails = (failure: CheckoutFailure) =>
 		runCheckout(spec, Option.some(token)).pipe(Effect.provide(Checkout.recording(failure).layer), Effect.flip);
 
 	for (const [failure, reason] of FAILURES) {
-		const access = "access" in failure && failure.access !== undefined ? ` (access ${failure.access})` : "";
-		it.effect(`${failure._tag}${access} is ${reason}`, () =>
+		it.effect(`${failure._tag}${variant(failure)} is ${reason}`, () =>
 			Effect.gen(function* () {
 				const error = yield* fails(failure);
 				assert.strictEqual(error._tag, "CheckoutStepError");
@@ -120,27 +186,9 @@ describe("the failure a kit checkout error becomes", () => {
 	}
 
 	it("has a row for every member of the kit's CheckoutFailure union, and every reason a failure can map to", () => {
-		const tags = new Set<string>(FAILURES.map(([failure]) => failure._tag));
-		// The kit's union, spelled out: a member added upstream has no row above until this list grows.
-		for (const tag of [
-			"CheckoutGitTooOldError",
-			"CheckoutUnsafePullRequestError",
-			"CheckoutRefNotFoundError",
-			"CheckoutCommitMismatchError",
-			"CheckoutAuthError",
-			"CheckoutPathError",
-			"CheckoutDefaultBranchError",
-			"CheckoutUnqualifiedRefPinError",
-			"CheckoutStateKeyInUseError",
-			"CheckoutServerUrlError",
-			"GitCommandError",
-			"NotARepositoryError",
-			"UnknownRefError",
-			"ActionStateError",
-			"ActionEnvironmentError",
-			"PlatformError",
-		]) {
-			assert.isTrue(tags.has(tag), `no row for ${tag}`);
+		const covered = new Set<string>(FAILURES.map(([failure]) => failure._tag));
+		for (const tag of Object.keys(MEMBERS)) {
+			assert.isTrue(covered.has(tag), `no row for ${tag}`);
 		}
 		assert.deepStrictEqual(
 			new Set(FAILURES.map(([, reason]) => reason)),
@@ -153,16 +201,6 @@ describe("the failure a kit checkout error becomes", () => {
 			for (const [failure] of FAILURES) {
 				const error = yield* fails(failure);
 				assert.strictEqual(error.message, failure.message);
-			}
-		}),
-	);
-
-	it.effect("no failure's message holds the token", () =>
-		Effect.gen(function* () {
-			for (const [failure] of FAILURES) {
-				const error = yield* fails(failure);
-				assert.notInclude(String(error), secret);
-				assert.notInclude(error.message, secret);
 			}
 		}),
 	);

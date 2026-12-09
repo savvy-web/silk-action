@@ -83,12 +83,17 @@ const REASONS: Record<CheckoutFailureKind, Exclude<CheckoutStepError["reason"], 
  * The kit's own {@link Checkout.classify} sorts the failure; this only names
  * the sort in this action's reasons. The message is the error's own.
  *
- * `classify` answers `notFound` for a default branch it could not list when git
- * said nothing about why (a TLS error, a timeout). That cannot happen here: a
- * plan's `sha` is a full commit and its `ref` is fully qualified, so the kit
- * settles the object format from the commit's length and lists nothing, and
- * the default branch is never asked for. The pin is kept honest by
- * `toCheckoutOptions`, which always builds a `Ref` carrying the plan's `sha`.
+ * `classify` reads a `CheckoutDefaultBranchError` by its `reason`: `noHead`
+ * (the remote names no default branch) is `notFound`, and `listingFailed` (the
+ * listing itself failed, a TLS error or a timeout) is `git`, unless git's own
+ * reading of the refusal (`access`) decides. A `CheckoutServerUrlError` is
+ * `options` when the caller passed the URL and `runner` when it came from
+ * `GITHUB_SERVER_URL`. The first cannot happen here: a plan's `sha` is a full
+ * commit and its `ref` is fully qualified, so the kit settles the object
+ * format from the commit's length and lists nothing, and the default branch is
+ * never asked for. The pin is kept honest by `toCheckoutOptions`, which always
+ * builds a `Ref` carrying the plan's `sha`. The second can only be the runner's
+ * (`runner`), since this action passes no `serverUrl`.
  */
 const toCheckoutStepError = (error: CheckoutFailure): CheckoutStepError =>
 	new CheckoutStepError({ reason: REASONS[Checkout.classify(error)], message: error.message });

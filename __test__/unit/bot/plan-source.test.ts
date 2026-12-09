@@ -330,18 +330,20 @@ describe("PlanSource.layerRemote", () => {
 		}),
 	);
 
-	/** An issuer answering from a queue of outcomes, counting its calls. */
-	const queuedIssuer = (outcomes: ReadonlyArray<"unavailable" | "requestFailed" | "ok">, calls: { count: number }) =>
+	/** An issuer answering from a queue of outcomes, counting its calls. Past the queue it mints a token. */
+	const queuedIssuer = (outcomes: ReadonlyArray<OidcTokenError | "ok">, calls: { count: number }) =>
 		OidcTokenIssuer.layerTest({
 			token: () =>
 				Effect.suspend(() => {
 					const outcome = outcomes[calls.count] ?? "ok";
 					calls.count += 1;
-					return outcome === "ok"
-						? Effect.succeed(Redacted.make(ISSUED))
-						: Effect.fail(new OidcTokenError({ reason: outcome }));
+					return outcome === "ok" ? Effect.succeed(Redacted.make(ISSUED)) : Effect.fail(outcome);
 				}),
 		});
+
+	const unreachable = () => new OidcTokenError({ reason: "unreachable" });
+	const refused = (status: number) => new OidcTokenError({ reason: "refused", status });
+	const unavailable = () => new OidcTokenError({ reason: "unavailable", detail: "ACTIONS_ID_TOKEN_REQUEST_URL" });
 
 	const resolveWithIssuer = (issuer: Layer.Layer<OidcTokenIssuer>, answers: ReadonlyArray<Answer>) =>
 		Effect.gen(function* () {
@@ -356,39 +358,90 @@ describe("PlanSource.layerRemote", () => {
 			return { exit: yield* Fiber.join(fiber), sent };
 		});
 
-	it.effect("remote: a token request that failed is retried", () =>
+	// The token service's answer decides: no answer and a 429 or 5xx are worth
+	// another attempt (the same rule the action applies to the bot itself).
+	for (const [label, failure, detail] of [
+		["unreachable", unreachable, "unreachable"],
+		["refused with 503", () => refused(503), "refused 503"],
+		["refused with 429", () => refused(429), "refused 429"],
+	] as const) {
+		it.effect(`remote: a token request that is ${label} is retried`, () =>
+			Effect.gen(function* () {
+				const calls = { count: 0 };
+				const { exit, sent } = yield* resolveWithIssuer(queuedIssuer([failure(), failure()], calls), [ok()]);
+				assert.strictEqual(exit._tag, "Success");
+				assert.strictEqual(calls.count, 3);
+				assert.strictEqual(sent.length, 1);
+			}),
+		);
+
+		it.effect(
+			`remote: a token request that keeps being ${label} is oidc after three attempts, without the permission hint`,
+			() =>
+				Effect.gen(function* () {
+					const calls = { count: 0 };
+					const { exit, sent } = yield* resolveWithIssuer(queuedIssuer([failure(), failure(), failure()], calls), [
+						ok(),
+					]);
+					const error = failureOf(exit);
+					assert.strictEqual(error.reason, "oidc");
+					assert.strictEqual(error.detail, detail);
+					assert.strictEqual(calls.count, 3);
+					assert.strictEqual(sent.length, 0);
+					assert.notInclude(error.message, "id-token: write");
+				}),
+		);
+	}
+
+	for (const status of [400, 401, 403, 404, 422]) {
+		it.effect(`remote: a token request refused with ${status} is permanent: one call, oidc, no hint`, () =>
+			Effect.gen(function* () {
+				const calls = { count: 0 };
+				const { exit, sent } = yield* resolveWithIssuer(queuedIssuer([refused(status)], calls), [ok()]);
+				const error = failureOf(exit);
+				assert.strictEqual(error.reason, "oidc");
+				assert.strictEqual(error.detail, `refused ${status}`);
+				assert.strictEqual(calls.count, 1);
+				assert.strictEqual(sent.length, 0);
+				assert.notInclude(error.message, "id-token: write");
+			}),
+		);
+	}
+
+	it.effect("remote: a refusal that names no status is not retried", () =>
 		Effect.gen(function* () {
 			const calls = { count: 0 };
-			const { exit, sent } = yield* resolveWithIssuer(queuedIssuer(["requestFailed", "requestFailed"], calls), [ok()]);
-			assert.strictEqual(exit._tag, "Success");
-			assert.strictEqual(calls.count, 3);
-			assert.strictEqual(sent.length, 1);
+			const { exit } = yield* resolveWithIssuer(queuedIssuer([new OidcTokenError({ reason: "refused" })], calls), [
+				ok(),
+			]);
+			const error = failureOf(exit);
+			assert.strictEqual(error.detail, "refused");
+			assert.strictEqual(calls.count, 1);
 		}),
 	);
 
-	it.effect("remote: a token request that keeps failing is oidc, without the permission hint", () =>
-		Effect.gen(function* () {
-			const calls = { count: 0 };
-			const { exit, sent } = yield* resolveWithIssuer(
-				queuedIssuer(["requestFailed", "requestFailed", "requestFailed"], calls),
-				[ok()],
-			);
-			const error = failureOf(exit);
-			assert.strictEqual(error.reason, "oidc");
-			assert.strictEqual(error.detail, "requestFailed");
-			assert.strictEqual(calls.count, 3);
-			assert.strictEqual(sent.length, 0);
-			assert.notInclude(error.message, "id-token: write");
-		}),
-	);
+	for (const reason of ["malformedResponse", "malformedToken", "missingClaims"] as const) {
+		it.effect(`remote: a token that is ${reason} is not retried`, () =>
+			Effect.gen(function* () {
+				const calls = { count: 0 };
+				const { exit } = yield* resolveWithIssuer(queuedIssuer([new OidcTokenError({ reason })], calls), [ok()]);
+				const error = failureOf(exit);
+				assert.strictEqual(error.reason, "oidc");
+				assert.strictEqual(error.detail, reason);
+				assert.strictEqual(calls.count, 1);
+			}),
+		);
+	}
 
 	it.effect("remote: no token-service variables is oidc at once, with the permission hint", () =>
 		Effect.gen(function* () {
 			const calls = { count: 0 };
-			const { exit } = yield* resolveWithIssuer(queuedIssuer(["unavailable"], calls), [ok()]);
+			const { exit, sent } = yield* resolveWithIssuer(queuedIssuer([unavailable()], calls), [ok()]);
 			const error = failureOf(exit);
+			assert.strictEqual(error.reason, "oidc");
 			assert.strictEqual(error.detail, "unavailable");
 			assert.strictEqual(calls.count, 1);
+			assert.strictEqual(sent.length, 0);
 			assert.include(error.message, '"permissions: id-token: write"');
 		}),
 	);

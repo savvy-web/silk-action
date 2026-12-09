@@ -9,19 +9,65 @@
  * @module bot/request
  */
 
-import type { OidcTokenIssuer } from "@effected/github-actions";
+import type { OidcTokenError, OidcTokenIssuer } from "@effected/github-actions";
 import type { Context } from "effect";
 import { Data, Effect } from "effect";
 import type { HttpClient, HttpClientResponse } from "effect/http";
 import { FetchHttpClient, HttpClientRequest } from "effect/http";
 
 /**
+ * The issuer's reason for a job with no token service: the runner published no
+ * request variables, which almost always means `permissions: id-token: write`
+ * is missing.
+ *
+ * @remarks
+ * `satisfies` checks the spelling against the kit's reason union, so a rename
+ * upstream fails to compile here rather than turning a comparison dead.
+ */
+export const OIDC_UNAVAILABLE = "unavailable" satisfies OidcTokenError["reason"];
+
+/** A 429 or a 5xx: the bot may answer differently a moment later. */
+export const isTransientStatus = (status: number): boolean => status === 429 || status >= 500;
+
+/**
+ * What a failed token request tells the caller, as `[detail, transient]`.
+ *
+ * @remarks
+ * `transient` is the rule the action applies to the bot itself: no answer, a
+ * 429 or a 5xx are worth another attempt, and any other refusal is permanent.
+ * The switch has no default over the kit's reason union, so a reason added or
+ * renamed upstream fails to compile here instead of falling through a string
+ * comparison. `detail` is the reason literal, with the status after `refused`:
+ * never text from the token service.
+ */
+const classifyToken = (error: OidcTokenError): readonly [detail: string, transient: boolean] => {
+	switch (error.reason) {
+		case "unreachable":
+			return [error.reason, true];
+		case "refused":
+			return error.status === undefined
+				? [error.reason, false]
+				: [`${error.reason} ${error.status}`, isTransientStatus(error.status)];
+		case "unavailable":
+		case "malformedResponse":
+		case "malformedToken":
+		case "missingClaims":
+			return [error.reason, false];
+	}
+};
+
+/**
  * Raised when a request to the bot gets no answer.
  *
  * @remarks
  * - `oidc`: the runner issued no token. `detail` is the issuer's own reason
- *   (`unavailable` is a job without `id-token: write`).
+ *   (`unavailable` is a job without `id-token: write`; `refused` carries the
+ *   token service's status after it).
  * - `transport`: the request never got an answer.
+ *
+ * `transient` says whether another attempt could succeed: a transport failure
+ * and a token request that got no answer, or a 429 or 5xx, are; the rest are
+ * permanent. A caller that does not retry ignores it.
  *
  * **There is no `cause`, and `detail` is never free text.** A transport error
  * from core's `HttpClient` holds the request it was sending, bearer token
@@ -30,6 +76,7 @@ import { FetchHttpClient, HttpClientRequest } from "effect/http";
 export class BotRequestError extends Data.TaggedError("BotRequestError")<{
 	readonly reason: "oidc" | "transport";
 	readonly detail?: string;
+	readonly transient: boolean;
 }> {}
 
 /** The plan ids a URL parser would read as navigation rather than as a name. */
@@ -51,9 +98,6 @@ const DOT_SEGMENTS: ReadonlySet<string> = new Set([".", ".."]);
  */
 export const planRoute = (apiUrl: string, planId: string, tail = ""): string | undefined =>
 	DOT_SEGMENTS.has(planId) ? undefined : `${apiUrl}/plans/${encodeURIComponent(planId)}${tail}`;
-
-/** A 429 or a 5xx: the bot may answer differently a moment later. */
-export const isTransientStatus = (status: number): boolean => status === 429 || status >= 500;
 
 /**
  * Sends a request with a bearer token minted now for this audience, and hands
@@ -81,11 +125,14 @@ export const sendWithToken = (
 	request: HttpClientRequest.HttpClientRequest,
 ): Effect.Effect<HttpClientResponse.HttpClientResponse, BotRequestError> =>
 	Effect.gen(function* () {
-		const token = yield* issuer
-			.token(audience)
-			.pipe(Effect.mapError((error) => new BotRequestError({ reason: "oidc", detail: error.reason })));
+		const token = yield* issuer.token(audience).pipe(
+			Effect.mapError((error) => {
+				const [detail, transient] = classifyToken(error);
+				return new BotRequestError({ reason: "oidc", detail, transient });
+			}),
+		);
 		return yield* client.execute(HttpClientRequest.bearerToken(request, token)).pipe(
 			Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
-			Effect.mapError(() => new BotRequestError({ reason: "transport" })),
+			Effect.mapError(() => new BotRequestError({ reason: "transport", transient: true })),
 		);
 	});
