@@ -8,14 +8,15 @@
  * @remarks
  * Three routes on one port:
  *
- * - `GET /oidc/token?...&audience=<aud>` is the runner, as far as the wire goes:
- *   it hands the request to the kit's `TestOidcRunner` (an in-process runner
- *   token service, which is an `HttpClient`, not a server) and relays the
- *   status and body it answers. The kit checks the bearer (401 otherwise),
- *   applies the audience (the repository owner's URL when there is none),
- *   mints a token with its own `jti` and signs it as GitHub's issuer would,
- *   with a fresh key pair whose discovery document and JWKS are served in
- *   memory. Everything this file adds is the socket in front of it.
+ * - The runner's token route (the path and query of the kit's
+ *   `ACTIONS_ID_TOKEN_REQUEST_URL`, `GET ...?api-version=2.0&audience=<aud>`)
+ *   is the kit's `TestOidcRunner.handle`, a web-standard handler mounted on this
+ *   server's own port. The kit checks the bearer (401 otherwise), applies the
+ *   audience (the repository owner's URL when there is none), mints a token
+ *   with its own `jti` and signs it as GitHub's issuer would, with a fresh key
+ *   pair whose discovery document and JWKS are served in memory. This file only
+ *   converts the request and the response between Node's and the web's shapes,
+ *   and keeps each token the route minted (`tokensMinted`, `mintedTokens`).
  * - `GET /plans/:id` and `POST /plans/:id/events` are the bot. Each verifies
  *   the bearer JWT with `ActionsOidc.verify` against that same issuer, with
  *   `apiUrl` as the audience, over the real `JwksResolver`: a bad signature, a
@@ -28,8 +29,8 @@
  * can prove the token never travelled there.
  *
  * The issuer is `https://token.actions.githubusercontent.com`, the one
- * `ActionsOidc.verify` accepts, served in memory (the `TestOidcRunner` never
- * opens a socket), so nothing here reaches the real GitHub.
+ * `ActionsOidc.verify` accepts, served in memory, so nothing here reaches the
+ * real GitHub.
  *
  * No request body or token is ever printed.
  */
@@ -39,9 +40,8 @@ import { createServer } from "node:http";
 import { text } from "node:stream/consumers";
 import { ActionsOidc } from "@effected/github";
 import { TestOidcRunner } from "@effected/github-actions";
-import { Effect, Layer, ManagedRuntime } from "effect";
+import { Effect, Layer, ManagedRuntime, Schema } from "effect";
 import { SecureRandom, Signature } from "effect/crypto";
-import { HttpClient, HttpClientRequest } from "effect/http";
 
 /** A running fake bot. */
 export interface FakeBot {
@@ -51,6 +51,8 @@ export interface FakeBot {
 	readonly runnerEnv: Readonly<Record<string, string>>;
 	/** How many tokens the runner endpoint has issued. */
 	readonly tokensMinted: () => number;
+	/** Every token the runner endpoint has issued, in order: what no line of the action's output may carry. */
+	readonly mintedTokens: () => ReadonlyArray<string>;
 	/** Every authenticated plan request, in arrival order. */
 	readonly planRequests: () => ReadonlyArray<{ readonly planId: string; readonly planVersion: string | undefined }>;
 	/** Every authenticated event request body, parsed, in arrival order. */
@@ -110,6 +112,18 @@ const bearerOf = (request: IncomingMessage): string | undefined => {
 	return match?.[1];
 };
 
+/** What the runner's token route answers with a 200. */
+const TokenEnvelope = Schema.Struct({ value: Schema.String });
+
+/** A Node request's headers as a web `Headers`. */
+const toHeaders = (request: IncomingMessage): Headers => {
+	const headers = new Headers();
+	for (const [name, value] of Object.entries(request.headers)) {
+		if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(", ") : value);
+	}
+	return headers;
+};
+
 /**
  * Starts the fake bot on a free loopback port.
  *
@@ -117,8 +131,10 @@ const bearerOf = (request: IncomingMessage): string | undefined => {
  */
 export const startFakeBot = async (options: FakeBotOptions): Promise<FakeBot> => {
 	const runner = await Effect.runPromise(TestOidcRunner.make().pipe(Effect.provide(CryptoLive)));
-	// One runtime for the runner's token route and for verifying, so the resolver (and its key cache) is built once.
-	const runtime = ManagedRuntime.make(Layer.mergeAll(CryptoLive, runner.issuer.resolverLayer, runner.httpClient));
+	// One runtime for verifying, so the resolver (and its key cache) is built once.
+	const runtime = ManagedRuntime.make(Layer.mergeAll(CryptoLive, runner.issuer.resolverLayer));
+	const tokenRoute = new URL(runner.env.ACTIONS_ID_TOKEN_REQUEST_URL ?? "");
+	const minted: Array<string> = [];
 
 	let apiUrl = "";
 	const planRequests: Array<{ readonly planId: string; readonly planVersion: string | undefined }> = [];
@@ -151,27 +167,21 @@ export const startFakeBot = async (options: FakeBotOptions): Promise<FakeBot> =>
 		const url = new URL(request.url ?? "/", "http://fake-bot.invalid");
 		const method = request.method ?? "GET";
 
-		if (method === "GET" && url.pathname === "/oidc/token") {
-			// The runner's route is the kit's: ask it for the same request this one makes,
-			// with the same bearer, and relay what it answers.
-			const audience = url.searchParams.get("audience");
-			const tokenRequest = HttpClientRequest.get(
-				`${runner.env.ACTIONS_ID_TOKEN_REQUEST_URL}${audience === null ? "" : `&audience=${encodeURIComponent(audience)}`}`,
-			).pipe(HttpClientRequest.setHeader("authorization", request.headers.authorization ?? ""));
-			const answered = await runtime.runPromise(
-				Effect.gen(function* () {
-					const response = yield* (yield* HttpClient.HttpClient).execute(tokenRequest);
-					return { status: response.status, body: yield* response.text };
-				}),
+		if (url.pathname === tokenRoute.pathname) {
+			// The runner's route is the kit's handler; this is the socket in front of it.
+			const answered = await Effect.runPromise(
+				runner.handle(new Request(`${apiUrl}${request.url ?? "/"}`, { method, headers: toHeaders(request) })),
 			);
-			response.writeHead(answered.status, { "content-type": "application/json" }).end(answered.body);
+			const body = await answered.text();
+			if (answered.status === 200) minted.push(Schema.decodeUnknownSync(TokenEnvelope)(JSON.parse(body)).value);
+			response.writeHead(answered.status, { "content-type": "application/json" }).end(body);
 			return;
 		}
 
-		const route = /^\/plans\/([^/]+)(\/events)?$/.exec(url.pathname);
-		if (route === null) return send(response, 404);
-		const planId = decodeURIComponent(route[1] ?? "");
-		const isEvents = route[2] !== undefined;
+		const planRoute = /^\/plans\/([^/]+)(\/events)?$/.exec(url.pathname);
+		if (planRoute === null) return send(response, 404);
+		const planId = decodeURIComponent(planRoute[1] ?? "");
+		const isEvents = planRoute[2] !== undefined;
 
 		if (!(await authenticated(request))) return send(response, 401, { message: "unauthorized" });
 
@@ -202,11 +212,13 @@ export const startFakeBot = async (options: FakeBotOptions): Promise<FakeBot> =>
 	return {
 		apiUrl,
 		runnerEnv: {
-			// The kit appends `&audience=`, so the URL must already carry a query string.
-			ACTIONS_ID_TOKEN_REQUEST_URL: `${apiUrl}/oidc/token?api-version=2.0`,
+			// The kit appends `&audience=`, so the URL must already carry a query string:
+			// this server's origin with the path and query of the kit's own URL.
+			ACTIONS_ID_TOKEN_REQUEST_URL: `${apiUrl}${tokenRoute.pathname}${tokenRoute.search}`,
 			ACTIONS_ID_TOKEN_REQUEST_TOKEN: runner.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN ?? "",
 		},
 		tokensMinted: () => runner.audiences().length,
+		mintedTokens: () => [...minted],
 		planRequests: () => [...planRequests],
 		events: () => [...events],
 		elsewhereRequests: () => elsewhere,

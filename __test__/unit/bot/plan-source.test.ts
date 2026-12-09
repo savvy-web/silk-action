@@ -1,12 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 import { ActionsOidc } from "@effected/github";
-import {
-	ActionEnvironment,
-	ActionOutputs,
-	OidcTokenError,
-	OidcTokenIssuer,
-	TestOidcRunner,
-} from "@effected/github-actions";
+import { ActionEnvironment, OidcTokenError, OidcTokenIssuer, TestOidcRunner } from "@effected/github-actions";
 import { Effect, Fiber, Layer, Redacted } from "effect";
 import { SecureRandom, Signature } from "effect/crypto";
 import { TestClock } from "effect/testing";
@@ -518,9 +512,19 @@ describe("planSourceLayer", () => {
 });
 
 /**
- * The remote layer over the kit's REAL `OidcTokenIssuer.layer`, with the runner
- * under it in memory (`TestOidcRunner`), so the token is requested, enveloped,
- * masked and decoded as on a runner and can be verified as the bot would.
+ * The remote layer over the kit's REAL `OidcTokenIssuer.layerUnmasked` (the
+ * issuer this action builds), with the runner under it in memory
+ * (`TestOidcRunner`), so the token is requested, enveloped and decoded as on a
+ * runner and can be verified as the bot would.
+ *
+ * @remarks
+ * Signing a token is real asynchronous WebCrypto, so a test that interleaves a
+ * token request with a retry's sleep cannot run on the `TestClock`: one
+ * `adjust` made before the token exists leaves the sleep waiting for good, and
+ * an `adjust` loop with a real tick between races the signing. The retry case
+ * therefore runs `it.live`, and waits the retry's real second: the schedule has
+ * no seam, and none was added for this test. A case with no retry needs no
+ * clock and runs on `it.effect`.
  */
 describe("PlanSource.layerRemote with the real OIDC issuer", () => {
 	const CryptoLive = Signature.layerWebCrypto.pipe(Layer.provide(SecureRandom.layerWebCrypto));
@@ -529,26 +533,19 @@ describe("PlanSource.layerRemote with the real OIDC issuer", () => {
 	const resolveWithRealIssuer = (answers: ReadonlyArray<Answer>, withheld: ReadonlyArray<string> = []) =>
 		Effect.gen(function* () {
 			const runner = yield* TestOidcRunner.make();
-			const outputs = ActionOutputs.recording();
 			const sent: Array<SentRequest> = [];
 			const env = Object.fromEntries(Object.entries(runner.env).filter(([name]) => !withheld.includes(name)));
-			const issuer = OidcTokenIssuer.layer.pipe(
-				Layer.provide(Layer.mergeAll(ActionEnvironment.layerTest(env), runner.httpClient, outputs.layer)),
+			const issuer = OidcTokenIssuer.layerUnmasked.pipe(
+				Layer.provide(Layer.merge(ActionEnvironment.layerTest(env), runner.httpClient)),
 			);
 			const layer = PlanSource.layerRemote({ apiUrl: API_URL, planId: "pln_1" }).pipe(
 				Layer.provide(Layer.merge(fakeBot(answers, sent), issuer)),
 			);
-			const fiber = yield* Effect.gen(function* () {
+			const exit = yield* Effect.gen(function* () {
 				const source = yield* PlanSource;
 				return yield* source.resolve;
-			}).pipe(Effect.exit, Effect.provide(layer), Effect.forkChild);
-			// Signing a token takes real time (WebCrypto), so one `adjust` made before
-			// it finishes would leave a retry's wait unmet: advance a second at a time,
-			// with a real tick between, until the resolve settles.
-			const realTick = Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 2)));
-			const advance = Effect.forever(TestClock.adjust("1 second").pipe(Effect.andThen(realTick)));
-			const exit = yield* Effect.race(Fiber.join(fiber), advance);
-			return { exit, sent, runner, outputs };
+			}).pipe(Effect.exit, Effect.provide(layer));
+			return { exit, sent, runner };
 		}).pipe(Effect.provide(CryptoLive));
 
 	/** The JWT a request carried as its bearer. */
@@ -558,28 +555,25 @@ describe("PlanSource.layerRemote with the real OIDC issuer", () => {
 		return header.slice("Bearer ".length);
 	};
 
-	it.effect("sends a token that verifies for the bot's origin, and mints a new one for the retry", () =>
-		Effect.gen(function* () {
-			const { exit, sent, runner, outputs } = yield* resolveWithRealIssuer([status(503), ok()]);
-			assert.strictEqual(exit._tag, "Success");
-			assert.strictEqual(sent.length, 2);
-			// What the bot sees: a signed token whose audience is the bot, which its verifier accepts.
-			for (const request of sent) {
-				const claims = yield* ActionsOidc.verify(bearerOf(request), { audience: API_URL }).pipe(
-					Effect.provide(Layer.merge(runner.issuer.resolverLayer, CryptoLive)),
-				);
-				assert.strictEqual(claims.aud, API_URL);
-			}
-			// The retry did not reuse the first token.
-			assert.notStrictEqual(bearerOf(sent[0]), bearerOf(sent[1]));
-			assert.deepStrictEqual(runner.audiences(), [API_URL, API_URL]);
-			// The issuer masked each token it minted.
-			const masked = outputs
-				.entries()
-				.filter((entry) => entry.member === "setSecret")
-				.map((entry) => entry.value);
-			assert.deepStrictEqual(masked, [bearerOf(sent[0]), bearerOf(sent[1])]);
-		}),
+	it.live(
+		"sends a token that verifies for the bot's origin, and mints a new one for the retry",
+		() =>
+			Effect.gen(function* () {
+				const { exit, sent, runner } = yield* resolveWithRealIssuer([status(503), ok()]);
+				assert.strictEqual(exit._tag, "Success");
+				assert.strictEqual(sent.length, 2);
+				// What the bot sees: a signed token whose audience is the bot, which its verifier accepts.
+				for (const request of sent) {
+					const claims = yield* ActionsOidc.verify(bearerOf(request), { audience: API_URL }).pipe(
+						Effect.provide(Layer.merge(runner.issuer.resolverLayer, CryptoLive)),
+					);
+					assert.strictEqual(claims.aud, API_URL);
+				}
+				// The retry did not reuse the first token.
+				assert.notStrictEqual(bearerOf(sent[0]), bearerOf(sent[1]));
+				assert.deepStrictEqual(runner.audiences(), [API_URL, API_URL]);
+			}),
+		15_000,
 	);
 
 	it.effect("a runner that granted no id-token permission fails oidc, without asking the bot", () =>
@@ -590,6 +584,7 @@ describe("PlanSource.layerRemote with the real OIDC issuer", () => {
 			);
 			const error = failureOf(exit);
 			assert.strictEqual(error.reason, "oidc");
+			assert.strictEqual(error.detail, "unavailable");
 			assert.deepStrictEqual(sent, []);
 		}),
 	);
