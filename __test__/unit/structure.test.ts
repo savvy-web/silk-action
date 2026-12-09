@@ -131,8 +131,8 @@ describe("engine confinement", () => {
 
 	it("src/ imports neither @effected/github nor octokit", () => {
 		// Only a devDependency (the fake bot's) names them, so `dependencies`
-		// honesty cannot see a stray import; the bundle scan asserts octokit IS
-		// in main.js (the kit puts it there), so it could not see one either.
+		// honesty cannot see a stray import. The bundle scan sees octokit only if
+		// the bundle keeps it, and a type-only or shaken import leaves no trace.
 		const sources = walk(join(repoRoot, "src"), (name) => name.endsWith(".ts"));
 		assert.isAbove(sources.length, 0, "found no sources to scan");
 		const all = sources.flatMap((file) =>

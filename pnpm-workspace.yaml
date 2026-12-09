@@ -12,6 +12,7 @@ minimumReleaseAgeExclude:
   - "@tsdoctor/pnpm-plugin-tsdoctor"
   - "@okfit/pnpm-plugin-okfit"
 overrides:
+  "@effected/git": file:../../spencerbeggs/effected/packages/git/dist/prod/npm/pkg
   "@effected/github-actions": file:../../spencerbeggs/effected/packages/github-actions/dist/prod/npm/pkg
 packages:
   - .

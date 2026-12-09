@@ -671,28 +671,14 @@ describe("the fake bot verifies for real", () => {
 describe("dist/ carries no heavy engine", () => {
 	// Each is confined upstream to modules this action never imports: ajv to
 	// the `effected` tool in `@effected/plugin` (a devDependency), Azure to the cache/artifact
-	// tier, Sigstore to `@effected/sbom`, octokit to `@effected/github`. The fake
-	// bot's `@effected/github` and `@effected/jwt` are devDependencies read by the
-	// tests only, so they cannot reach the bundle either. `unit/structure.test.ts`
-	// separately guards that `src/` itself never imports `@effected/github` or octokit.
-	const engines = ["ajv", "@azure", "sigstore"];
-
-	/**
-	 * The entries octokit is expected in, and why.
-	 *
-	 * @remarks
-	 * The kit's `Checkout.layer` builds a `GitHubClient` (from `@effected/github`)
-	 * for two REST reads, the repository's hash algorithm and its default branch,
-	 * so the octokit request, graphql and endpoint cores ride into every entry
-	 * that checks out: `main.js`. `post.js` does not check out and has none.
-	 * Whether `Checkout` should reach the REST client at all is an open design
-	 * question with the kit's owner.
-	 *
-	 * Delete this entry (and the "still carries" case below) when the kit's
-	 * `Checkout` stops using `GitHubClient`, or when this action stops using
-	 * `Checkout.layer`.
-	 */
-	const expectedByEntry: ReadonlyArray<string> = ["main.js"];
+	// tier, Sigstore to `@effected/sbom`, octokit to `@effected/github`. Nothing in
+	// either bundle reaches octokit: the kit's `Checkout` is git-only, and the
+	// fake bot's `@effected/github` and `@effected/jwt` are devDependencies read
+	// by the tests only. The YAML engine (`@effected/yaml`) parses `action.yml`
+	// for the kit's manifest reader and `Checkout.inputs` no longer carries it
+	// along. `unit/structure.test.ts` separately guards that `src/` itself never
+	// imports `@effected/github` or octokit.
+	const engines = ["ajv", "@azure", "sigstore", "octokit"];
 
 	it("scans real bundle content (the control)", () => {
 		// Without this, an empty or unreadable file would pass every absence
@@ -710,19 +696,17 @@ describe("dist/ carries no heavy engine", () => {
 		});
 	}
 
-	for (const { file, source } of bundles.filter((bundle) => !expectedByEntry.includes(bundle.file))) {
-		it(`${file} contains no octokit`, () => {
-			assert.notInclude(source.toLowerCase(), "octokit", `octokit reached dist/${file}`);
-		});
-	}
-
-	for (const { file, source } of bundles.filter((bundle) => expectedByEntry.includes(bundle.file))) {
-		it(`${file} carries octokit through the kit's Checkout REST client, and no GitHub App code`, () => {
-			assert.include(source.toLowerCase(), "octokit", `octokit is gone from dist/${file}: delete this case`);
-			// Checkout's two reads: the route is in the bundle.
-			assert.include(source, "hash-algorithm");
-			// The GitHub App module only a non-shaken `@effected/github` barrel would bring in.
-			assert.notInclude(source, "app/installations");
-		});
-	}
+	// `YamlDiagnostic` is the engine's own diagnostic class tag: it survives
+	// minification as a string and no other package this action bundles spells it.
+	// Its control is the engine's installed source, because no bundle of this
+	// action may carry the needle: absence from a needle that could not be
+	// present would prove nothing.
+	it("contains no YAML engine (the needle is real: the installed engine carries it)", () => {
+		const needle = "YamlDiagnostic";
+		const engine = readFileSync(`${repoRoot}node_modules/@effected/yaml/YamlDiagnostic.js`, "utf8");
+		assert.include(engine, needle, "the needle is not in the engine, so its absence proves nothing");
+		for (const { file, source } of bundles) {
+			assert.notInclude(source, needle, `the YAML engine reached dist/${file}`);
+		}
+	});
 });
