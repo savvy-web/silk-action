@@ -549,7 +549,7 @@ describe("dist/ run as the runner runs it", () => {
 							"the install was not told the store directory in both spellings",
 						);
 						assert.strictEqual(first.post.status, 0, first.post.stdout + first.post.stderr);
-						assert.include(first.post.stdout, `Dependency cache: saved the store under ${key}`);
+						assert.include(first.post.stdout, `Dependency cache: the store is cached under ${key}`);
 						assert.deepStrictEqual(
 							service.entries().map(({ key: saved, finalized }) => ({ key: saved, finalized })),
 							[{ key, finalized: true }],

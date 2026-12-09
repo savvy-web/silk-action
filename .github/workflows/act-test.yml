@@ -614,6 +614,10 @@ jobs:
   # through `uses:` because the cache is reachable only from a `uses:` step, never from `run:`. The three
   # jobs run in order under one namespace per run attempt, and the last job deletes what they saved.
   # `act` has no cache service, so run `act -j test` locally; these jobs are for the runner.
+  #
+  # Re-run ALL jobs of this chain, never only the failed ones. The namespace carries the run attempt, so a
+  # re-run of one job looks under a namespace the earlier jobs never wrote to (and the first attempt's cleanup has
+  # deleted its entries anyway): `cache-restore` would see a miss and fail for a reason that is not a bug.
 
   # Nothing is cached under this run's namespace: a miss, the install fills the store, and `post` saves it.
   cache-save:
@@ -815,9 +819,17 @@ jobs:
           echo "$RESULT" > "$RUNNER_TEMP/result.json"
           pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
 
-  # `post` saves after a job's last step, so what it saved can only be read from a later job. Two entries must
-  # exist under the run's namespace: the one `cache-save` made, and the one `cache-grow` added. An exact hit
-  # makes no entry, so `cache-restore` adding one would make three.
+  # `post` saves after a job's last step, so what it did can only be read from a later job, and two different
+  # things prove two different facts:
+  #
+  # - The post lines in the jobs' logs say what `post` decided. `cache-save` and `cache-grow` must say the store is
+  #   cached, and `cache-restore` must say it did NOT save, because the restore was exact. That is the only signal
+  #   for the exact-hit skip: a second save of the same key would be answered 409 by the service and the kit would
+  #   turn that into a silent success, so no count could tell it from a skip.
+  # - The entry count proves what the service holds: exactly two, the one `cache-save` made and the one `cache-grow`
+  #   added (so the grown lockfile saved under a new key, and the restore through the restore key worked).
+  #
+  # `actions: read` is the only permission: the job logs and the cache list are all it reads.
   cache-verify:
     needs: cache-grow
     runs-on: ubuntu-latest
@@ -828,6 +840,31 @@ jobs:
       NAMESPACE: t${{ github.run_id }}a${{ github.run_attempt }}
       GH_TOKEN: ${{ github.token }}
     steps:
+      - name: The post steps said what the cache did
+        run: |
+          jobs="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" --paginate --jq '.jobs[] | [.name, .id] | @tsv')"
+          logof() {
+            id="$(printf '%s\n' "$jobs" | awk -F'\t' -v name="$1" '$1 == name { print $2 }')"
+            test -n "$id" || { echo "::error::no job named $1 in this run"; exit 1; }
+            gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs"
+          }
+          saved='Dependency cache: the store is cached under '
+          skipped='Dependency cache: not saved, the store was restored exactly'
+
+          for job in cache-save cache-grow; do
+            log="$(logof "$job")"
+            line="$(printf '%s\n' "$log" | grep -F "$saved" || true)"
+            echo "$job post said: ${line:-<no such line>}"
+            test -n "$line" || { echo "::error::expected the post step of $job to say the store is cached, it did not"; exit 1; }
+          done
+
+          log="$(logof cache-restore)"
+          line="$(printf '%s\n' "$log" | grep -F "$skipped" || true)"
+          echo "cache-restore post said: ${line:-<no such line>}"
+          test -n "$line" || { echo "::error::expected the post step of cache-restore to say it saved nothing because the restore was exact, it did not"; exit 1; }
+          other="$(printf '%s\n' "$log" | grep -F "$saved" || true)"
+          test -z "$other" || { echo "::error::cache-restore saved a store after an exact hit: $other"; exit 1; }
+
       - name: The run's namespace holds exactly two entries
         run: |
           keys="$(gh cache list --repo "$GITHUB_REPOSITORY" --key "$NAMESPACE-store-linux-x64-pnpm@12.10.1-" --limit 100 --json key --jq '.[].key' | sort)"
@@ -836,9 +873,11 @@ jobs:
           count="$(printf '%s\n' "$keys" | grep -c . || true)"
           test "$count" = "2" || { echo "::error::expected 2 cache entries under $NAMESPACE, got $count"; exit 1; }
 
-  # Deletes what the cache jobs saved, whether they passed or not. `actions: write` is on this job alone.
+  # Deletes what the cache jobs saved, whether they passed or not. `actions: write` is on this job alone. A pull
+  # request from a fork gets a read-only token whatever `permissions:` asks, so the delete would be refused and
+  # the run would go red for it: the job is skipped there, and the entries expire on their own.
   cache-cleanup:
-    if: ${{ always() }}
+    if: ${{ always() && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) }}
     needs: [cache-save, cache-restore, cache-grow, cache-verify]
     runs-on: ubuntu-latest
     timeout-minutes: 5

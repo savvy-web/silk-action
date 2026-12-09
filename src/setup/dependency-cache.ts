@@ -8,8 +8,10 @@
  *   native packages in a store depend on), under the plan's namespace. No lockfile and no branch identify one.
  * - A store only gains what it needs. A newer lockfile adds packages to it and never takes the old ones away,
  *   so the newest store of an identity is the best place to start, and it is saved again after it grew.
- * - It eventually invalidates and rehydrates. A new manager version is a new store, and a store that grew
- *   stale is replaced by the next save, because the newest one wins a restore.
+ * - It eventually invalidates and rehydrates. A new manager version is a new store, and so a new start. Within
+ *   one version nothing prunes: the newest store holds everything the older ones held, so it never sheds a stale
+ *   package, and every lockfile change adds one more entry. This action deletes none of them. The repository's cache
+ *   budget and its eviction of the least recently used entries do the pruning.
  *
  * The key is therefore `<namespace>-store-<platform>-<arch>-<manager>@<version>-<generation>`. The first five
  * segments are the {@link StoreIdentity}. **The generation is a property of this backend, not of the store**:
@@ -32,7 +34,10 @@
  *
  * **Failure posture: degrade-to-warning.** Neither member fails. A backend that cannot be reached, a lockfile
  * that cannot be read and a save that is refused come back as a {@link CacheProblem} for the caller to log, and
- * a restore that went wrong reads as a miss. A problem is a closed set (an operation and a reason, and the
+ * a restore that went wrong reads as a miss. A restore that did not complete leaves **no state**, so `post` never
+ * saves a store that may be half extracted. Each member is abandoned at its deadline ({@link RESTORE_DEADLINE},
+ * {@link SAVE_DEADLINE}): the kit sets no timeout of its own on a request, so without one a hung service could
+ * hold the job past its own limit. A problem is a closed set (an operation and a reason, and the
  * HTTP status when the backend gave one): nothing the backend said is carried.
  *
  * Imports only from `src/setup/` and `src/contract/`.
@@ -43,7 +48,7 @@
 import type { ActionCacheError } from "@effected/github-actions";
 import { ActionCache, CacheKey } from "@effected/github-actions";
 import { PackageManagerCache } from "@effected/npm";
-import { Context, Effect, FileSystem, Layer, Option, Path, Result, Schema } from "effect";
+import { Context, Duration, Effect, FileSystem, Layer, Option, Path, Result, Schema } from "effect";
 import type { PackageManagerName, PlanCache } from "../contract/setup.js";
 import type { Host } from "./host.js";
 import type { InstalledPackageManager } from "./package-manager.js";
@@ -184,7 +189,7 @@ export type CacheOutcome = "exact" | "partial" | "miss" | "off";
  */
 export interface CacheProblem {
 	readonly operation: "key" | "restore" | "save";
-	readonly reason: ActionCacheError["reason"] | "lockfile";
+	readonly reason: ActionCacheError["reason"] | "lockfile" | "timeout";
 	readonly status?: number;
 }
 
@@ -216,12 +221,38 @@ interface DependencyCacheShape {
 	readonly save: (saved: DependencyCacheState) => Effect.Effect<CacheSaved>;
 }
 
+/**
+ * How long a whole restore may take before it is abandoned.
+ *
+ * @remarks
+ * The kit's Twirp call retries a transport fault four times (about 24 seconds of backoff) and sets no timeout
+ * of its own on a request, so a connection that is accepted and never answered holds one attempt for five minutes
+ * (Node's `fetch`). Without a deadline a hung service could hold the job past its `timeout-minutes`, and a cache
+ * failure would fail the run. Ten minutes follows the stock cache action's limit on a download. A kit-side
+ * per-request timeout is the real fix; this is the net under it.
+ */
+export const RESTORE_DEADLINE = Duration.minutes(10);
+
+/** How long a whole save may take before it is abandoned: the same figure and the same reason as {@link RESTORE_DEADLINE}. */
+export const SAVE_DEADLINE = Duration.minutes(10);
+
 /** A restore that did nothing. */
 const OFF: CacheRestored = {
 	outcome: "off",
 	state: Option.none(),
 	matched: Option.none(),
 	problem: Option.none(),
+};
+
+/**
+ * A restore that was abandoned at its deadline. A miss, with **no state**: the extraction may have been cut
+ * off partway, and `post` must not save whatever it left under a key that can never be replaced.
+ */
+const TIMED_OUT: CacheRestored = {
+	outcome: "miss",
+	state: Option.none(),
+	matched: Option.none(),
+	problem: Option.some({ operation: "restore", reason: "timeout" }),
 };
 
 /** A backend problem as the closed set: the reason, and the status when the backend gave one. */
@@ -303,11 +334,11 @@ export class DependencyCache extends Context.Service<DependencyCache, Dependency
 								),
 							);
 							if (Result.isFailure(answer)) {
-								// A backend that cannot be reached from here cannot be saved to either: no state, so no second warning.
-								const unreachable = answer.failure.reason === "misconfigured";
+								// No state, whatever the reason: a restore that did not complete may have left a store half
+								// extracted (`archiveFailed`), and `post` must not save it under a key that cannot be replaced.
 								return {
-									outcome: "miss",
-									state: unreachable ? Option.none() : stateFor(Option.none()),
+									outcome: "miss" as const,
+									state: Option.none(),
 									matched: Option.none(),
 									problem: Option.some(problemOf("restore", answer.failure)),
 								};
@@ -321,7 +352,7 @@ export class DependencyCache extends Context.Service<DependencyCache, Dependency
 								matched: answer.success,
 								problem: Option.none(),
 							};
-						}),
+						}).pipe(Effect.timeoutOption(RESTORE_DEADLINE), Effect.map(Option.getOrElse(() => TIMED_OUT))),
 					save: (saved) =>
 						Effect.gen(function* () {
 							if (!saved.installed) return { _tag: "Skipped", reason: "notInstalled" } as const;
@@ -338,7 +369,14 @@ export class DependencyCache extends Context.Service<DependencyCache, Dependency
 								Effect.as({ _tag: "Saved", key: saved.key } as const),
 								Effect.catch((error) => Effect.succeed({ _tag: "Failed", problem: problemOf("save", error) } as const)),
 							);
-						}),
+						}).pipe(
+							Effect.timeoutOption(SAVE_DEADLINE),
+							Effect.map(
+								Option.getOrElse(
+									(): CacheSaved => ({ _tag: "Failed", problem: { operation: "save", reason: "timeout" } }),
+								),
+							),
+						),
 				};
 			}),
 		);

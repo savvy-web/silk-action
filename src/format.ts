@@ -12,11 +12,12 @@
  */
 
 import { CommandNeutralizer, GitHubMarkdown } from "@effected/github-actions";
-import { Option } from "effect";
+import { Duration, Option } from "effect";
 import type { IssuePath, PathSegment } from "./contract/plan.js";
 import type { OperationResult, RunResult } from "./contract/result.js";
 import type { Inputs } from "./schema/inputs.js";
 import type { CacheProblem, CacheRestored, CacheSaved } from "./setup/dependency-cache.js";
+import { RESTORE_DEADLINE, SAVE_DEADLINE } from "./setup/dependency-cache.js";
 
 /**
  * The one `Step: X — SKIPPED: reason` shape every skipped step logs, so the
@@ -78,7 +79,7 @@ export const formatCacheRestored = (restored: CacheRestored): string => {
 		case "partial":
 			return `Dependency cache: restored the newest store from ${key}`;
 		case "miss":
-			return "Dependency cache: miss, the install starts from an empty store";
+			return "Dependency cache: miss, nothing was restored";
 		case "off":
 			return "Dependency cache: off";
 	}
@@ -97,6 +98,10 @@ export const formatCacheProblem = (problem: CacheProblem): string => {
 		problem.reason === "misconfigured"
 			? " The Actions cache is only reachable from a `uses:` step, never from `run:`."
 			: "";
+	if (problem.reason === "timeout") {
+		const deadline = problem.operation === "save" ? SAVE_DEADLINE : RESTORE_DEADLINE;
+		return `Dependency cache: the ${problem.operation} timed out after ${Duration.toMinutes(deadline)} minutes and was abandoned. ${outcome}`;
+	}
 	return `Dependency cache: could not ${what} (${problem.reason}${status}).${hint} ${outcome}`;
 };
 
@@ -119,7 +124,7 @@ const NOT_SAVED: Readonly<Record<Extract<CacheSaved, { readonly _tag: "Skipped" 
 export const formatCacheSaved = (saved: CacheSaved): string => {
 	switch (saved._tag) {
 		case "Saved":
-			return `Dependency cache: saved the store under ${saved.key}`;
+			return `Dependency cache: the store is cached under ${saved.key}, written now or already present`;
 		case "Skipped":
 			return `Dependency cache: not saved, ${NOT_SAVED[saved.reason]}`;
 		case "Failed":

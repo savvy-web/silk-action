@@ -445,10 +445,7 @@ describe("the dependency cache lines", () => {
 			formatCacheRestored(restored("partial", "k2")),
 			"Dependency cache: restored the newest store from k2",
 		);
-		assert.strictEqual(
-			formatCacheRestored(restored("miss")),
-			"Dependency cache: miss, the install starts from an empty store",
-		);
+		assert.strictEqual(formatCacheRestored(restored("miss")), "Dependency cache: miss, nothing was restored");
 	});
 
 	it("a problem is the operation, the reason and the status, and nothing the backend said", () => {
@@ -470,8 +467,22 @@ describe("the dependency cache lines", () => {
 		);
 	});
 
+	it("a timeout names the operation and the ten minutes it was abandoned after", () => {
+		assert.strictEqual(
+			formatCacheProblem({ operation: "restore", reason: "timeout" }),
+			"Dependency cache: the restore timed out after 10 minutes and was abandoned. The install runs without it.",
+		);
+		assert.strictEqual(
+			formatCacheProblem({ operation: "save", reason: "timeout" }),
+			"Dependency cache: the save timed out after 10 minutes and was abandoned. The next run will not find this store.",
+		);
+	});
+
 	it("a save says where the store went or why nothing was saved", () => {
-		assert.strictEqual(formatCacheSaved({ _tag: "Saved", key: "k" }), "Dependency cache: saved the store under k");
+		assert.strictEqual(
+			formatCacheSaved({ _tag: "Saved", key: "k" }),
+			"Dependency cache: the store is cached under k, written now or already present",
+		);
 		assert.strictEqual(
 			formatCacheSaved({ _tag: "Skipped", reason: "notInstalled" }),
 			"Dependency cache: not saved, the install did not finish",

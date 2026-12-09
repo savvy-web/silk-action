@@ -116,7 +116,8 @@ describe("post", () => {
 					lines.some(
 						(line) =>
 							line.level === "Info" &&
-							line.message === "Dependency cache: saved the store under deps-store-linux-x64-pnpm@12.10.1-new",
+							line.message ===
+								"Dependency cache: the store is cached under deps-store-linux-x64-pnpm@12.10.1-new, written now or already present",
 					),
 				);
 			}),

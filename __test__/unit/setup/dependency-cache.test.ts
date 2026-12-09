@@ -3,12 +3,15 @@ import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
 import { ActionCache, ActionCacheError } from "@effected/github-actions";
 import type { Context, Scope } from "effect";
-import { Effect, FileSystem, Layer, Option } from "effect";
+import { Deferred, Duration, Effect, Fiber, FileSystem, Layer, Option } from "effect";
+import { TestClock } from "effect/testing";
 import { PlanCache } from "../../../src/contract/setup.js";
 import type { CacheRequest } from "../../../src/setup/dependency-cache.js";
 import {
 	DependencyCache,
 	DependencyCacheState,
+	RESTORE_DEADLINE,
+	SAVE_DEADLINE,
 	lockfileNames,
 	storeDirectory,
 	storeEnvironment,
@@ -354,35 +357,50 @@ describe("DependencyCache restore over the Actions cache", () => {
 		}),
 	);
 
-	it.live("a backend failure is a problem and a miss, and the state stays so a save can still be tried", () =>
-		Effect.gen(function* () {
-			const cache = recordingCache({
-				restore: () => Effect.fail(new ActionCacheError({ reason: "refused", status: 503, detail: "secret-body" })),
-			});
-			const restored = yield* Effect.gen(function* () {
-				const workspace = yield* workspaceWith({});
-				return yield* withCache(cache, (service) => service.restore(request(workspace, both)));
-			}).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
-			assert.strictEqual(restored.outcome, "miss");
-			assert.deepStrictEqual(restored.problem, Option.some({ operation: "restore", reason: "refused", status: 503 }));
-			assert.isTrue(Option.isSome(restored.state));
-			// The problem is a closed set: nothing the backend said is in it.
-			assert.notInclude(JSON.stringify(restored.problem), "secret-body");
-		}),
-	);
+	// A restore that did not complete may have left a store half extracted (`archiveFailed`), and the install then
+	// runs on top of it: `post` must not save that under a key that can never be replaced. So no failure of any
+	// kind leaves state, even though this plan has a `write` namespace and a clean miss would.
+	for (const [reason, status] of [
+		["archiveFailed", undefined],
+		["unreachable", undefined],
+		["refused", 503],
+		["transferFailed", undefined],
+		["misconfigured", undefined],
+	] as const) {
+		it.live(`a restore that fails as ${reason} is a problem and a miss, and keeps no state`, () =>
+			Effect.gen(function* () {
+				const cache = recordingCache({
+					restore: () =>
+						Effect.fail(
+							new ActionCacheError({ reason, ...(status === undefined ? {} : { status }), detail: "secret-body" }),
+						),
+				});
+				const restored = yield* Effect.gen(function* () {
+					const workspace = yield* workspaceWith({});
+					return yield* withCache(cache, (service) => service.restore(request(workspace, both)));
+				}).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+				assert.strictEqual(restored.outcome, "miss");
+				assert.deepStrictEqual(
+					restored.problem,
+					Option.some({ operation: "restore", reason, ...(status === undefined ? {} : { status }) }),
+				);
+				assert.isTrue(Option.isNone(restored.state));
+				// The problem is a closed set: nothing the backend said is in it.
+				assert.notInclude(JSON.stringify(restored.problem), "secret-body");
+			}),
+		);
+	}
 
-	it.live("a backend that is not reachable from here keeps no state: a save would fail the same way", () =>
+	it.live("the control: a clean miss and a clean hit keep their state", () =>
 		Effect.gen(function* () {
-			const cache = recordingCache({
-				restore: () => Effect.fail(new ActionCacheError({ reason: "misconfigured", detail: "ACTIONS_RESULTS_URL" })),
-			});
-			const restored = yield* Effect.gen(function* () {
-				const workspace = yield* workspaceWith({});
-				return yield* withCache(cache, (service) => service.restore(request(workspace, both)));
-			}).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
-			assert.strictEqual(restored.outcome, "miss");
-			assert.deepStrictEqual(restored.problem, Option.some({ operation: "restore", reason: "misconfigured" }));
-			assert.isTrue(Option.isNone(restored.state));
+			for (const answer of [Option.none<string>(), Option.some("main-store-linux-x64-pnpm@12.10.1-older")]) {
+				const cache = recordingCache({ restore: () => Effect.succeed(answer) });
+				const restored = yield* Effect.gen(function* () {
+					const workspace = yield* workspaceWith({});
+					return yield* withCache(cache, (service) => service.restore(request(workspace, both)));
+				}).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+				assert.isTrue(Option.isSome(restored.state));
+			}
 		}),
 	);
 
@@ -512,5 +530,88 @@ describe("DependencyCache.makeTest", () => {
 			);
 			assert.deepStrictEqual(stubbed, { _tag: "Skipped", reason: "emptyStore" });
 		}).pipe(Effect.provide(DependencyCache.layerTest())),
+	);
+});
+
+describe("DependencyCache deadlines (on the test clock)", () => {
+	it.effect("the deadlines are ten minutes each", () =>
+		Effect.sync(() => {
+			assert.isTrue(Duration.equals(RESTORE_DEADLINE, Duration.minutes(10)));
+			assert.isTrue(Duration.equals(SAVE_DEADLINE, Duration.minutes(10)));
+		}),
+	);
+
+	it.effect(
+		"a restore the service never answers is abandoned at ten minutes: a miss, a timeout problem, no state",
+		() =>
+			Effect.scoped(
+				Effect.gen(function* () {
+					const entered = yield* Deferred.make<void>();
+					const interrupted = yield* Deferred.make<void>();
+					const cache = recordingCache({
+						restore: () =>
+							Deferred.succeed(entered, undefined).pipe(
+								Effect.andThen(Effect.never),
+								Effect.onInterrupt(() => Deferred.succeed(interrupted, undefined)),
+							),
+					});
+					const workspace = yield* workspaceWith({});
+					const fiber = yield* Effect.forkChild(
+						withCache(cache, (service) => service.restore(request(workspace, both))),
+					);
+					yield* Deferred.await(entered);
+					yield* TestClock.adjust(Duration.minutes(10).pipe(Duration.subtract(Duration.millis(1))));
+					assert.isUndefined(fiber.pollUnsafe(), "the restore was abandoned before its deadline");
+					yield* TestClock.adjust(Duration.millis(1));
+					const restored = yield* Fiber.join(fiber);
+					assert.strictEqual(restored.outcome, "miss");
+					assert.deepStrictEqual(restored.problem, Option.some({ operation: "restore", reason: "timeout" }));
+					assert.isTrue(Option.isNone(restored.state));
+					assert.isTrue(Option.isNone(restored.matched));
+					// The work was interrupted, not left running behind the answer.
+					yield* Deferred.await(interrupted);
+				}),
+			).pipe(Effect.provide(NodeServices.layer)),
+	);
+
+	it.effect("a save the service never answers is abandoned at ten minutes: a failed save with a timeout problem", () =>
+		Effect.scoped(
+			Effect.gen(function* () {
+				const entered = yield* Deferred.make<void>();
+				const cache = recordingCache({
+					save: () => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never)),
+				});
+				const fs = yield* FileSystem.FileSystem;
+				const store = yield* fs.makeTempDirectoryScoped({ prefix: "silk-cache-store-" });
+				yield* fs.writeFileString(`${store}/file`, "x");
+				const state = new DependencyCacheState({
+					paths: [store],
+					key: "main-store-linux-x64-pnpm@12.10.1-g",
+					restoredKey: Option.none(),
+					installed: true,
+				});
+				const fiber = yield* Effect.forkChild(withCache(cache, (service) => service.save(state)));
+				yield* Deferred.await(entered);
+				yield* TestClock.adjust(Duration.minutes(10).pipe(Duration.subtract(Duration.millis(1))));
+				assert.isUndefined(fiber.pollUnsafe(), "the save was abandoned before its deadline");
+				yield* TestClock.adjust(Duration.millis(1));
+				assert.deepStrictEqual(yield* Fiber.join(fiber), {
+					_tag: "Failed",
+					problem: { operation: "save", reason: "timeout" },
+				});
+			}),
+		).pipe(Effect.provide(NodeServices.layer)),
+	);
+
+	it.effect("the control: a restore and a save that answer in time are not touched by the deadline", () =>
+		Effect.scoped(
+			Effect.gen(function* () {
+				const cache = recordingCache({ restore: () => Effect.succeed(Option.none()) });
+				const workspace = yield* workspaceWith({});
+				const restored = yield* withCache(cache, (service) => service.restore(request(workspace, both)));
+				assert.isTrue(Option.isNone(restored.problem));
+				assert.isTrue(Option.isSome(restored.state));
+			}),
+		).pipe(Effect.provide(NodeServices.layer)),
 	);
 });

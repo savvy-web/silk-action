@@ -563,6 +563,28 @@ describe("runSetup", () => {
 				}),
 			);
 
+			it.live(
+				"a restore abandoned at its deadline is one warning that says so, a miss and no state, and the install still runs",
+				() =>
+					Effect.gen(function* () {
+						const { exit, lines, saved, written } = yield* run(() =>
+							answer("miss", { state: false, problem: Option.some({ operation: "restore", reason: "timeout" }) }),
+						);
+						assert.isTrue(Exit.isSuccess(exit));
+						if (!Exit.isSuccess(exit)) return;
+						assert.strictEqual(exit.value.report.install?.cache, "miss");
+						assert.deepStrictEqual(
+							lines.filter((line) => line.level === "Warn").map((line) => line.message),
+							[
+								"Dependency cache: the restore timed out after 10 minutes and was abandoned. The install runs without it.",
+							],
+						);
+						// No state: `post` has nothing to save, so it cannot save what the interrupted restore left.
+						assert.deepStrictEqual(saved, []);
+						assert.strictEqual(written.installed, "wrote");
+					}),
+			);
+
 			it.live("state that cannot be saved is a warning, never a failure, and the install still runs", () =>
 				Effect.gen(function* () {
 					const { exit, lines, written } = yield* run(() => answer("miss"), { stateFails: true });

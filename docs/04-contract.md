@@ -149,8 +149,8 @@ It first reads `RUNNER_ARCH`, with the `RUNNER_OS` it already read, and settles 
 | A `bun` package manager and no `bun` runtime at the same version (the decoder refuses such a plan, so this is an invariant of the action) | `setup: failure` | as above | fails with a message that names the version it needed |
 | The installed package manager does not report the version asked for (the same cases as a runtime's check, with the manager's output shape: one line, an exact version and nothing else) | `setup: failure` | as above | fails with a message that says which |
 | The install command exits non-zero, is ended by a signal, or cannot be started (a workspace that is not there) | `setup: failure` | `setup` lists every runtime and the package manager, which finished first, and no `install` | fails with a message that holds the command (for example `pnpm install --frozen-lockfile`) and its exit code, or the signal, never the install's output. In `frozen` mode a missing or out-of-date lockfile is the manager's refusal, and its exit code is the failure |
-| The cache cannot be restored (no cache service is reachable, the store's key cannot be worked out, or the service answers badly) | none: the run goes on | `setup.install.cache` is `miss` | one warning on the log: `Dependency cache: could not restore the store`, the reason and, when the service gave one, its HTTP status. The install runs from an empty store |
-| The cache cannot be saved (in `post`) | none: `post` never fails the job | the result is already published | one warning on the log, and the next run does not find the store |
+| The cache cannot be restored (no cache service is reachable, the store's key cannot be worked out, the service answers badly, or the restore takes more than ten minutes) | none: the run goes on | `setup.install.cache` is `miss` | one warning on the log: `Dependency cache: could not restore the store`, the reason and, when the service gave one, its HTTP status, or a line saying the restore timed out. The install runs on whatever the store directory holds. Nothing is saved from that run |
+| The cache cannot be saved (in `post`) | none: `post` never fails the job | the result is already published | one warning on the log (a save that takes more than ten minutes is abandoned with one that says it timed out), and the next run does not find the store |
 
 A setup failure is the checkout's: the result is published before the job fails, and `run-finished` is sent. A message is fixed text and the names and versions the plan gave. A host failure also carries the runner's own `RUNNER_OS` or `RUNNER_ARCH` text, or the name of the variable it could not read. A message never carries a download body, a URL, an installer's own detail or a command's output. After a successful setup the action publishes an interim result, as after every phase that is not the last.
 
@@ -240,13 +240,15 @@ When `HOME` is not set, the store cannot be placed. The action logs one warning,
 
 ### What identifies a store
 
-A store is identified by the namespace, the operating system, the CPU architecture and the package manager's name and version. No lockfile and no branch identify one. A store only gains what the installs need: a newer lockfile adds packages and never takes the old ones away. So the newest store of an identity is the best place to start, and it is saved again once it has grown. A new package manager version is a new store. A store that grew stale is replaced by the next save, because a restore takes the newest one.
+A store is identified by the namespace, the operating system, the CPU architecture and the package manager's name and version. No lockfile and no branch identify one. A store only gains what the installs need: a newer lockfile adds packages and never takes the old ones away. So the newest store of an identity is the best place to start, and it is saved again once it has grown. A new package manager version is a new store, and so a new start.
+
+The cost of that design is plain. Within one package manager version nothing is pruned: the newest store holds everything the older ones held, so it never sheds a package it no longer needs. Every lockfile change adds one more entry under the namespace, and this action deletes none of them. The repository's cache budget (10 GB for GitHub Actions) and its eviction of the least recently used entries do the pruning.
 
 The key is `<namespace>-store-<platform>-<arch>-<manager>@<version>-<generation>`, for example `deps-store-linux-x64-pnpm@12.10.1-8d3d8993e3226943`. A pre-release version is written with `_` for its `-`, so the store of `12.10.1` is never found by the key of `12.10.1-beta.1`.
 
 The generation is there because of the cache service, not because of the store. The service cannot overwrite an entry, so a store that grew needs a new entry to be saved into. The generation is the first 16 hex characters of the hash of the manager's lockfile in the workspace (`pnpm-lock.yaml`, `package-lock.json` or `npm-shrinkwrap.json`, `bun.lock` or `bun.lockb`), the same hash `hashFiles` computes in a workflow, or `nolock` when there is none. A service that can overwrite would drop it. A plan with no lockfile therefore saves once and never again after an exact hit, which is accepted.
 
-A restore asks for the exact key first, then for the newest entry of each namespace in turn: the `write` namespace, then the `read` namespaces in order, each once. `exact` means the exact key was found. `partial` means another store of the identity was restored. `miss` means nothing was found, and the install starts from an empty store.
+A restore asks for the exact key first, then for the newest entry of each namespace in turn: the `write` namespace, then the `read` namespaces in order, each once. `exact` means the exact key was found. `partial` means another store of the identity was restored. `miss` means nothing was restored. The install then starts from whatever the store directory already holds, which on a fresh runner is nothing.
 
 ### When it is saved
 
@@ -257,11 +259,15 @@ The restore happens in the setup phase, before the install. The save happens in 
 - the restore was not an exact hit, because an exact hit has nothing to add;
 - the store directory is not empty.
 
-A skipped save logs why. A plan with no `write` namespace records nothing for `post` to save and logs only at debug level.
+A skipped save logs why. A save that went through logs that the store is cached under its key, and does not say whether it was written now or already existed: the service refuses a key it already holds, and the kit answers that as success. A plan with no `write` namespace records nothing for `post` to save and logs only at debug level.
 
 ### A cache failure never fails the run
 
-The cache is an optimisation. A restore that fails is logged as one warning and counts as a miss, and the install runs. A save that fails is logged as one warning and the job's verdict is unchanged. The warning carries a reason (`misconfigured`, `unreachable`, `refused`, `archiveFailed`, `transferFailed`, or `lockfile` when the lockfile could not be read) and the HTTP status when the service gave one. It carries nothing else the service said.
+The cache is an optimisation. A restore that fails is logged as one warning and counts as a miss, and the install runs. A save that fails is logged as one warning and the job's verdict is unchanged. The warning carries a reason (`misconfigured`, `unreachable`, `refused`, `archiveFailed`, `transferFailed`, `timeout`, or `lockfile` when the lockfile could not be read) and the HTTP status when the service gave one. It carries nothing else the service said.
+
+A restore that did not complete saves nothing later. Whatever the reason, it leaves no state for `post`, because an extraction cut off partway can leave a half-restored store, and the entry saved from it could never be replaced. The install runs on top of what is there, and the manager checks what it reads from its own store.
+
+A restore and a save are each abandoned after ten minutes. The kit sets no timeout of its own on a request and retries a transport fault, so without a limit a service that accepts a connection and never answers could hold the job past its own `timeout-minutes`, and the job would be cancelled. When the limit is reached the work is interrupted (a `tar` still running is sent `SIGTERM` and, 5 seconds later, `SIGKILL`) and one warning says the restore or the save timed out. A restore that times out counts as a miss and the install runs. A save that times out leaves the job's verdict unchanged.
 
 The cache service is reachable only from a `uses:` step. Under a `run:` step, or with a runner that has no service, the reason is `misconfigured` and the warning says so. A transport failure is retried by the kit before it is given up on, which can take tens of seconds a call.
 
