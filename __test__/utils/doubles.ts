@@ -15,6 +15,8 @@
 import { ActionOutputs, ActionState } from "@effected/github-actions";
 import { Effect, Layer, Logger, Option, References, Schema } from "effect";
 import { PlanSource, PlanSourceError } from "../../src/bot/plan-source.js";
+import { Reporter } from "../../src/bot/reporter.js";
+import type { PlanEvent } from "../../src/contract/event.js";
 import type { Plan } from "../../src/contract/plan.js";
 
 /**
@@ -118,4 +120,19 @@ export const actionOutputsTestLayer = (recording: ActionOutputsRecording): Layer
 export const planSourceLayer = (answer: Plan | PlanSourceError): Layer.Layer<PlanSource> =>
 	Layer.succeed(PlanSource, {
 		resolve: answer instanceof PlanSourceError ? Effect.fail(answer) : Effect.succeed(answer),
+	});
+
+/**
+ * A `Reporter` that pushes every event it is asked to emit into `events`.
+ *
+ * @remarks
+ * Pushes inside the effect, so a reporter that is provided but never asked to
+ * emit leaves no trace.
+ */
+export const reporterRecordingLayer = (events: Array<PlanEvent>): Layer.Layer<Reporter> =>
+	Layer.succeed(Reporter, {
+		emit: (event) =>
+			Effect.sync(() => {
+				events.push(event);
+			}),
 	});

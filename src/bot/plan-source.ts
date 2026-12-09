@@ -10,10 +10,11 @@
 
 import { OidcTokenIssuer } from "@effected/github-actions";
 import { Context, Data, Effect, Layer, Predicate, Schedule } from "effect";
-import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+import { HttpClient, HttpClientRequest } from "effect/http";
 import { PLAN_VERSION, PlanIdentity } from "../contract/identity.js";
 import type { Plan } from "../contract/plan.js";
 import { decodePlan } from "../contract/plan.js";
+import { isTransientStatus, planRoute, sendWithToken } from "./request.js";
 
 /**
  * Raised when a plan cannot be resolved.
@@ -134,9 +135,6 @@ export class PlanSource extends Context.Service<PlanSource, PlanSourceShape>()("
 	}
 }
 
-/** The plan ids a URL parser would read as navigation rather than as a name. */
-const DOT_SEGMENTS: ReadonlySet<string> = new Set([".", ".."]);
-
 /** How long the whole resolve may take: every attempt and every wait. */
 const RESOLVE_TIMEOUT = "30 seconds";
 
@@ -156,9 +154,6 @@ const refusal = (status: number): PlanSourceError => {
 			return new PlanSourceError({ reason: "refused", detail: String(status) });
 	}
 };
-
-/** A 429 or a 5xx: the bot may answer differently a moment later. */
-const isTransientStatus = (status: number): boolean => status === 429 || status >= 500;
 
 /** A failure worth another attempt: no answer at all, or a transient status. */
 const isTransient = (error: PlanSourceError): boolean =>
@@ -191,34 +186,28 @@ const resolveRemote = (
 	client: HttpClient.HttpClient,
 	options: { readonly apiUrl: string; readonly planId: string },
 ): Effect.Effect<Plan, PlanSourceError> => {
-	// `encodeURIComponent` leaves dots alone and a URL parser resolves a `.` or
-	// `..` segment, so either would request a route nobody asked for. The bot
-	// cannot have such a plan: refuse before a token is minted or a request sent.
-	if (DOT_SEGMENTS.has(options.planId)) {
+	const url = planRoute(options.apiUrl, options.planId);
+	// A plan id the bot cannot have: refuse before a token is minted or a
+	// request sent.
+	if (url === undefined) {
 		return Effect.fail(new PlanSourceError({ reason: "not-found" }));
 	}
-	const url = `${options.apiUrl}/plans/${encodeURIComponent(options.planId)}`;
 
 	const attempt = Effect.gen(function* () {
-		const token = yield* issuer
-			.token(options.apiUrl)
-			.pipe(Effect.mapError((error) => new PlanSourceError({ reason: "oidc", detail: error.reason })));
-
-		const response = yield* client
-			.execute(
-				HttpClientRequest.get(url).pipe(
-					HttpClientRequest.setHeaders({ accept: "application/json", "silk-plan-version": PLAN_VERSION }),
-					HttpClientRequest.bearerToken(token),
-				),
-			)
-			.pipe(
-				// A redirect is a refusal, never a second request: the runtime's client
-				// is fetch, which follows one by default, and the token would go with
-				// it to a host this action was not pointed at. `manual` hands the 3xx
-				// back as it is, so it falls into the refused branch below.
-				Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
-				Effect.mapError(() => new PlanSourceError({ reason: "transport" })),
-			);
+		const response = yield* sendWithToken(
+			issuer,
+			client,
+			options.apiUrl,
+			HttpClientRequest.get(url).pipe(
+				HttpClientRequest.setHeaders({ accept: "application/json", "silk-plan-version": PLAN_VERSION }),
+			),
+		).pipe(
+			Effect.mapError((error) =>
+				error.detail === undefined
+					? new PlanSourceError({ reason: error.reason })
+					: new PlanSourceError({ reason: error.reason, detail: error.detail }),
+			),
+		);
 		if (response.status < 200 || response.status >= 300) {
 			return yield* refusal(response.status);
 		}

@@ -1,11 +1,12 @@
 import { assert, describe, it } from "@effect/vitest";
 import { OidcTokenError, OidcTokenIssuer } from "@effected/github-actions";
-import { Context, Effect, Fiber, Layer, Redacted } from "effect";
-import { FetchHttpClient, HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
+import { Effect, Fiber, Layer } from "effect";
 import { TestClock } from "effect/testing";
 import { PlanSource, PlanSourceError } from "../../../src/bot/plan-source.js";
 import { PlanIdentity } from "../../../src/contract/identity.js";
 import { Plan, decodePlan } from "../../../src/contract/plan.js";
+import type { Answer, SentRequest } from "../../utils/bot.js";
+import { ISSUED, fakeBot, okJson, recordingIssuer, status } from "../../utils/bot.js";
 import { planSourceLayer } from "../../utils/doubles.js";
 
 /**
@@ -16,7 +17,6 @@ import { planSourceLayer } from "../../utils/doubles.js";
  */
 
 const API_URL = "https://bot.example/api";
-const ISSUED = "oidc-jwt-secret-value";
 
 const planJson = (fields: Record<string, unknown> = {}): Record<string, unknown> => ({
 	$schema: PlanIdentity.$id,
@@ -25,78 +25,7 @@ const planJson = (fields: Record<string, unknown> = {}): Record<string, unknown>
 	...fields,
 });
 
-/** What the fake bot answers with, in order. */
-type Answer =
-	| { readonly kind: "json"; readonly status: number; readonly body: unknown }
-	| { readonly kind: "text"; readonly status: number; readonly body: string }
-	| { readonly kind: "transport" }
-	| { readonly kind: "never" };
-
-const ok = (body: unknown = planJson()): Answer => ({ kind: "json", status: 200, body });
-const status = (code: number, body = ""): Answer => ({ kind: "text", status: code, body });
-
-interface SentRequest {
-	readonly url: string;
-	readonly headers: Readonly<Record<string, string>>;
-	/** The `redirect` mode the fetch client would have been given for this request. */
-	readonly redirect: string | undefined;
-}
-
-/** A fake HttpClient answering from a queue and recording each request. */
-const fakeBot = (answers: ReadonlyArray<Answer>, sent: Array<SentRequest>): Layer.Layer<HttpClient.HttpClient> => {
-	const queue = [...answers];
-	return Layer.succeed(
-		HttpClient.HttpClient,
-		HttpClient.make((request, url, _signal, fiber) => {
-			sent.push({
-				url: url.toString(),
-				headers: { ...request.headers },
-				redirect: Context.getOrUndefined(fiber.context, FetchHttpClient.RequestInit)?.redirect,
-			});
-			const answer = queue.shift();
-			if (answer === undefined) {
-				return Effect.die(new Error("fake bot: no answer queued"));
-			}
-			switch (answer.kind) {
-				case "never":
-					return Effect.never;
-				case "transport":
-					return Effect.fail(
-						new HttpClientError.HttpClientError({
-							reason: new HttpClientError.TransportError({
-								request,
-								cause: new Error(`connect ECONNREFUSED while sending Bearer ${ISSUED}`),
-							}),
-						}),
-					);
-				case "text":
-					return Effect.succeed(
-						HttpClientResponse.fromWeb(request, new Response(answer.body, { status: answer.status })),
-					);
-				case "json":
-					return Effect.succeed(
-						HttpClientResponse.fromWeb(
-							request,
-							new Response(JSON.stringify(answer.body), {
-								status: answer.status,
-								headers: { "content-type": "application/json" },
-							}),
-						),
-					);
-			}
-		}),
-	);
-};
-
-/** An issuer that mints a token, recording the audience of each call. */
-const recordingIssuer = (audiences: Array<string | undefined>): Layer.Layer<OidcTokenIssuer> =>
-	OidcTokenIssuer.layerTest({
-		token: (audience) =>
-			Effect.sync(() => {
-				audiences.push(audience);
-				return Redacted.make(ISSUED);
-			}),
-	});
+const ok = (body: unknown = planJson()): Answer => okJson(body);
 
 /**
  * Resolves a plan from the remote layer over a fake bot, and hands back the
