@@ -175,6 +175,7 @@ How the action treats the answers:
 - **Retries.** A transport failure, a `429` and any `5xx` are retried. For the plan request that is three attempts, one second then two seconds apart, inside a 30 second limit for the whole request. For an event it is three attempts, one second apart, inside 10 seconds.
 - **A plan answer** must be JSON that decodes strictly as a plan, with a `$schema` equal to the plan document the action was built with, and an `id` equal to the id requested. A `$schema` naming any other document is treated like a `409`: the job fails with a message to update the action.
 - **A refused plan request fails the job.** A failed event never does: the action logs one warning with the status (or `oidc`, `timeout`, `transport`) and goes on. The outputs and the job summary carry the same data, and the conclusion reaches the bot through `workflow_run`.
+- **A bot that stops answering** costs a bounded amount of time. When an event ends with no answer after its full budget (`timeout`, or `transport` from the request itself), the action logs one warning saying events are not reaching the bot. After that, each `operation-started` and `operation-finished` event gets one attempt inside 2 seconds, and a failure is logged at `Info`. The first event the bot accepts ends this. Any answer, including a refusal or a `5xx` after three attempts, does not start it. `run-finished` always gets the full three attempts inside 10 seconds.
 
 What the bot must check, since the contract depends on it:
 

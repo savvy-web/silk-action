@@ -6,6 +6,7 @@ import { Reporter } from "../../../src/bot/reporter.js";
 import type { PlanEvent } from "../../../src/contract/event.js";
 import { EventEnvelope } from "../../../src/contract/event.js";
 import { EventIdentity } from "../../../src/contract/identity.js";
+import { emptyResult } from "../../../src/contract/result.js";
 import type { Answer, SentRequest } from "../../utils/bot.js";
 import { ISSUED, fakeBot, recordingIssuer, status } from "../../utils/bot.js";
 import type { LogLine } from "../../utils/doubles.js";
@@ -31,7 +32,12 @@ const finished: PlanEvent = {
 	durationMs: 48210,
 };
 
+const runFinished: PlanEvent = { type: "run-finished", result: emptyResult };
+
 const noContent = (): Answer => status(204);
+
+/** What the warning that trips the breaker adds after the event's own reason. */
+const DEGRADED = ". Events are not reaching the bot. Further operation events will be tried once each.";
 
 /** The envelope a request carried, decoded through the contract's own schema. */
 const envelopeOf = (request: SentRequest | undefined) =>
@@ -236,7 +242,7 @@ describe("Reporter.layerRemote", () => {
 			assert.strictEqual(exits[0]?._tag, "Success");
 			assert.strictEqual(sent.length, 3);
 			const warning = warningOf(lines);
-			assert.strictEqual(warning, "Event not delivered [operation-started #0]: transport");
+			assert.strictEqual(warning, `Event not delivered [operation-started #0]: transport${DEGRADED}`);
 			assert.notInclude(warning, ISSUED);
 		}),
 	);
@@ -271,7 +277,7 @@ describe("Reporter.layerRemote", () => {
 			assert.isUndefined(fiber.pollUnsafe());
 			yield* TestClock.adjust("1 second");
 			assert.strictEqual((yield* Fiber.join(fiber))._tag, "Success");
-			assert.strictEqual(warningOf(harness.lines), "Event not delivered [operation-started #0]: timeout");
+			assert.strictEqual(warningOf(harness.lines), `Event not delivered [operation-started #0]: timeout${DEGRADED}`);
 		}),
 	);
 
@@ -286,7 +292,7 @@ describe("Reporter.layerRemote", () => {
 			yield* TestClock.adjust("1 second");
 			yield* Fiber.join(fiber);
 			assert.strictEqual(harness.sent.length, 3);
-			assert.strictEqual(warningOf(harness.lines), "Event not delivered [operation-started #0]: timeout");
+			assert.strictEqual(warningOf(harness.lines), `Event not delivered [operation-started #0]: timeout${DEGRADED}`);
 		}),
 	);
 
@@ -329,6 +335,154 @@ describe("Reporter.layerRemote", () => {
 			}),
 		);
 	}
+});
+
+describe("Reporter.layerRemote: the breaker", () => {
+	/** Emits these events in order from a fresh remote layer, forked, so a test can step the clock. */
+	const forkEmits = (events: ReadonlyArray<PlanEvent>, answers: ReadonlyArray<Answer>) =>
+		Effect.gen(function* () {
+			const harness = remoteHarness(answers);
+			const fiber = yield* Effect.gen(function* () {
+				const reporter = yield* Reporter;
+				for (const event of events) {
+					yield* reporter.emit(event);
+				}
+			}).pipe(Effect.provide(harness.layer), Effect.forkChild);
+			return { fiber, ...harness };
+		});
+
+	const levels = (lines: ReadonlyArray<LogLine>) => lines.map((line) => line.level);
+
+	it.effect("breaker: three events to a hung bot cost 10 + 2 + 2 seconds and warn once", () =>
+		Effect.gen(function* () {
+			const { fiber, sent, lines } = yield* forkEmits(
+				[started("a"), finished, started("b")],
+				[{ kind: "never" }, { kind: "never" }, { kind: "never" }],
+			);
+			yield* TestClock.adjust("9999 millis");
+			assert.strictEqual(sent.length, 1);
+			yield* TestClock.adjust("1 millis");
+			assert.strictEqual(sent.length, 2);
+			yield* TestClock.adjust("1999 millis");
+			assert.strictEqual(sent.length, 2);
+			yield* TestClock.adjust("1 millis");
+			assert.strictEqual(sent.length, 3);
+			yield* TestClock.adjust("1999 millis");
+			assert.isUndefined(fiber.pollUnsafe());
+			yield* TestClock.adjust("1 millis");
+			yield* Fiber.join(fiber);
+			assert.deepStrictEqual(levels(lines), ["Warn", "Info", "Info"]);
+			assert.deepStrictEqual(
+				lines.map((line) => line.message),
+				[
+					`Event not delivered [operation-started #0]: timeout${DEGRADED}`,
+					"Event not delivered [operation-finished #1]: timeout",
+					"Event not delivered [operation-started #2]: timeout",
+				],
+			);
+		}),
+	);
+
+	it.effect("breaker: while degraded an operation event gets one attempt, even on a transient status", () =>
+		Effect.gen(function* () {
+			const { fiber, sent, lines } = yield* forkEmits(
+				[started("a"), started("b")],
+				[{ kind: "transport" }, { kind: "transport" }, { kind: "transport" }, status(503), noContent()],
+			);
+			yield* TestClock.adjust("30 seconds");
+			yield* Fiber.join(fiber);
+			assert.strictEqual(sent.length, 4);
+			assert.deepStrictEqual(levels(lines), ["Warn", "Info"]);
+			assert.strictEqual(lines[1]?.message, "Event not delivered [operation-started #1]: 503");
+		}),
+	);
+
+	it.effect("breaker: a delivered event clears it, so the next failure has the full budget and warns again", () =>
+		Effect.gen(function* () {
+			const { fiber, sent, lines } = yield* forkEmits(
+				[started("a"), started("b"), started("c")],
+				[{ kind: "never" }, noContent(), { kind: "transport" }, { kind: "transport" }, { kind: "transport" }],
+			);
+			yield* TestClock.adjust("30 seconds");
+			yield* Fiber.join(fiber);
+			assert.strictEqual(sent.length, 5);
+			assert.deepStrictEqual(
+				lines.map((line) => `${line.level} ${line.message}`),
+				[
+					`Warn Event not delivered [operation-started #0]: timeout${DEGRADED}`,
+					`Warn Event not delivered [operation-started #2]: transport${DEGRADED}`,
+				],
+			);
+		}),
+	);
+
+	it.effect("breaker: run-finished keeps three attempts and the 10-second budget while degraded", () =>
+		Effect.gen(function* () {
+			const { fiber, sent, lines } = yield* forkEmits(
+				[started("a"), runFinished],
+				[{ kind: "never" }, status(503), status(503), { kind: "never" }],
+			);
+			yield* TestClock.adjust("10 seconds");
+			assert.strictEqual(sent.length, 2);
+			yield* TestClock.adjust("2 seconds");
+			assert.strictEqual(sent.length, 4);
+			yield* TestClock.adjust("7999 millis");
+			assert.isUndefined(fiber.pollUnsafe());
+			yield* TestClock.adjust("1 millis");
+			yield* Fiber.join(fiber);
+			assert.deepStrictEqual(
+				lines.map((line) => `${line.level} ${line.message}`),
+				[
+					`Warn Event not delivered [operation-started #0]: timeout${DEGRADED}`,
+					"Info Event not delivered [run-finished #1]: timeout",
+				],
+			);
+		}),
+	);
+
+	it.effect("breaker: an answer from the bot does not trip it, a refusal or a 5xx after three attempts alike", () =>
+		Effect.gen(function* () {
+			const { fiber, sent, lines } = yield* forkEmits(
+				[started("a"), started("b"), started("c")],
+				[status(500), status(500), status(500), status(403), { kind: "never" }],
+			);
+			// Two seconds of retry waits for "a", then "c" still has its full budget.
+			yield* TestClock.adjust("11999 millis");
+			assert.isUndefined(fiber.pollUnsafe());
+			yield* TestClock.adjust("1 millis");
+			yield* Fiber.join(fiber);
+			assert.strictEqual(sent.length, 5);
+			assert.deepStrictEqual(
+				lines.map((line) => `${line.level} ${line.message}`),
+				[
+					"Warn Event not delivered [operation-started #0]: 500",
+					"Warn Event not delivered [operation-started #1]: 403",
+					`Warn Event not delivered [operation-started #2]: timeout${DEGRADED}`,
+				],
+			);
+		}),
+	);
+
+	it.effect("breaker: an event that never reached the network does not trip it", () =>
+		Effect.gen(function* () {
+			const { fiber, sent, lines } = yield* forkEmits(
+				[{ ...finished, durationMs: Number.NaN }, started("b")],
+				[{ kind: "never" }],
+			);
+			yield* TestClock.adjust("9999 millis");
+			assert.isUndefined(fiber.pollUnsafe());
+			yield* TestClock.adjust("1 millis");
+			yield* Fiber.join(fiber);
+			assert.strictEqual(sent.length, 1);
+			assert.deepStrictEqual(
+				lines.map((line) => `${line.level} ${line.message}`),
+				[
+					"Warn Event not delivered [operation-finished #0]: transport",
+					`Warn Event not delivered [operation-started #1]: timeout${DEGRADED}`,
+				],
+			);
+		}),
+	);
 });
 
 describe("reporterRecordingLayer", () => {
