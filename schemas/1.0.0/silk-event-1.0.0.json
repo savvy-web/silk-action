@@ -8,12 +8,20 @@
 			"properties": {
 				"name": {
 					"type": "string",
-					"enum": ["plan", "checkout", "setup", "operations"],
+					"enum": [
+						"plan",
+						"checkout",
+						"setup",
+						"operations"
+					],
 					"description": "The phase: plan, checkout, setup or operations."
 				},
 				"conclusion": {
 					"type": "string",
-					"enum": ["success", "failure"],
+					"enum": [
+						"success",
+						"failure"
+					],
 					"description": "Whether the phase succeeded."
 				},
 				"durationMs": {
@@ -21,7 +29,11 @@
 					"description": "Elapsed milliseconds the phase took, measured on a monotonic clock."
 				}
 			},
-			"required": ["name", "conclusion", "durationMs"],
+			"required": [
+				"name",
+				"conclusion",
+				"durationMs"
+			],
 			"additionalProperties": false,
 			"title": "Phase result",
 			"description": "The outcome of one phase of the run."
@@ -35,7 +47,12 @@
 				},
 				"conclusion": {
 					"type": "string",
-					"enum": ["success", "failure", "timed_out", "skipped"],
+					"enum": [
+						"success",
+						"failure",
+						"timed_out",
+						"skipped"
+					],
 					"description": "How an operation ended. skipped means it never started, for example after a failFast failure."
 				},
 				"exitCode": {
@@ -53,7 +70,11 @@
 					"description": "Elapsed milliseconds the operation took, measured on a monotonic clock."
 				}
 			},
-			"required": ["id", "conclusion", "durationMs"],
+			"required": [
+				"id",
+				"conclusion",
+				"durationMs"
+			],
 			"additionalProperties": false,
 			"title": "Operation result",
 			"description": "The outcome of one operation: ids, a conclusion, an exit code and a duration. Never its output."
@@ -63,7 +84,9 @@
 			"properties": {
 				"$schema": {
 					"type": "string",
-					"enum": ["https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-result-1.0.0.json"],
+					"enum": [
+						"https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-result-1.0.0.json"
+					],
 					"description": "URL of the JSON Schema document that validates this result."
 				},
 				"planId": {
@@ -72,7 +95,10 @@
 				},
 				"conclusion": {
 					"type": "string",
-					"enum": ["success", "failure"],
+					"enum": [
+						"success",
+						"failure"
+					],
 					"description": "success only when every phase and operation succeeded."
 				},
 				"phases": {
@@ -94,7 +120,10 @@
 							"description": "The commit the ref resolved to."
 						}
 					},
-					"required": ["ref", "sha"],
+					"required": [
+						"ref",
+						"sha"
+					],
 					"additionalProperties": false,
 					"description": "What was checked out.",
 					"allOf": [
@@ -114,7 +143,11 @@
 								"properties": {
 									"name": {
 										"type": "string",
-										"enum": ["node", "bun", "deno"],
+										"enum": [
+											"node",
+											"bun",
+											"deno"
+										],
 										"description": "A runtime to set up: node, bun or deno."
 									},
 									"version": {
@@ -123,7 +156,10 @@
 										"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
 									}
 								},
-								"required": ["name", "version"],
+								"required": [
+									"name",
+									"version"
+								],
 								"additionalProperties": false,
 								"description": "A runtime that was set up."
 							}
@@ -133,7 +169,11 @@
 							"properties": {
 								"name": {
 									"type": "string",
-									"enum": ["npm", "pnpm", "bun"],
+									"enum": [
+										"npm",
+										"pnpm",
+										"bun"
+									],
 									"description": "A package manager to set up: npm, pnpm or bun."
 								},
 								"version": {
@@ -147,12 +187,20 @@
 									"description": "A sha512 integrity in corepack's form: sha512. and 128 lower-case hex characters, the text after the + in a packageManager field.",
 									"allOf": [
 										{
-											"description": "The integrity the plan gave for the package manager, echoed as given. It says what was asked for, not that anything was checked against it. Absent when the plan named none."
+											"description": "The integrity the plan gave for the package manager, echoed as given. It says what was asked for. verified says whether anything was checked against it. Absent when the plan named none."
 										}
 									]
+								},
+								"verified": {
+									"type": "boolean",
+									"description": "True only when the plan gave an integrity and the package was checked against it: a fresh download that hashed to it, or a tool-cache entry whose record holds it. False when the plan gave none, and for bun, which is the runtime. The record is a note of what was verified when the entry was installed, not a re-hash, and anything that can write the runner's tool cache can forge it."
 								}
 							},
-							"required": ["name", "version"],
+							"required": [
+								"name",
+								"version",
+								"verified"
+							],
 							"additionalProperties": false,
 							"description": "The package manager that was set up.",
 							"allOf": [
@@ -166,7 +214,10 @@
 							"properties": {
 								"mode": {
 									"type": "string",
-									"enum": ["frozen", "update"],
+									"enum": [
+										"frozen",
+										"update"
+									],
 									"description": "How the install ran."
 								},
 								"ignoreScripts": {
@@ -175,11 +226,20 @@
 								},
 								"cache": {
 									"type": "string",
-									"enum": ["exact", "partial", "miss", "off"],
+									"enum": [
+										"exact",
+										"partial",
+										"miss",
+										"off"
+									],
 									"description": "How the cache served the install: exact, a partial restore from another namespace, a miss, or off when the plan named no cache."
 								}
 							},
-							"required": ["mode", "ignoreScripts", "cache"],
+							"required": [
+								"mode",
+								"ignoreScripts",
+								"cache"
+							],
 							"additionalProperties": false,
 							"description": "The dependency install that finished.",
 							"allOf": [
@@ -189,7 +249,9 @@
 							]
 						}
 					},
-					"required": ["runtimes"],
+					"required": [
+						"runtimes"
+					],
 					"additionalProperties": false,
 					"description": "What the setup phase finished: runtimes, a package manager and an install, by name and exact version. After a failed setup it holds what finished.",
 					"allOf": [
@@ -206,7 +268,13 @@
 					}
 				}
 			},
-			"required": ["$schema", "planId", "conclusion", "phases", "operations"],
+			"required": [
+				"$schema",
+				"planId",
+				"conclusion",
+				"phases",
+				"operations"
+			],
 			"additionalProperties": false,
 			"title": "Silk run result",
 			"description": "The result of a silk-action run: the phases and operations that ran, each with a conclusion, exit code and duration. It carries no command output.\nhttps://github.com/savvy-web/silk-action"
@@ -216,7 +284,9 @@
 			"properties": {
 				"$schema": {
 					"type": "string",
-					"enum": ["https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-event-1.0.0.json"],
+					"enum": [
+						"https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-event-1.0.0.json"
+					],
 					"description": "URL of the JSON Schema document that validates this event."
 				},
 				"planId": {
@@ -240,14 +310,19 @@
 							"properties": {
 								"type": {
 									"type": "string",
-									"enum": ["operation-started"]
+									"enum": [
+										"operation-started"
+									]
 								},
 								"operationId": {
 									"type": "string",
 									"description": "The operation id from the plan."
 								}
 							},
-							"required": ["type", "operationId"],
+							"required": [
+								"type",
+								"operationId"
+							],
 							"additionalProperties": false,
 							"description": "Posted before an operation's command is spawned."
 						},
@@ -256,7 +331,9 @@
 							"properties": {
 								"type": {
 									"type": "string",
-									"enum": ["operation-finished"]
+									"enum": [
+										"operation-finished"
+									]
 								},
 								"operationId": {
 									"type": "string",
@@ -264,7 +341,12 @@
 								},
 								"conclusion": {
 									"type": "string",
-									"enum": ["success", "failure", "timed_out", "skipped"],
+									"enum": [
+										"success",
+										"failure",
+										"timed_out",
+										"skipped"
+									],
 									"description": "How an operation ended. skipped means it never started, for example after a failFast failure."
 								},
 								"exitCode": {
@@ -282,7 +364,12 @@
 									"description": "Elapsed milliseconds the operation took, measured on a monotonic clock."
 								}
 							},
-							"required": ["type", "operationId", "conclusion", "durationMs"],
+							"required": [
+								"type",
+								"operationId",
+								"conclusion",
+								"durationMs"
+							],
 							"additionalProperties": false,
 							"description": "Posted when an operation ends, whatever the conclusion."
 						},
@@ -291,13 +378,18 @@
 							"properties": {
 								"type": {
 									"type": "string",
-									"enum": ["run-finished"]
+									"enum": [
+										"run-finished"
+									]
 								},
 								"result": {
 									"$ref": "#/$defs/RunResultEncoded"
 								}
 							},
-							"required": ["type", "result"],
+							"required": [
+								"type",
+								"result"
+							],
 							"additionalProperties": false,
 							"description": "Posted at the end of the run, carrying the run result."
 						}
@@ -305,7 +397,13 @@
 					"description": "What happened."
 				}
 			},
-			"required": ["$schema", "planId", "sequence", "at", "event"],
+			"required": [
+				"$schema",
+				"planId",
+				"sequence",
+				"at",
+				"event"
+			],
 			"additionalProperties": false,
 			"title": "Silk plan event",
 			"description": "An event the silk-action executor posts to the bot while a plan runs. It carries ids, conclusions, exit codes and durations, never command output.\nhttps://github.com/savvy-web/silk-action"

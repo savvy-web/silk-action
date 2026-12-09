@@ -60,9 +60,9 @@ export class PhaseResult extends Schema.Class<PhaseResult>("PhaseResult")(
 ) {}
 
 /**
- * What the setup phase did: names, exact versions, an integrity and closed
- * words only. Every string is a closed set or a pattern of the plan's own, so
- * no field can carry install output or any other free text.
+ * What the setup phase did: names, exact versions, an integrity, a verdict on it
+ * and closed words only. Every string is a closed set or a pattern of the plan's
+ * own, so no field can carry install output or any other free text.
  */
 const SetupResult = Schema.Struct({
 	runtimes: Schema.Array(
@@ -77,7 +77,11 @@ const SetupResult = Schema.Struct({
 			version: ExactVersion,
 			integrity: Schema.optionalKey(Integrity).annotateKey({
 				description:
-					"The integrity the plan gave for the package manager, echoed as given. It says what was asked for, not that anything was checked against it. Absent when the plan named none.",
+					"The integrity the plan gave for the package manager, echoed as given. It says what was asked for. verified says whether anything was checked against it. Absent when the plan named none.",
+			}),
+			verified: Schema.Boolean.annotate({
+				description:
+					"True only when the plan gave an integrity and the package was checked against it: a fresh download that hashed to it, or a tool-cache entry whose record holds it. False when the plan gave none, and for bun, which is the runtime. The record is a note of what was verified when the entry was installed, not a re-hash, and anything that can write the runner's tool cache can forge it.",
 			}),
 		}).annotate({ description: "The package manager that was set up." }),
 	).annotateKey({ description: "Absent when none was named or it did not finish." }),

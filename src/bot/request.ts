@@ -6,6 +6,18 @@
  * Shared by `PlanSource` and `Reporter` so the two cannot disagree on how a
  * token is minted, on the redirect refusal, or on what a failure may carry.
  *
+ * Whether a response status is worth another attempt is the kit's
+ * `OidcTokenError.isTransientStatus` (a 429 or a 5xx), used by both. The retry
+ * rules are in `docs/04-contract.md` under "Retries". Core's
+ * `HttpClient.retryTransient` (effect 4.2.1) is not used for them, because it
+ * differs where the contract is exact: its response statuses are fixed at 408,
+ * 429, 500, 502, 503 and 504, so a 408 is retried and a 501 is not; it waits at
+ * least a response's `Retry-After`, whatever the schedule says; and it counts
+ * retried responses and retried errors separately, so one request that mixes
+ * transport failures and 503s can make more than three attempts. A composition
+ * with `retryOn: "errors-only"` could match the status set and skip
+ * `Retry-After`, but it would not make `PlanSource` or `Reporter` simpler.
+ *
  * @module bot/request
  */
 
@@ -28,32 +40,13 @@ import { FetchHttpClient, HttpClientRequest } from "effect/http";
 export const OIDC_UNAVAILABLE = "unavailable" satisfies OidcTokenError["reason"];
 
 /**
- * A 429 or a 5xx: the bot may answer differently a moment later.
- *
- * @remarks
- * The retry rules are in `docs/04-contract.md` under "Retries". Core's
- * `HttpClient.retryTransient` (effect 4.2.1) is not used for them, because it
- * differs where the contract is exact:
- *
- * - Its response statuses are fixed at 408, 429, 500, 502, 503 and 504, so a
- *   408 is retried and a 501 is not.
- * - It waits at least a response's `Retry-After`, whatever the schedule says.
- * - It counts retried responses and retried errors separately, so one request
- *   that mixes transport failures and 503s can make more than three attempts.
- *
- * A composition with `retryOn: "errors-only"` could match the status set and
- * skip `Retry-After`, but it would not make `PlanSource` or `Reporter` simpler.
- */
-export const isTransientStatus = (status: number): boolean => status === 429 || status >= 500;
-
-/**
  * What a failed token request tells the caller, as `[detail, transient]`.
  *
  * @remarks
  * `transient` is the kit's own rule, `OidcTokenError.isTransient`: no answer, a
  * 429 or a 5xx are worth another attempt, and any other refusal (a 408
  * included) is permanent. It names the same statuses as the rule this action
- * applies to the bot's own responses ({@link isTransientStatus}). The
+ * applies to the bot's own responses (`OidcTokenError.isTransientStatus`). The
  * switch has no default over the kit's reason union, so a reason added or
  * renamed upstream fails to compile here instead of falling through a string
  * comparison. `detail` is the reason literal, with the status after `refused`:

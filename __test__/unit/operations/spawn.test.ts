@@ -118,7 +118,7 @@ describe("what a command and the install hand the spawner", () => {
 				const commands: Array<ChildProcess.Command> = [];
 				yield* recording(
 					installDependencies({
-						manager: { name: "pnpm", version: "1.0.0", binDir: Option.some(staged.binDir) },
+						manager: { name: "pnpm", version: "1.0.0", binDir: Option.some(staged.binDir), verified: false },
 						runtimes: [],
 						install: new SetupInstall({ mode: "frozen", ignoreScripts: false }),
 						workspace: `${root}/workspace`,

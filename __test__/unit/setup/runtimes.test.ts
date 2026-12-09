@@ -147,6 +147,7 @@ describe("installRuntime: the installer fails", () => {
 		"extractFailed",
 		"cacheFailed",
 		"integrityMismatch",
+		"integrityUnverifiable",
 		"layoutUnexpected",
 	] as const) {
 		it.live(

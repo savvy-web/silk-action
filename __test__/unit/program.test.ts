@@ -206,7 +206,7 @@ const resultPayload = (recording: ActionOutputsRecording, index = -1) => {
 		readonly checkout?: { readonly ref: string; readonly sha: string };
 		readonly setup?: {
 			readonly runtimes: ReadonlyArray<{ readonly name: string; readonly version: string }>;
-			readonly packageManager?: { readonly name: string; readonly version: string };
+			readonly packageManager?: { readonly name: string; readonly version: string; readonly verified: boolean };
 			readonly install?: { readonly mode: string; readonly ignoreScripts: boolean; readonly cache: string };
 		};
 		readonly operations: ReadonlyArray<{ readonly id: string; readonly conclusion: string }>;
@@ -935,7 +935,10 @@ describe("program", () => {
 								{ setup: SETUP_PNPM(integrity) },
 							),
 							installer: recordingInstaller([], () => node),
-							managerInstaller: recordingManagerInstaller(calls, () => pnpm),
+							managerInstaller: recordingManagerInstaller(calls, () => ({
+								...pnpm,
+								verified: integrity !== undefined,
+							})),
 						});
 						const read = (file: string) => fs.readFileString(file).pipe(Effect.orElseSucceed(() => undefined));
 						return {
@@ -971,7 +974,12 @@ describe("program", () => {
 							const { outputs, events, calls } = yield* runWithManager(integrity);
 							const expected: NonNullable<RunResult["setup"]> = {
 								runtimes: [{ name: "node", version: "22.11.0" }],
-								packageManager: { name: "pnpm", version: "12.10.1", ...(integrity === undefined ? {} : { integrity }) },
+								packageManager: {
+									name: "pnpm",
+									version: "12.10.1",
+									verified: integrity !== undefined,
+									...(integrity === undefined ? {} : { integrity }),
+								},
 							};
 							assert.deepStrictEqual(resultPayload(outputs).setup, expected);
 							// The baseline, the interim result after plan, then after setup, then the final.
@@ -1095,7 +1103,7 @@ describe("program", () => {
 					const { outputs, events } = yield* runWithInstall(installing);
 					const expected: NonNullable<RunResult["setup"]> = {
 						runtimes: [{ name: "node", version: "22.11.0" }],
-						packageManager: { name: "pnpm", version: "12.10.1" },
+						packageManager: { name: "pnpm", version: "12.10.1", verified: false },
 						install: { mode: "frozen", ignoreScripts: true, cache: "off" },
 					};
 					assert.deepStrictEqual(resultPayload(outputs).setup, expected);
@@ -1127,7 +1135,7 @@ describe("program", () => {
 						assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "setup:failure"]);
 						assert.deepStrictEqual(resultPayload(outputs).setup, {
 							runtimes: [{ name: "node", version: "22.11.0" }],
-							packageManager: { name: "pnpm", version: "12.10.1" },
+							packageManager: { name: "pnpm", version: "12.10.1", verified: false },
 						});
 						assert.deepStrictEqual(
 							resultPayload(outputs).operations.map((operation) => `${operation.id}:${operation.conclusion}`),
@@ -1177,7 +1185,7 @@ describe("program", () => {
 						assert.deepStrictEqual(asked, ["/home/runner/.local/share/pnpm/store"]);
 						const expected: NonNullable<RunResult["setup"]> = {
 							runtimes: [{ name: "node", version: "22.11.0" }],
-							packageManager: { name: "pnpm", version: "12.10.1" },
+							packageManager: { name: "pnpm", version: "12.10.1", verified: false },
 							install: { mode: "frozen", ignoreScripts: true, cache: "partial" },
 						};
 						assert.deepStrictEqual(resultPayload(outputs).setup, expected);

@@ -7,10 +7,14 @@
  * manager's). `<file> --version` runs by absolute path with the action's
  * inputs, state, credentials and runner command files (`GITHUB_OUTPUT`,
  * `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_STATE`, `GITHUB_STEP_SUMMARY`) removed
- * from its environment. It reads at most 1 KiB of what the binary prints and
- * gives up after 30 seconds. Either way its process group is sent `SIGTERM`
- * and, 2 seconds later, `SIGKILL`, so a binary that ignores `SIGTERM` is gone
- * too: without `forceKillAfter` the spawner waits for the exit with no limit.
+ * from its environment (the kit's `ChildEnv.actionAndStepPrivate`). A binary that
+ * has not yet been vouched for has no business with the step's outputs, state,
+ * environment or `PATH`, so it is given none at all, not throwaway ones (a plan's
+ * command is, in `operations/child-env.ts`). It reads at most 1 KiB of what the
+ * binary prints and gives up after 30 seconds. Either way its process group is
+ * sent `SIGTERM` and, 2 seconds later, `SIGKILL`, so a binary that ignores
+ * `SIGTERM` is gone too: without `forceKillAfter` the spawner waits for the exit with
+ * no limit.
  *
  * It runs in a directory the caller names, never the action's own: after a
  * checkout that is the plan's repository, whose `packageManager`, `devEngines`
@@ -58,20 +62,6 @@ export interface ProbeLimits {
 
 /** The limits a real install uses. */
 export const DEFAULT_PROBE_LIMITS: ProbeLimits = { timeout: PROBE_TIMEOUT, killGrace: PROBE_KILL_GRACE };
-
-/**
- * What a probe's environment must not hold: the action's inputs, state and credentials
- * (`ChildEnv.actionPrivate`) and the five runner command files (`ChildEnv.runnerFiles`).
- *
- * @remarks
- * A plan's command is given throwaway runner files (`operations/child-env.ts`). A probe runs a
- * binary that has not yet been vouched for and has no business with the step's outputs, state,
- * environment or `PATH`, so it is given none at all, not throwaway ones.
- */
-const PROBE_WITHHELD = {
-	names: [...ChildEnv.actionPrivate.names, ...ChildEnv.runnerFiles],
-	prefixes: ChildEnv.actionPrivate.prefixes,
-} as const;
 
 /** How a version probe ended, before its output is judged. */
 export type Probe =
@@ -155,12 +145,11 @@ export const probeVersion = (
 ): Effect.Effect<Probe, never, ChildProcessSpawner.ChildProcessSpawner> =>
 	Effect.gen(function* () {
 		const { host, limits } = options;
-		const [first, ...rest] = options.pathPrepends ?? [];
-		const prepended =
-			first === undefined
-				? {}
-				: ChildEnv.prependPath([first, ...rest], { base: options.environment, platform: host.platform }).env;
-		const env = ChildEnv.withhold(options.environment, { ...PROBE_WITHHELD, platform: host.platform, set: prepended });
+		const env = ChildEnv.withhold(options.environment, {
+			...ChildEnv.actionAndStepPrivate,
+			platform: host.platform,
+			prependPath: options.pathPrepends ?? [],
+		});
 		return yield* spawnProbe(file, env, options.cwd, limits.killGrace).pipe(
 			Effect.timeoutOption(limits.timeout),
 			Effect.map((finished) => Option.getOrElse(finished, (): Probe => ({ _tag: "TimedOut" }))),

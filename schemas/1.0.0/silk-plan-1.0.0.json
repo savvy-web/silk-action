@@ -27,7 +27,10 @@
 					]
 				}
 			},
-			"required": ["ref", "sha"],
+			"required": [
+				"ref",
+				"sha"
+			],
 			"additionalProperties": false,
 			"title": "Plan checkout",
 			"description": "The ref and commit to check out before the operations run."
@@ -37,7 +40,11 @@
 			"properties": {
 				"name": {
 					"type": "string",
-					"enum": ["node", "bun", "deno"],
+					"enum": [
+						"node",
+						"bun",
+						"deno"
+					],
 					"description": "A runtime to set up: node, bun or deno."
 				},
 				"version": {
@@ -46,7 +53,10 @@
 					"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
 				}
 			},
-			"required": ["name", "version"],
+			"required": [
+				"name",
+				"version"
+			],
 			"additionalProperties": false,
 			"title": "Setup runtime",
 			"description": "A runtime to install at an exact version."
@@ -56,7 +66,11 @@
 			"properties": {
 				"name": {
 					"type": "string",
-					"enum": ["npm", "pnpm", "bun"],
+					"enum": [
+						"npm",
+						"pnpm",
+						"bun"
+					],
 					"description": "A package manager to set up: npm, pnpm or bun."
 				},
 				"version": {
@@ -70,12 +84,15 @@
 					"description": "A sha512 integrity in corepack's form: sha512. and 128 lower-case hex characters, the text after the + in a packageManager field.",
 					"allOf": [
 						{
-							"description": "The integrity the downloaded package must have, checked when it is downloaded. A package manager already in the runner's tool cache is used as it is. For pnpm 12 it covers the package the plan names, and the native binary is checked against the registry's own record. Absent means the version alone pins the download."
+							"description": "The integrity the downloaded package must have, checked when it is downloaded. A package manager already in the runner's tool cache counts only when the entry holds a record that it was verified against this integrity; otherwise it is downloaded again. For pnpm 12 it covers the package the plan names, and the native binary is checked against the registry's own record. Absent means the version alone pins the download and nothing is checked."
 						}
 					]
 				}
 			},
-			"required": ["name", "version"],
+			"required": [
+				"name",
+				"version"
+			],
 			"additionalProperties": false,
 			"title": "Setup package manager",
 			"description": "The package manager to install at an exact version."
@@ -85,7 +102,10 @@
 			"properties": {
 				"mode": {
 					"type": "string",
-					"enum": ["frozen", "update"],
+					"enum": [
+						"frozen",
+						"update"
+					],
 					"description": "frozen installs exactly what the lockfile says and fails when it is out of date. update may change the lockfile."
 				},
 				"ignoreScripts": {
@@ -93,7 +113,10 @@
 					"description": "True skips the dependencies' lifecycle scripts."
 				}
 			},
-			"required": ["mode", "ignoreScripts"],
+			"required": [
+				"mode",
+				"ignoreScripts"
+			],
 			"additionalProperties": false,
 			"title": "Setup install",
 			"description": "Install the project's dependencies with the package manager. Both fields are required."
@@ -150,7 +173,9 @@
 					}
 				}
 			},
-			"required": ["read"],
+			"required": [
+				"read"
+			],
 			"additionalProperties": false,
 			"title": "Plan cache",
 			"description": "The namespaces the dependency install's cache is written to and read from. Needs setup.install, and write or at least one read."
@@ -160,7 +185,9 @@
 			"properties": {
 				"kind": {
 					"type": "string",
-					"enum": ["run"],
+					"enum": [
+						"run"
+					],
 					"description": "The operation kind. Version 1 has only run."
 				},
 				"id": {
@@ -209,7 +236,12 @@
 					]
 				}
 			},
-			"required": ["kind", "id", "name", "command"],
+			"required": [
+				"kind",
+				"id",
+				"name",
+				"command"
+			],
 			"additionalProperties": false,
 			"title": "Run operation",
 			"description": "Runs one shell command in the workspace."
@@ -219,7 +251,9 @@
 			"properties": {
 				"$schema": {
 					"type": "string",
-					"enum": ["https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json"],
+					"enum": [
+						"https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json"
+					],
 					"description": "URL of the JSON Schema document that validates this plan."
 				},
 				"id": {
@@ -252,7 +286,11 @@
 					}
 				}
 			},
-			"required": ["$schema", "id", "operations"],
+			"required": [
+				"$schema",
+				"id",
+				"operations"
+			],
 			"additionalProperties": false,
 			"title": "Silk plan",
 			"description": "A plan for the silk-action executor: what to check out, what to set up, and the operations to run, in order."

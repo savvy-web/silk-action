@@ -35,6 +35,7 @@
  * @module setup/runtimes
  */
 
+import type { ToolInstallerError } from "@effected/github-actions";
 import { ToolInstaller } from "@effected/github-actions";
 import type { DistributionError } from "@effected/runtimes/distribution";
 import { RuntimeDistribution } from "@effected/runtimes/distribution";
@@ -54,6 +55,28 @@ export interface InstalledRuntime {
 	/** The directory whose executables belong on `PATH`. */
 	readonly binDir: string;
 }
+
+/**
+ * The kit's `reason` for a failed provision, as the message names it: the literal and nothing else the error holds.
+ *
+ * @remarks
+ * No `sha256` is passed (runtime downloads are not checksum-verified in this build), so the two integrity reasons
+ * cannot be raised today. The switch has no default, so a reason the kit adds fails to compile here and is decided
+ * on, not printed unexamined.
+ */
+const reasonOf = (error: ToolInstallerError): string => {
+	switch (error.reason) {
+		case "downloadFailed":
+		case "extractFailed":
+		case "cacheFailed":
+		case "integrityMismatch":
+		case "integrityUnverifiable":
+		case "layoutUnexpected":
+			return error.reason;
+		default:
+			return error.reason satisfies never;
+	}
+};
 
 /** The runtime's name and exact version, as the messages name it. */
 const named = (runtime: SetupRuntime): string => `${runtime.name} ${runtime.version}`;
@@ -160,7 +183,7 @@ export const installRuntime = (
 			.provisionArchive({ tool: runtime.name, version: runtime.version, ...distribution })
 			.pipe(
 				Effect.mapError((error) =>
-					failed(`Cannot install ${named(runtime)} on ${onHost(host)}: the installer failed (${error.reason}).`),
+					failed(`Cannot install ${named(runtime)} on ${onHost(host)}: the installer failed (${reasonOf(error)}).`),
 				),
 			);
 		yield* verifyVersion(runtime, host, `${binDir}/${distribution.binary}`, environment, cwd, limits);

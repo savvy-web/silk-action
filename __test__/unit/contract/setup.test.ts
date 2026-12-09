@@ -168,24 +168,24 @@ describe("SetupRuntime", () => {
 describe("SetupPackageManager", () => {
 	it.effect("decodes a name and a version, with or without an integrity", () =>
 		Effect.gen(function* () {
-			const bare = yield* decodeStrict(SetupPackageManager, { name: "pnpm", version: "10.20.0" });
+			const bare = yield* decodeStrict(SetupPackageManager, { name: "pnpm", version: "12.10.1" });
 			assert.isUndefined((bare as SetupPackageManager).integrity);
 			const pinned = yield* decodeStrict(SetupPackageManager, {
 				name: "pnpm",
-				version: "10.20.0",
+				version: "12.10.1",
 				integrity: INTEGRITY_VALUE,
 			});
 			assert.strictEqual((pinned as SetupPackageManager).integrity, INTEGRITY_VALUE);
 		}),
 	);
 	for (const [label, input] of [
-		["a sha256 integrity", { name: "pnpm", version: "10.20.0", integrity: `sha256.${"a".repeat(64)}` }],
-		["an integrity of the wrong length", { name: "pnpm", version: "10.20.0", integrity: `sha512.${"a".repeat(127)}` }],
-		["the registry's SRI form", { name: "pnpm", version: "10.20.0", integrity: `sha512-${"A".repeat(86)}==` }],
-		["a version range", { name: "pnpm", version: "^10.20.0" }],
+		["a sha256 integrity", { name: "pnpm", version: "12.10.1", integrity: `sha256.${"a".repeat(64)}` }],
+		["an integrity of the wrong length", { name: "pnpm", version: "12.10.1", integrity: `sha512.${"a".repeat(127)}` }],
+		["the registry's SRI form", { name: "pnpm", version: "12.10.1", integrity: `sha512-${"A".repeat(86)}==` }],
+		["a version range", { name: "pnpm", version: "^12.10.1" }],
 		["a name that is not a package manager", { name: "yarn", version: "4.0.0" }],
 		["deno as a package manager", { name: "deno", version: "2.0.0" }],
-		["an unknown key", { name: "pnpm", version: "10.20.0", registry: "https://example.com" }],
+		["an unknown key", { name: "pnpm", version: "12.10.1", registry: "https://example.com" }],
 	] as const) {
 		it.effect(`refuses ${label}`, () => refuses(SetupPackageManager, input));
 	}
@@ -213,7 +213,7 @@ describe("SetupInstall", () => {
 
 describe("PlanSetup", () => {
 	const node = { name: "node", version: "24.11.0" };
-	const pnpm = { name: "pnpm", version: "10.20.0" };
+	const pnpm = { name: "pnpm", version: "12.10.1" };
 	const install = { mode: "frozen", ignoreScripts: true };
 	const full: Json = { runtimes: [node], packageManager: pnpm, install };
 

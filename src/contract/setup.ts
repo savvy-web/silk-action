@@ -93,7 +93,7 @@ export class SetupPackageManager extends Schema.Class<SetupPackageManager>("Setu
 		version: ExactVersion,
 		integrity: Schema.optionalKey(Integrity).annotateKey({
 			description:
-				"The integrity the downloaded package must have, checked when it is downloaded. A package manager already in the runner's tool cache is used as it is. For pnpm 12 it covers the package the plan names, and the native binary is checked against the registry's own record. Absent means the version alone pins the download.",
+				"The integrity the downloaded package must have, checked when it is downloaded. A package manager already in the runner's tool cache counts only when the entry holds a record that it was verified against this integrity; otherwise it is downloaded again. For pnpm 12 it covers the package the plan names, and the native binary is checked against the registry's own record. Absent means the version alone pins the download and nothing is checked.",
 		}),
 	}).annotate({
 		title: "Setup package manager",
@@ -116,6 +116,24 @@ export class SetupInstall extends Schema.Class<SetupInstall>("SetupInstall")(
 		description: "Install the project's dependencies with the package manager. Both fields are required.",
 	}),
 ) {}
+
+/**
+ * The oldest major version of each package manager the kit's installer supports. `bun` has no floor here.
+ *
+ * @remarks
+ * The kit's `PackageManagerInstaller` installs pnpm 12 and npm 11 or 12 only, by the owner's decision, so a plan
+ * naming an older one is refused when it is decoded, before anything is downloaded.
+ */
+const MAJOR_FLOORS: Readonly<Record<"npm" | "pnpm", number>> = { npm: 11, pnpm: 12 };
+
+/** Why a package manager's version is below the floor, or `undefined` when it is not. */
+const belowFloor = (packageManager: SetupPackageManager | undefined): string | undefined => {
+	if (packageManager === undefined || packageManager.name === "bun") return undefined;
+	const floor = MAJOR_FLOORS[packageManager.name];
+	return Number(packageManager.version.split(".")[0]) < floor
+		? `${packageManager.name} ${packageManager.version} is not supported: the package manager installer supports ${packageManager.name} ${floor} or later`
+		: undefined;
+};
 
 /** What the install needs from the runtimes: node for npm and pnpm, the same bun for bun. */
 const packageManagerNeed = (setup: {
@@ -179,11 +197,11 @@ export class PlanSetup extends Schema.Class<PlanSetup>("PlanSetup")(
 					if (setup.install !== undefined && setup.packageManager === undefined) {
 						return "install needs a packageManager";
 					}
-					return packageManagerNeed(setup);
+					return belowFloor(setup.packageManager) ?? packageManagerNeed(setup);
 				},
 				{
 					description:
-						"Setup names something. An install needs a package manager. An npm or pnpm package manager needs the node runtime. A bun package manager needs the bun runtime at the same version.",
+						"Setup names something. An install needs a package manager. A pnpm package manager is version 12 or later and an npm one version 11 or later. An npm or pnpm package manager needs the node runtime. A bun package manager needs the bun runtime at the same version.",
 				},
 			),
 		),

@@ -174,6 +174,7 @@ const reportOf = (
 				packageManager: {
 					name: packageManager.installed.name,
 					version: packageManager.installed.version,
+					verified: packageManager.installed.verified,
 					...(packageManager.integrity === undefined ? {} : { integrity: packageManager.integrity }),
 				},
 			}),

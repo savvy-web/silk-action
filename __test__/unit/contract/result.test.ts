@@ -119,7 +119,7 @@ describe("RunResult", () => {
 /** What a run that set up node, pnpm and an install carries. */
 const setupExample: Json = {
 	runtimes: [{ name: "node", version: "24.11.0" }],
-	packageManager: { name: "pnpm", version: "10.20.0", integrity: `sha512.${"a".repeat(128)}` },
+	packageManager: { name: "pnpm", version: "10.20.0", integrity: `sha512.${"a".repeat(128)}`, verified: true },
 	install: { mode: "frozen", ignoreScripts: true, cache: "exact" },
 };
 
@@ -160,11 +160,31 @@ describe("RunResult setup", () => {
 		Effect.gen(function* () {
 			const decoded = yield* decodeStrict({
 				...example,
-				setup: { runtimes: [], packageManager: { name: "npm", version: "11.0.0" } },
+				setup: { runtimes: [], packageManager: { name: "npm", version: "11.0.0", verified: false } },
 			});
 			assert.isUndefined(decoded.setup?.packageManager?.integrity);
 		}),
 	);
+
+	it.effect("says whether the package manager was checked: verified is required and a boolean", () =>
+		Effect.gen(function* () {
+			for (const verified of [true, false]) {
+				const decoded = yield* decodeStrict({
+					...example,
+					setup: { ...setupExample, packageManager: { name: "npm", version: "11.0.0", verified } },
+				});
+				assert.strictEqual(decoded.setup?.packageManager?.verified, verified);
+			}
+			yield* refuse({ ...setupExample, packageManager: { name: "npm", version: "11.0.0" } });
+			yield* refuse({ ...setupExample, packageManager: { name: "npm", version: "11.0.0", verified: "yes" } });
+			yield* refuse({ ...setupExample, packageManager: { name: "npm", version: "11.0.0", verified: null } });
+		}),
+	);
+
+	it("describes verified as a note of what the install checked, not a re-hash", () => {
+		const document = JSON.stringify(Schema.toJsonSchemaDocument(RunResult));
+		assert.include(document, "not a re-hash");
+	});
 
 	it.effect("takes each cache outcome and no other", () =>
 		Effect.gen(function* () {
@@ -181,11 +201,14 @@ describe("RunResult setup", () => {
 			yield* refuse({ ...setupExample, runtimes: [{ name: "node", version: "24.11.0\n::error::x" }] });
 			yield* refuse({ ...setupExample, runtimes: [{ name: "node", version: "^24.11.0" }] });
 			yield* refuse({ ...setupExample, runtimes: [{ name: "go", version: "1.25.0" }] });
-			yield* refuse({ ...setupExample, packageManager: { name: "pnpm", version: "latest" } });
-			yield* refuse({ ...setupExample, packageManager: { name: "pnpm", version: "10.20.0", integrity: "see log" } });
+			yield* refuse({ ...setupExample, packageManager: { name: "pnpm", version: "latest", verified: false } });
 			yield* refuse({
 				...setupExample,
-				packageManager: { name: "pnpm", version: "10.20.0", integrity: `sha512-${"A".repeat(86)}==` },
+				packageManager: { name: "pnpm", version: "10.20.0", integrity: "see log", verified: false },
+			});
+			yield* refuse({
+				...setupExample,
+				packageManager: { name: "pnpm", version: "10.20.0", integrity: `sha512-${"A".repeat(86)}==`, verified: false },
 			});
 			yield* refuse({ ...setupExample, install: { ...setupExample.install, mode: "anything" } });
 		}),
@@ -195,7 +218,10 @@ describe("RunResult setup", () => {
 		Effect.gen(function* () {
 			yield* refuse({ ...setupExample, stdout: "x" });
 			yield* refuse({ ...setupExample, runtimes: [{ name: "node", version: "24.11.0", log: "x" }] });
-			yield* refuse({ ...setupExample, packageManager: { name: "pnpm", version: "10.20.0", output: "x" } });
+			yield* refuse({
+				...setupExample,
+				packageManager: { name: "pnpm", version: "10.20.0", verified: false, output: "x" },
+			});
 			yield* refuse({ ...setupExample, install: { ...setupExample.install, stderr: "x" } });
 		}),
 	);

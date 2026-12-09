@@ -13,8 +13,13 @@
  * handed (as text) and its options.
  */
 
-import type { PackageManagerInstallOptions } from "@effected/github-actions";
-import { CachedPackageManager, PackageManagerInstaller, PackageManagerInstallerError } from "@effected/github-actions";
+import type { PackageManagerInstallOptions, PackageManagerInstallerTestEntry } from "@effected/github-actions";
+import {
+	CachedPackageManager,
+	PackageManagerInstaller,
+	PackageManagerInstallerError,
+	ToolInstaller,
+} from "@effected/github-actions";
 import type { PackageManagerPin } from "@effected/npm";
 import type { Layer } from "effect";
 import { Effect, FileSystem } from "effect";
@@ -24,6 +29,8 @@ import type { PackageManagerName } from "../../src/contract/setup.js";
 export interface StagedManager {
 	readonly directory: string;
 	readonly binDir: string;
+	/** What the kit's answer says about the integrity check; default `false`, as the kit's own default. */
+	readonly verified?: boolean;
 }
 
 /** A script that prints the version, as `npm --version` and `pnpm --version` do. */
@@ -85,7 +92,42 @@ export const recordingManagerInstaller = (
 								directory: result.directory,
 								binDir: result.binDir,
 								bins: { [pin.name]: `${result.binDir}/${pin.name}` },
+								verified: result.verified ?? false,
 							}),
 						);
 			}),
+	});
+
+/**
+ * A package manager already in a tool cache: the real script on disk at the path the kit's
+ * `ToolInstaller.cachePath` names under a temp `root` (so the version probe runs it), and the
+ * `PackageManagerInstallerTestEntry` that seeds the kit's double with the same layout (a manifest, the bin
+ * it names, and `record` as what the entry's install verified).
+ */
+export const seedManager = (
+	name: Exclude<PackageManagerName, "bun">,
+	version: string,
+	script: string,
+	record?: { readonly package?: string },
+) =>
+	Effect.gen(function* () {
+		const fs = yield* FileSystem.FileSystem;
+		const root = yield* fs.makeTempDirectoryScoped({ prefix: "silk-seeded-cache-" });
+		const directory = ToolInstaller.cachePath({ root, tool: name, version, arch: process.arch });
+		yield* fs.makeDirectory(`${directory}/.bin`, { recursive: true });
+		yield* fs.writeFileString(`${directory}/.bin/${name}`, script, { mode: 0o755 });
+		yield* fs.chmod(`${directory}/.bin/${name}`, 0o755);
+		const entry: PackageManagerInstallerTestEntry = {
+			name,
+			version,
+			files: {
+				"package.json": JSON.stringify({
+					bin: { [name]: `bin/${name}.js` },
+					...(name === "pnpm" ? { optionalDependencies: { "@pnpm/exe.linux-x64": version } } : {}),
+				}),
+				[`bin/${name}.js`]: "#!/usr/bin/env node\n",
+			},
+			...(record === undefined ? {} : { verified: record }),
+		};
+		return { root, directory, entry } as const;
 	});

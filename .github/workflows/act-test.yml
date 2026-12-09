@@ -229,10 +229,12 @@ jobs:
 
       # The package manager, the kit's registry path: the tarball for pnpm and the native binary it
       # overlays, then a check that the installed pnpm reports the planned version. The wrong-integrity
-      # plans run FIRST on purpose: the kit answers a tool-cache hit without checking it again, so once
-      # a later plan has put pnpm 12.10.1 in the cache these would pass on the cache's word, and the
-      # refusal they exist to show would never be reached. Nothing is cached when the integrity does not
-      # match. 128 zeros after `sha512.` is the right form (so the plan decodes) and the wrong digest.
+      # plans run FIRST on purpose: the kit answers a tool-cache hit with a matching record without
+      # hashing anything again, so once a later plan has put pnpm 12.10.1 in the cache with its real
+      # integrity, a wrong one is a download again (no matching record) and not the refusal these plans
+      # exist to show on a fresh download, which is the path this order keeps them on. Nothing is cached
+      # when the integrity does not match. 128 zeros after `sha512.` is the right form (so the plan
+      # decodes) and the wrong digest.
       #
       # The integrity is checked against the package the plan names. For pnpm 12 the native binary the
       # shim runs is checked against the registry's own record instead, which no plan integrity covers.
@@ -343,10 +345,13 @@ jobs:
               ]
             }
 
-      # No integrity: the version alone pins the download, and the kit says so in a warning. npm is a
-      # different package from the pnpm above, so it is a fresh download and the install path that
-      # warns is the one that runs (a tool-cache hit is answered before the warning). The bundle runs
-      # directly so the log can be read.
+      # No integrity: the version alone pins the download and nothing is checked, so the result says
+      # `verified: false`. The kit prints no warning for it (a pin with no integrity is the normal case,
+      # and pnpm 12 writes none by default); the line is a debug one. npm is a different package from the
+      # pnpm above, so this is a real install with no integrity and not a tool-cache hit. The bundle runs
+      # directly so the log can be read: the step fails if a line says the pin was not verified, and the
+      # result's `verified` is asserted below. The entry this install writes has no integrity record,
+      # which the step after the next one depends on.
       - name: Run a plan whose npm has no integrity
         id: pnpm-bare
         env:
@@ -368,9 +373,115 @@ jobs:
               ]
             }
         run: |
-          node .github/actions/local/dist/main.js 2>&1 | tee "$RUNNER_TEMP/no-integrity.log"
-          grep -F "carries no integrity hash and none was supplied" "$RUNNER_TEMP/no-integrity.log"
-          test "$(grep -c '^::warning' "$RUNNER_TEMP/no-integrity.log")" -ge 1
+          set +e
+          node .github/actions/local/dist/main.js > "$RUNNER_TEMP/no-integrity.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/no-integrity.log"
+          test "$status" -eq 0
+          # (`! grep` would not do: bash -e ignores a negated command.)
+          if grep -F "carries no integrity hash" "$RUNNER_TEMP/no-integrity.log"; then
+            echo "::error::the kit printed a line about a pin with no integrity; it is a debug line only"
+            exit 1
+          fi
+
+      # The same pnpm plan again, with the same pin and integrity as "Run a plan that sets up node and
+      # pnpm": the entry that run put in the tool cache holds a record of the integrity, so this is a hit
+      # and nothing is downloaded, and the result says `verified: true`. The signals that it was a hit,
+      # none of them timing: the kit logs no "reinstalling it over" line (it logs one when a hit is
+      # refused), and the record file is the very file the first run wrote (same inode and modification
+      # time), where a download again replaces the whole entry. The record is a note of what was verified
+      # when the entry was installed, not a re-hash.
+      - name: Run the same pnpm plan again, a tool-cache hit
+        id: pnpm-hit
+        env:
+          INPUT_PLAN: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-pnpm-hit",
+              "setup": {
+                "runtimes": [{ "name": "node", "version": "26.14.0" }],
+                "packageManager": {
+                  "name": "pnpm",
+                  "version": "12.10.1",
+                  "integrity": "sha512.ba40a37eb1a370d60fea8c4cf1d364c13bcccef518e98ad2bcee954f539d38da37458e58261a3fa55e06523450ea0ffff9f497b135be41f2c15c1642bacace6c"
+                }
+              },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "pnpm",
+                  "name": "pnpm is the planned version, from the tool cache",
+                  "command": "test \"$(pnpm --version)\" = \"12.10.1\" && case \"$(command -v pnpm)\" in \"$RUNNER_TOOL_CACHE\"/*) ;; *) echo \"pnpm is not from the tool cache: $(command -v pnpm)\"; exit 1 ;; esac"
+                }
+              ]
+            }
+        run: |
+          record="$(find "$RUNNER_TOOL_CACHE/pnpm/12.10.1" -name .effected-integrity.json)"
+          test -n "$record" || { echo "::error::the first pnpm install left no integrity record"; exit 1; }
+          test "$(printf '%s\n' "$record" | wc -l)" -eq 1
+          before="$(stat -c '%i %Y' "$record")"
+          set +e
+          node .github/actions/local/dist/main.js > "$RUNNER_TEMP/pnpm-hit.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/pnpm-hit.log"
+          test "$status" -eq 0
+          test "$(stat -c '%i %Y' "$record")" = "$before" || { echo "::error::the record was rewritten: the entry was installed again"; exit 1; }
+          if grep -F "reinstalling it over" "$RUNNER_TEMP/pnpm-hit.log"; then
+            echo "::error::the kit refused the cached entry and installed it again"
+            exit 1
+          fi
+
+      # npm 12.2.3 is in the tool cache from "Run a plan whose npm has no integrity", which gave none, so
+      # the entry has no record of one. A plan that now names npm 12.2.3 WITH its real integrity (the
+      # sha512 `dist.integrity` the registry publishes, `npm view npm@12.2.3 dist.integrity`, base64,
+      # written in corepack's `sha512.<hex>` form) must not take that entry on its word: the kit logs that
+      # the entry holds no record and installs it again, the install checks the package against the
+      # integrity, and the result says `verified: true`. The entry then holds the record. Before and after
+      # are read from the entry itself; a record that is there before would make this a hit and the step
+      # fails.
+      - name: Run a plan that names the installed npm with its integrity
+        id: npm-record
+        env:
+          INPUT_PLAN: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-npm-integrity-no-record",
+              "setup": {
+                "runtimes": [{ "name": "node", "version": "26.14.0" }],
+                "packageManager": {
+                  "name": "npm",
+                  "version": "12.2.3",
+                  "integrity": "sha512.a2f98d4517bbe89bdca7513a88e78f43a1fd66be1730eaea81f69e18d86d46f3f75d29762e8fdaf42d4de7f8d194b2ebb2a09e9bfa268067591e96796baca7d5"
+                }
+              },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "npm",
+                  "name": "npm is the planned version",
+                  "command": "test \"$(npm --version)\" = \"12.2.3\""
+                }
+              ]
+            }
+        run: |
+          entry="$RUNNER_TOOL_CACHE/npm/12.2.3"
+          test -d "$entry" || { echo "::error::npm 12.2.3 is not in the tool cache; the earlier step did not install it"; exit 1; }
+          record="$(find "$entry" -name .effected-integrity.json)"
+          if [ -n "$record" ]; then
+            jq -e 'has("package") | not' "$record" || { echo "::error::the entry already holds a record of an integrity"; exit 1; }
+          fi
+          set +e
+          node .github/actions/local/dist/main.js > "$RUNNER_TEMP/npm-record.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/npm-record.log"
+          test "$status" -eq 0
+          grep -F "holds no record of the integrity this install was given; reinstalling it over" "$RUNNER_TEMP/npm-record.log"
+          record="$(find "$entry" -name .effected-integrity.json)"
+          test -n "$record" || { echo "::error::the install left no integrity record"; exit 1; }
+          jq -e --arg integrity "sha512.a2f98d4517bbe89bdca7513a88e78f43a1fd66be1730eaea81f69e18d86d46f3f75d29762e8fdaf42d4de7f8d194b2ebb2a09e9bfa268067591e96796baca7d5" '.package == $integrity' "$record"
 
       - name: Assert the package manager results
         env:
@@ -381,13 +492,29 @@ jobs:
           BAD: ${{ steps.pnpm-bad.outputs.result }}
           BAD_WHY_OUTCOME: ${{ steps.pnpm-bad-why.outcome }}
           BARE_CONCLUSION: ${{ steps.pnpm-bare.outputs.conclusion }}
+          BARE: ${{ steps.pnpm-bare.outputs.result }}
+          HIT_CONCLUSION: ${{ steps.pnpm-hit.outputs.conclusion }}
+          HIT: ${{ steps.pnpm-hit.outputs.result }}
+          RECORD_CONCLUSION: ${{ steps.npm-record.outputs.conclusion }}
+          RECORD: ${{ steps.npm-record.outputs.result }}
         run: |
           test "$PNPM_CONCLUSION" = "success"
           test "$BARE_CONCLUSION" = "success"
+          test "$HIT_CONCLUSION" = "success"
+          test "$RECORD_CONCLUSION" = "success"
+          # verified says whether anything was checked against the integrity the plan gave: no integrity
+          # is false, an integrity checked on a fresh download or matched by a record is true.
+          echo "$BARE" | jq -e '.setup.packageManager == { "name": "npm", "version": "12.2.3", "verified": false }'
+          echo "$HIT" | jq -e '
+            .conclusion == "success"
+            and .setup.packageManager == { "name": "pnpm", "version": "12.10.1", "integrity": "sha512.ba40a37eb1a370d60fea8c4cf1d364c13bcccef518e98ad2bcee954f539d38da37458e58261a3fa55e06523450ea0ffff9f497b135be41f2c15c1642bacace6c", "verified": true }' >/dev/null
+          echo "$RECORD" | jq -e '
+            .conclusion == "success"
+            and .setup.packageManager == { "name": "npm", "version": "12.2.3", "integrity": "sha512.a2f98d4517bbe89bdca7513a88e78f43a1fd66be1730eaea81f69e18d86d46f3f75d29762e8fdaf42d4de7f8d194b2ebb2a09e9bfa268067591e96796baca7d5", "verified": true }' >/dev/null
           echo "$PNPM" | jq -e '
             .conclusion == "success"
             and (.phases | map(.name + ":" + .conclusion)) == ["plan:success", "setup:success", "operations:success"]
-            and .setup.packageManager == { "name": "pnpm", "version": "12.10.1", "integrity": "sha512.ba40a37eb1a370d60fea8c4cf1d364c13bcccef518e98ad2bcee954f539d38da37458e58261a3fa55e06523450ea0ffff9f497b135be41f2c15c1642bacace6c" }
+            and .setup.packageManager == { "name": "pnpm", "version": "12.10.1", "integrity": "sha512.ba40a37eb1a370d60fea8c4cf1d364c13bcccef518e98ad2bcee954f539d38da37458e58261a3fa55e06523450ea0ffff9f497b135be41f2c15c1642bacace6c", "verified": true }
             and (.setup.runtimes | map(.name + " " + .version)) == ["node 26.14.0"]
             and all(.operations[]; .conclusion == "success")'
 
@@ -410,8 +537,11 @@ jobs:
         env:
           PNPM: ${{ steps.pnpm.outputs.result }}
           BAD: ${{ steps.pnpm-bad.outputs.result }}
+          BARE: ${{ steps.pnpm-bare.outputs.result }}
+          HIT: ${{ steps.pnpm-hit.outputs.result }}
+          RECORD: ${{ steps.npm-record.outputs.result }}
         run: |
-          for payload in "$PNPM" "$BAD"; do
+          for payload in "$PNPM" "$BAD" "$BARE" "$HIT" "$RECORD"; do
             url="$(echo "$payload" | jq -r '.["$schema"]')"
             # https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path> -> <path>
             document="$(echo "$url" | sed -E 's#^https://raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+/##')"

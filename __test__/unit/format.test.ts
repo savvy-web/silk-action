@@ -85,7 +85,7 @@ describe("run headlines", () => {
 					{ name: "node", version: "22.11.0" },
 					{ name: "bun", version: "1.1.0" },
 				],
-				packageManager: { name: "pnpm", version: "10.0.0" },
+				packageManager: { name: "pnpm", version: "10.0.0", verified: false },
 				install: { mode: "frozen", ignoreScripts: true, cache: "off" },
 			}),
 			"Set up node 22.11.0, bun 1.1.0, pnpm 10.0.0, install (frozen)",

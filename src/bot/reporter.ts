@@ -13,14 +13,14 @@
  * @module bot/reporter
  */
 
-import { OidcTokenIssuer } from "@effected/github-actions";
+import { OidcTokenError, OidcTokenIssuer } from "@effected/github-actions";
 import type { Duration } from "effect";
 import { Clock, Context, Data, Effect, Layer, Ref, Schedule } from "effect";
 import { HttpClient, HttpClientRequest } from "effect/http";
 import type { PlanEvent } from "../contract/event.js";
 import { EventEnvelope } from "../contract/event.js";
 import { EventIdentity } from "../contract/identity.js";
-import { isTransientStatus, planRoute, sendWithToken } from "./request.js";
+import { planRoute, sendWithToken } from "./request.js";
 
 /** The shape of the {@link Reporter} service. */
 interface ReporterShape {
@@ -153,7 +153,8 @@ class Undelivered extends Data.TaggedError("Undelivered")<{
 }> {}
 
 /** A failure worth another attempt: no answer at all, or a transient status. */
-const isTransient = (error: Undelivered): boolean => error.noAnswer || isTransientStatus(Number(error.reason));
+const isTransient = (error: Undelivered): boolean =>
+	error.noAnswer || OidcTokenError.isTransientStatus(Number(error.reason));
 
 const deliver = (
 	issuer: Context.Service.Shape<typeof OidcTokenIssuer>,

@@ -8,7 +8,7 @@
  * @module bot/plan-source
  */
 
-import { OidcTokenIssuer } from "@effected/github-actions";
+import { OidcTokenError, OidcTokenIssuer } from "@effected/github-actions";
 import { Context, Data, Effect, Layer, Predicate, Schedule } from "effect";
 import { HttpClient, HttpClientRequest } from "effect/http";
 import { PLAN_VERSION, PlanIdentity } from "../contract/identity.js";
@@ -16,7 +16,7 @@ import type { IssuePath, Plan } from "../contract/plan.js";
 import { decodePlan, issuePaths } from "../contract/plan.js";
 import { formatPlanInvalid } from "../format.js";
 import type { BotRequestError } from "./request.js";
-import { OIDC_UNAVAILABLE, isTransientStatus, planRoute, sendWithToken } from "./request.js";
+import { OIDC_UNAVAILABLE, planRoute, sendWithToken } from "./request.js";
 
 /**
  * Raised when a plan cannot be resolved.
@@ -184,7 +184,9 @@ const isTransient = (error: PlanSourceError | BotRequestError): boolean =>
 	error._tag === "BotRequestError"
 		? error.transient
 		: error.reason === "transport" ||
-			(error.reason === "refused" && error.detail !== undefined && isTransientStatus(Number(error.detail)));
+			(error.reason === "refused" &&
+				error.detail !== undefined &&
+				OidcTokenError.isTransientStatus(Number(error.detail)));
 
 /**
  * Reads plan text into a {@link Plan}.

@@ -128,7 +128,7 @@ describe("decodePlan", () => {
 /** A setup that names everything: both the runtime and the package manager it needs, and an install. */
 const setupFull: Json = {
 	runtimes: [{ name: "node", version: "24.11.0" }],
-	packageManager: { name: "pnpm", version: "10.20.0", integrity: `sha512.${"a".repeat(128)}` },
+	packageManager: { name: "pnpm", version: "12.10.1", integrity: `sha512.${"a".repeat(128)}` },
 	install: { mode: "frozen", ignoreScripts: true },
 };
 
@@ -247,14 +247,14 @@ describe("setup and cache", () => {
 		],
 		[
 			"a wrong integrity",
-			withSetup({ ...setupFull, packageManager: { name: "pnpm", version: "10.20.0", integrity: "sha256-x" } }),
+			withSetup({ ...setupFull, packageManager: { name: "pnpm", version: "12.10.1", integrity: "sha256-x" } }),
 			[[key("setup"), key("packageManager"), key("integrity")]],
 		],
 		[
 			"an integrity in the registry's SRI form",
 			withSetup({
 				...setupFull,
-				packageManager: { name: "pnpm", version: "10.20.0", integrity: `sha512-${"A".repeat(86)}==` },
+				packageManager: { name: "pnpm", version: "12.10.1", integrity: `sha512-${"A".repeat(86)}==` },
 			}),
 			[[key("setup"), key("packageManager"), key("integrity")]],
 		],
@@ -279,7 +279,7 @@ describe("setup and cache", () => {
 		],
 		[
 			"an unknown key in the package manager",
-			withSetup({ ...setupFull, packageManager: { name: "pnpm", version: "10.20.0", registry: "x" } }),
+			withSetup({ ...setupFull, packageManager: { name: "pnpm", version: "12.10.1", registry: "x" } }),
 			[[key("setup"), key("packageManager"), other("registry")]],
 		],
 		[
@@ -317,6 +317,83 @@ describe("setup and cache", () => {
 			assert.deepStrictEqual(yield* refusedAt(withSetup({ runtimes: ["auto"] })), [
 				[key("setup"), key("runtimes"), index(0)],
 			]);
+		}),
+	);
+});
+
+describe("package manager version floors", () => {
+	const withManager = (name: string, version: string): Json => ({
+		...valid,
+		setup: {
+			runtimes: [
+				{ name: "node", version: "24.11.0" },
+				{ name: "bun", version: "1.3.0" },
+			],
+			packageManager: { name, version },
+		},
+	});
+	const message = (plan: Json) => Effect.map(Effect.flip(decodePlan(plan)), (error) => String(error.message));
+
+	for (const [name, version, accepted] of [
+		["pnpm", "11.29.0", false],
+		["pnpm", "10.34.9", false],
+		["pnpm", "9.15.9", false],
+		["pnpm", "12.0.0", true],
+		["pnpm", "12.10.1", true],
+		["npm", "10.9.9", false],
+		["npm", "11.0.0", true],
+		["npm", "12.2.3", true],
+	] as const) {
+		it.effect(`${accepted ? "accepts" : "refuses"} ${name} ${version}`, () =>
+			Effect.gen(function* () {
+				if (accepted) {
+					const plan = yield* decodePlan(withManager(name, version));
+					assert.strictEqual(plan.setup?.packageManager?.version, version);
+				} else {
+					assert.deepStrictEqual(yield* refusedAt(withManager(name, version)), [[{ _tag: "Key", name: "setup" }]]);
+				}
+			}),
+		);
+	}
+
+	it.effect("puts no floor on bun, at any version", () =>
+		Effect.gen(function* () {
+			for (const version of ["0.1.0", "1.3.0"]) {
+				yield* decodePlan({
+					...valid,
+					setup: {
+						runtimes: [{ name: "bun", version }],
+						packageManager: { name: "bun", version },
+					},
+				});
+			}
+		}),
+	);
+
+	it.effect("says the manager, the version given and the floor, in its own words", () =>
+		Effect.gen(function* () {
+			const pnpm = yield* message(withManager("pnpm", "11.29.0"));
+			assert.include(pnpm, "pnpm 11.29.0");
+			assert.include(pnpm, "pnpm 12 or later");
+			const npm = yield* message(withManager("npm", "10.9.9"));
+			assert.include(npm, "npm 10.9.9");
+			assert.include(npm, "npm 11 or later");
+		}),
+	);
+
+	it.effect("checks the version before anything else is built: a floor refusal needs no other fault", () =>
+		Effect.gen(function* () {
+			// Valid in every other respect (node runtime present, install named): only the floor refuses it.
+			const plan = {
+				...valid,
+				setup: {
+					runtimes: [{ name: "node", version: "24.11.0" }],
+					packageManager: { name: "pnpm", version: "11.29.0" },
+					install: { mode: "frozen", ignoreScripts: true },
+				},
+			};
+			assert.deepStrictEqual(yield* refusedAt(plan), [[{ _tag: "Key", name: "setup" }]]);
+			yield* decodePlan({ ...plan, setup: { ...plan.setup, packageManager: { name: "pnpm", version: "12.0.0" } } });
 		}),
 	);
 });

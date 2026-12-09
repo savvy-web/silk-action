@@ -10,19 +10,24 @@
  * run once it is first on `PATH`). The pin is one string,
  * `<name>@<version>` and `+<integrity>` when the plan gave one, so the kit
  * checks the package it downloads against that integrity and fails closed
- * (`integrityMismatch`). That is all the integrity covers:
+ * (`integrityMismatch`). The kit's answer says whether it did (`verified`).
+ * That is all the integrity covers:
  *
- * - **A package manager already in the runner's tool cache is used as it is.**
- *   The kit answers a hit without hashing anything, so the integrity protects a
- *   fresh download and not an entry something else put there.
+ * - **A package manager already in the runner's tool cache is a hit only when
+ *   its record matches the plan's integrity.** An install that verified an
+ *   integrity writes a record of it beside the entry, and the kit downloads
+ *   again when the plan gave an integrity and the entry has no record of it. The
+ *   record is a note of what was verified when the entry was installed, not a
+ *   re-hash: whatever can write the runner's tool cache can forge it. A plan
+ *   with no integrity takes any entry as it is.
  * - **For pnpm 12 it covers the package the plan names, not the binary that
  *   runs.** The kit then downloads pnpm's native binary (`@pnpm/exe.<target>`)
  *   and checks it against the integrity the registry publishes for it. The shim
  *   a command runs executes that binary.
  *
  * The plan's integrity is optional by an owner decision:
- * `requireIntegrity` is not asked for, and without one the kit proceeds with a
- * logged warning and the version alone pins the download. The kit's own install
+ * `requireIntegrity` is not asked for, and without one the version alone pins
+ * the download and the result says `verified: false`. The kit's own install
  * spawns nothing (it downloads, unpacks and writes shims), so it needs no
  * `node` of its own; the installed manager's shims need one at run time.
  *
@@ -34,16 +39,16 @@
  * After the kit answers, `<binDir>/<name> --version` runs by absolute path
  * through the shared probe (`setup/probe.ts`) with the installed runtimes'
  * directories in front of its `PATH`, and the version it reports must be the
- * one asked for. The kit answers a tool-cache hit without verifying it again,
- * so this is the one check on what a cache hands over.
+ * one asked for. The kit's record is not a re-hash, so this is the one check on
+ * what a cache hands over.
  *
  * **What a failure says.** Every message is fixed text plus the plan's name
  * and version and the kit's `reason` literal. It never carries the kit's
  * `subject` (a URL or a path), `expected`, `actual` or `cause`, or a child's
- * output. An `integrityMismatch` says which integrity it is about, chosen from
- * the kit's `expected` and `actual` without printing them: the plan's own did not
- * match (the one a bot author acts on), the registry's record for the native
- * binary did not match, or the download could not be verified.
+ * output. An integrity failure says which integrity it is about, chosen from
+ * the kit's `reason` and `artifact` without printing any field: the plan's own
+ * did not match (the one a bot author acts on), the registry's record for the
+ * native binary did not match, or the download could not be verified.
  *
  * Imports nothing from `bot/`, `steps/` or `program.ts`.
  *
@@ -72,6 +77,11 @@ export interface InstalledPackageManager {
 	 * `None` for `bun`, whose executable is the runtime's own.
 	 */
 	readonly binDir: Option.Option<string>;
+	/**
+	 * Whether the kit checked the package against the integrity the plan gave: a fresh download that hashed
+	 * to it, or a tool-cache hit whose record held it. `false` when the plan gave none, and for `bun`.
+	 */
+	readonly verified: boolean;
 }
 
 /** The manager's name and exact version, as the messages name it. */
@@ -90,35 +100,41 @@ const pinOf = (manager: SetupPackageManager): Result.Result<PackageManagerPin, S
 	);
 
 /**
- * What an `integrityMismatch` is about, from the fields the kit sets and this module never prints.
+ * What a failed install says went wrong, chosen from the kit's `reason` and `artifact` and printing neither
+ * field's text.
  *
  * @remarks
- * The kit raises it in three situations, and only the first is about the plan's integrity:
- *
- * - the downloaded package against the pin: `expected` is the pin's own integrity, so it equals the
- *   plan's (the plan's value is what went into the pin);
- * - pnpm 12's native binary against the registry's own record: `expected` is the registry's digest,
- *   which is not the plan's, and the plan may have given none;
- * - a record that could not be read or a download that could not be hashed: no `expected` and no `actual`.
- *
- * A bot author acts on the first (the value they passed is wrong), so it is the only one that says so.
+ * The kit raises `integrityMismatch` when a digest disagreed, and `artifact` says which: `package` is the
+ * download against the pin (the plan's own integrity, the one a bot author acts on), `native` is pnpm 12's
+ * native binary against the registry's record, which the plan did not give. `integrityUnverifiable` is a digest
+ * that could not be settled or computed. Every other reason is the installer failing, as the reason says. The
+ * switch has no default, so a reason added upstream fails to compile here.
  */
-const mismatchWording = (manager: SetupPackageManager, error: PackageManagerInstallerError): string => {
-	if (error.expected === undefined || error.actual === undefined) {
-		return "the download could not be verified";
+const wording = (error: PackageManagerInstallerError): string => {
+	switch (error.reason) {
+		case "integrityMismatch":
+			return error.artifact === "package"
+				? "the downloaded package does not match the integrity the plan gave"
+				: error.artifact === "native"
+					? "a downloaded package does not match the integrity the registry published for it, which the plan did not give"
+					: "a downloaded package does not match an integrity";
+		case "integrityUnverifiable":
+			return "the download could not be verified";
+		case "downloadFailed":
+		case "extractFailed":
+		case "integrityMissing":
+		case "unsupportedPlatform":
+		case "layoutUnexpected":
+		case "cacheFailed":
+			return "the installer failed";
+		default:
+			return error.reason satisfies never;
 	}
-	return manager.integrity !== undefined && error.expected === manager.integrity
-		? "the downloaded package does not match the integrity the plan gave"
-		: "a downloaded package does not match the integrity the registry published for it, which the plan did not give";
 };
 
-/** Why the kit could not install the manager: its `reason`, and for an `integrityMismatch` which integrity. */
+/** Why the kit could not install the manager: what went wrong, and its `reason`. */
 const refused = (manager: SetupPackageManager, error: PackageManagerInstallerError): SetupError =>
-	failed(
-		`Cannot install ${named(manager)}: ${
-			error.reason === "integrityMismatch" ? mismatchWording(manager, error) : "the installer failed"
-		} (${error.reason}).`,
-	);
+	failed(`Cannot install ${named(manager)}: ${wording(error)} (${error.reason}).`);
 
 /** The version a manager's `--version` states: one line, an exact version and nothing else. */
 const reportedVersion = (text: string): Option.Option<string> => {
@@ -166,7 +182,7 @@ const bunFromRuntime = (
 			),
 		);
 	}
-	return Effect.succeed({ name: "bun", version: manager.version, binDir: Option.none() });
+	return Effect.succeed({ name: "bun", version: manager.version, binDir: Option.none(), verified: false });
 };
 
 /**
@@ -221,5 +237,10 @@ export const installPackageManager = (
 			runtimes.map(({ binDir }) => binDir),
 			limits,
 		);
-		return { name: manager.name, version: manager.version, binDir: Option.some(installed.binDir) };
+		return {
+			name: manager.name,
+			version: manager.version,
+			binDir: Option.some(installed.binDir),
+			verified: installed.verified,
+		};
 	});

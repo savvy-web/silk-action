@@ -94,7 +94,12 @@ const arrange = (
 		}
 		const name = options.name ?? "pnpm";
 		const staged = yield* stageManager(name === "bun" ? "pnpm" : name, (options.script ?? recording)(out));
-		const manager: InstalledPackageManager = { name, version: "1.0.0", binDir: Option.some(staged.binDir) };
+		const manager: InstalledPackageManager = {
+			name,
+			version: "1.0.0",
+			binDir: Option.some(staged.binDir),
+			verified: false,
+		};
 		return { fs, root, out, workspace, temp, staged, manager, install: options.install ?? frozen };
 	});
 
@@ -212,7 +217,7 @@ describe("installDependencies", () => {
 				const bun = yield* arrange();
 				const runtime = yield* stageRuntime("bun", recording(bun.out));
 				yield* call(bun, {
-					manager: { name: "bun", version: "1.4.5", binDir: Option.none() },
+					manager: { name: "bun", version: "1.4.5", binDir: Option.none(), verified: false },
 					runtimes: [{ name: "bun", version: "1.4.5", binDir: runtime.binDir }],
 				});
 				const bunEnv = yield* bun.fs.readFileString(`${bun.out}/env`);
@@ -259,7 +264,7 @@ describe("installDependencies", () => {
 				const runtime = yield* stageRuntime("bun", recording(bun.out));
 				yield* call(bun, {
 					store: "/the/store",
-					manager: { name: "bun", version: "1.4.5", binDir: Option.none() },
+					manager: { name: "bun", version: "1.4.5", binDir: Option.none(), verified: false },
 					runtimes: [{ name: "bun", version: "1.4.5", binDir: runtime.binDir }],
 					environment: { BUN_INSTALL_CACHE_DIR: "/elsewhere" },
 				});
@@ -311,7 +316,7 @@ describe("installDependencies", () => {
 				const bun = yield* stageRuntime("bun", recording(a.out));
 				const runtime: InstalledRuntime = { name: "bun", version: "1.4.5", binDir: bun.binDir };
 				yield* call(a, {
-					manager: { name: "bun", version: "1.4.5", binDir: Option.none() },
+					manager: { name: "bun", version: "1.4.5", binDir: Option.none(), verified: false },
 					runtimes: [runtime],
 				});
 				const argv = lines(yield* a.fs.readFileString(`${a.out}/argv`));
@@ -325,7 +330,7 @@ describe("installDependencies", () => {
 			Effect.gen(function* () {
 				const a = yield* arrange();
 				const exit = yield* Effect.exit(
-					call(a, { manager: { name: "bun", version: "1.4.5", binDir: Option.none() }, runtimes: [] }),
+					call(a, { manager: { name: "bun", version: "1.4.5", binDir: Option.none(), verified: false }, runtimes: [] }),
 				);
 				assert.include(installErrorOf(exit).message, "bun");
 				assert.isFalse(yield* a.fs.exists(`${a.out}/argv`));
@@ -338,7 +343,7 @@ describe("installDependencies", () => {
 			Effect.gen(function* () {
 				const a = yield* arrange({ name: "npm" });
 				const exit = yield* Effect.exit(
-					call(a, { manager: { name: "npm", version: "11.0.0", binDir: Option.none() } }),
+					call(a, { manager: { name: "npm", version: "11.0.0", binDir: Option.none(), verified: false } }),
 				);
 				assert.include(installErrorOf(exit).message, "npm");
 				assert.isFalse(yield* a.fs.exists(`${a.out}/argv`));

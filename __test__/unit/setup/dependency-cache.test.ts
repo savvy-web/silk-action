@@ -87,7 +87,7 @@ const workspaceWith = (files: Readonly<Record<string, string>>) =>
 
 const request = (workspace: string, cache: PlanCache, over: Partial<CacheRequest> = {}): CacheRequest => ({
 	cache,
-	manager: { name: "pnpm", version: "12.10.1", binDir: Option.none() },
+	manager: { name: "pnpm", version: "12.10.1", binDir: Option.none(), verified: false },
 	workspace,
 	host: linux,
 	store: "/home/runner/.local/share/pnpm/store",
@@ -278,7 +278,9 @@ describe("DependencyCache restore over the Actions cache", () => {
 				const workspace = yield* workspaceWith({ "pnpm-lock.yaml": "p", "package-lock.json": "n" });
 				return yield* withCache(cache, (service) =>
 					service.restore(
-						request(workspace, both, { manager: { name: "npm", version: "11.2.0", binDir: Option.none() } }),
+						request(workspace, both, {
+							manager: { name: "npm", version: "11.2.0", binDir: Option.none(), verified: false },
+						}),
 					),
 				);
 			}).pipe(Effect.scoped, Effect.provide(NodeServices.layer));

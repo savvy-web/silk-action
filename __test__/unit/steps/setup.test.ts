@@ -66,6 +66,8 @@ const setUp = (
 		readonly managerFailing?: PackageManagerInstallerError;
 		readonly script?: (runtime: SetupRuntime) => string;
 		readonly managerScript?: string;
+		/** What the kit says about the integrity check on the package manager it answers. */
+		readonly managerVerified?: boolean;
 		readonly environment?: Record<string, string>;
 		readonly cache?: PlanCache;
 		/** What the cache answers to a restore; the request it was asked is recorded. Left out, the cache dies if called. */
@@ -99,7 +101,10 @@ const setUp = (
 						? new ToolInstallerError({ reason: "downloadFailed", subject: "https://example.test/archive" })
 						: (staged.get(call.tool) as { readonly directory: string; readonly binDir: string }),
 				),
-				recordingManagerInstaller(managerCalls, () => options.managerFailing ?? stagedManager),
+				recordingManagerInstaller(
+					managerCalls,
+					() => options.managerFailing ?? { ...stagedManager, verified: options.managerVerified ?? false },
+				),
 			);
 			const requests: Array<{ readonly request: CacheRequest; readonly workspaceFiles: ReadonlyArray<string> }> = [];
 			const saved: Array<{ readonly key: string; readonly value: DependencyCacheState }> = [];
@@ -259,7 +264,7 @@ describe("runSetup", () => {
 			);
 			assert.deepStrictEqual(exit.value.report, {
 				runtimes: [{ name: "node", version: "22.11.0" }],
-				packageManager: { name: "npm", version: "11.0.0" },
+				packageManager: { name: "npm", version: "11.0.0", verified: false },
 			});
 			assert.isFalse("integrity" in (exit.value.report.packageManager ?? {}));
 			assert.deepStrictEqual(exit.value.pathPrepends, [stagedManager.binDir, binDirOf(staged, "node")]);
@@ -273,10 +278,15 @@ describe("runSetup", () => {
 				runtimes: [node],
 				packageManager: new SetupPackageManager({ name: "pnpm", version: "12.10.1", integrity }),
 			});
-			const { exit, managerCalls } = yield* setUp(setup);
+			const { exit, managerCalls } = yield* setUp(setup, { managerVerified: true });
 			assert.isTrue(Exit.isSuccess(exit));
 			if (!Exit.isSuccess(exit)) return;
-			assert.deepStrictEqual(exit.value.report.packageManager, { name: "pnpm", version: "12.10.1", integrity });
+			assert.deepStrictEqual(exit.value.report.packageManager, {
+				name: "pnpm",
+				version: "12.10.1",
+				integrity,
+				verified: true,
+			});
 			assert.deepStrictEqual(
 				managerCalls.map((call) => call.pin),
 				[`pnpm@12.10.1+${integrity}`],
@@ -308,7 +318,11 @@ describe("runSetup", () => {
 				assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
 				if (!Exit.isSuccess(exit)) return;
 				assert.deepStrictEqual(managerCalls, []);
-				assert.deepStrictEqual(exit.value.report.packageManager, { name: "bun", version: "1.4.5" });
+				assert.deepStrictEqual(exit.value.report.packageManager, {
+					name: "bun",
+					version: "1.4.5",
+					verified: false,
+				});
 				assert.deepStrictEqual(exit.value.pathPrepends, [binDirOf(staged, "bun")]);
 			}),
 	);
@@ -379,7 +393,7 @@ describe("runSetup", () => {
 				);
 				assert.deepStrictEqual(exit.value.report, {
 					runtimes: [{ name: "node", version: "22.11.0" }],
-					packageManager: { name: "pnpm", version: "12.10.1" },
+					packageManager: { name: "pnpm", version: "12.10.1", verified: false },
 					install: { mode: "frozen", ignoreScripts: true, cache: "off" },
 				});
 				assert.strictEqual(written.cwd, `${where}\n`);
@@ -426,7 +440,7 @@ describe("runSetup", () => {
 				assert.include(error.message, "exit code 1");
 				assert.deepStrictEqual(error.report, {
 					runtimes: [{ name: "node", version: "22.11.0" }],
-					packageManager: { name: "pnpm", version: "12.10.1" },
+					packageManager: { name: "pnpm", version: "12.10.1", verified: false },
 				});
 				assert.isFalse("install" in error.report);
 			}),

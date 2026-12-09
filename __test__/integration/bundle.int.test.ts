@@ -303,7 +303,12 @@ describe("dist/ run as the runner runs it", () => {
 			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
 		}, 30_000);
 
-		// A package manager the kit finds in the tool cache is used as it is (nothing is downloaded), so a seed
+		// A package manager the kit finds in the tool cache is a hit, with nothing downloaded, when the plan gave
+		// no integrity (any entry) or when the entry holds a record of that integrity (`.effected-integrity.json`).
+		// An entry with no record is NOT a hit for a plan with an integrity: the kit downloads it again, which
+		// needs the network, so the seeds below carry no record and every plan that uses them gives no integrity
+		// (`verified: false`); the entry that does carry a record is the one seeded for the integrity plan, and the
+		// reinstall path is the unit tests' and the real-runner step's. A seed
 		// holding the layout the kit reads proves the whole path with no network: `package.json` naming the
 		// bin and one `@pnpm/exe.*` native package (the mark of pnpm 12's layout), and a bin that is not
 		// pnpm's placeholder (a file that begins `#!`). The kit writes the `.bin` shim on a hit.
@@ -379,7 +384,7 @@ describe("dist/ run as the runner runs it", () => {
 			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:success", "operations:success"]);
 			assert.deepStrictEqual(result.setup, {
 				runtimes: [{ name: "node", version: "22.11.0" }],
-				packageManager: { name: "pnpm", version: "12.10.1" },
+				packageManager: { name: "pnpm", version: "12.10.1", verified: false },
 			});
 			// The seeded manager ran, not a downloaded one, and its directory is the head of PATH.
 			const lines = linesOf(run.main.stdout);
@@ -389,6 +394,30 @@ describe("dist/ run as the runner runs it", () => {
 			assert.match(head, /[\\/]pnpm[\\/]12\.10\.1[\\/][^\\/]+[\\/]\.bin$/u);
 			assert.include(lines, `${head}/pnpm`);
 			assert.include(run.main.stdout, "Set up node 22.11.0, pnpm 12.10.1");
+			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+		}, 30_000);
+
+		it("a plan with an integrity takes a tool-cache entry whose record holds it, and says it was verified", async () => {
+			const integrity = `sha512.${"c".repeat(128)}`;
+			const entry = seededPnpm("12.10.1");
+			const plan = withSetup({ ...pnpmSetup, packageManager: { name: "pnpm", version: "12.10.1", integrity } }, [
+				{ id: "version", command: "pnpm --version" },
+			]);
+			const run = await runBundleAsync({
+				distDir,
+				inputs: runnerInputs({ plan: JSON.stringify(plan) }),
+				toolCache: [
+					...seeded,
+					{ ...entry, files: { ...entry.files, ".effected-integrity.json": JSON.stringify({ package: integrity }) } },
+				],
+			});
+			assert.strictEqual(run.main.status, 0, run.main.stdout + run.main.stderr);
+			const result = await resultOf(run, "setup, package manager from the cache with a record");
+			assert.deepStrictEqual(result.setup, {
+				runtimes: [{ name: "node", version: "22.11.0" }],
+				packageManager: { name: "pnpm", version: "12.10.1", integrity, verified: true },
+			});
+			assert.include(linesOf(run.main.stdout), "12.10.1");
 			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
 		}, 30_000);
 
@@ -427,7 +456,7 @@ describe("dist/ run as the runner runs it", () => {
 			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:success", "operations:success"]);
 			assert.deepStrictEqual(result.setup, {
 				runtimes: [{ name: "node", version: "22.11.0" }],
-				packageManager: { name: "pnpm", version: "12.10.1" },
+				packageManager: { name: "pnpm", version: "12.10.1", verified: false },
 				install: { mode: "frozen", ignoreScripts: true, cache: "off" },
 			});
 			const lines = linesOf(run.main.stdout);
@@ -456,7 +485,7 @@ describe("dist/ run as the runner runs it", () => {
 			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:failure"]);
 			assert.deepStrictEqual(result.setup, {
 				runtimes: [{ name: "node", version: "22.11.0" }],
-				packageManager: { name: "pnpm", version: "12.10.1" },
+				packageManager: { name: "pnpm", version: "12.10.1", verified: false },
 			});
 			assert.deepStrictEqual(
 				(result.operations as ReadonlyArray<{ id: string; conclusion: string }>).map(
