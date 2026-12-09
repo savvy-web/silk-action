@@ -412,7 +412,8 @@ describe("PlanSource.layerRemote", () => {
 		);
 	}
 
-	for (const status of [400, 401, 403, 404, 422]) {
+	// 408 is in the list on purpose: core's transient set retries it, and neither this action's rule nor the kit's does.
+	for (const status of [400, 401, 403, 404, 408, 422]) {
 		it.effect(`remote: a token request refused with ${status} is permanent: one call, oidc, no hint`, () =>
 			Effect.gen(function* () {
 				const calls = { count: 0 };
@@ -426,18 +427,6 @@ describe("PlanSource.layerRemote", () => {
 			}),
 		);
 	}
-
-	it.effect("remote: a refusal that names no status is not retried", () =>
-		Effect.gen(function* () {
-			const calls = { count: 0 };
-			const { exit } = yield* resolveWithIssuer(queuedIssuer([new OidcTokenError({ reason: "refused" })], calls), [
-				ok(),
-			]);
-			const error = failureOf(exit);
-			assert.strictEqual(error.detail, "refused");
-			assert.strictEqual(calls.count, 1);
-		}),
-	);
 
 	for (const reason of ["malformedResponse", "malformedToken", "missingClaims"] as const) {
 		it.effect(`remote: a token that is ${reason} is not retried`, () =>

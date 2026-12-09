@@ -9,7 +9,8 @@
  * @module bot/request
  */
 
-import type { OidcTokenError, OidcTokenIssuer } from "@effected/github-actions";
+import type { OidcTokenIssuer } from "@effected/github-actions";
+import { OidcTokenError } from "@effected/github-actions";
 import type { Context } from "effect";
 import { Data, Effect } from "effect";
 import type { HttpClient, HttpClientResponse } from "effect/http";
@@ -49,26 +50,26 @@ export const isTransientStatus = (status: number): boolean => status === 429 || 
  * What a failed token request tells the caller, as `[detail, transient]`.
  *
  * @remarks
- * `transient` is the rule the action applies to the bot itself: no answer, a
- * 429 or a 5xx are worth another attempt, and any other refusal is permanent.
- * The switch has no default over the kit's reason union, so a reason added or
+ * `transient` is the kit's own rule, `OidcTokenError.isTransient`: no answer, a
+ * 429 or a 5xx are worth another attempt, and any other refusal (a 408
+ * included) is permanent. It names the same statuses as the rule this action
+ * applies to the bot's own responses ({@link isTransientStatus}). The
+ * switch has no default over the kit's reason union, so a reason added or
  * renamed upstream fails to compile here instead of falling through a string
  * comparison. `detail` is the reason literal, with the status after `refused`:
  * never text from the token service.
  */
 const classifyToken = (error: OidcTokenError): readonly [detail: string, transient: boolean] => {
+	const transient = OidcTokenError.isTransient(error);
 	switch (error.reason) {
-		case "unreachable":
-			return [error.reason, true];
 		case "refused":
-			return error.status === undefined
-				? [error.reason, false]
-				: [`${error.reason} ${error.status}`, isTransientStatus(error.status)];
+			return [`${error.reason} ${error.status}`, transient];
+		case "unreachable":
 		case "unavailable":
 		case "malformedResponse":
 		case "malformedToken":
 		case "missingClaims":
-			return [error.reason, false];
+			return [error.reason, transient];
 	}
 };
 
