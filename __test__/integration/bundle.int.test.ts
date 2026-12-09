@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { assert, describe, it } from "@effect/vitest";
-import { RunResultIdentity } from "../../src/schema/result.js";
+import { ResultIdentity } from "../../src/contract/identity.js";
 import { readManifest, runnerInputs } from "../utils/manifest.js";
 import { runBundle } from "../utils/runner.js";
 
@@ -30,7 +30,7 @@ const bundles = ["main.js", "post.js"].map((file) => ({
 }));
 
 /** The committed JSON Schema document the payload names. */
-const committedDocument = JSON.parse(readFileSync(`${repoRoot}schemas/${RunResultIdentity.fileName}`, "utf8")) as {
+const committedDocument = JSON.parse(readFileSync(`${repoRoot}schemas/${ResultIdentity.fileName}`, "utf8")) as {
 	readonly $id: string;
 	readonly $ref: string;
 	readonly $defs: Record<string, { readonly required: ReadonlyArray<string> }>;
@@ -47,10 +47,11 @@ describe("dist/ run as the runner runs it", () => {
 		assert.strictEqual(main.outputs.greeting, "Hello, world.");
 		const result = JSON.parse(main.outputs.result ?? "null") as Record<string, unknown>;
 		assert.deepStrictEqual(result, {
-			$schema: RunResultIdentity.$id,
-			greeting: "Hello, world.",
-			summaryWritten: true,
-			dryRun: false,
+			$schema: ResultIdentity.$id,
+			planId: "",
+			conclusion: "failure",
+			phases: [],
+			operations: [],
 		});
 
 		// The payload names the committed document, and carries exactly the

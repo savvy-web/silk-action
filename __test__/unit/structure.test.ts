@@ -119,3 +119,26 @@ describe("test placement", () => {
 		);
 	});
 });
+
+describe("contract purity", () => {
+	it("src/contract imports only effect and @effected/schemastore", () => {
+		// The contract is meant to move to its own package unchanged: nothing
+		// here may reach into the action, the runner kit or node.
+		const sources = walk(join(repoRoot, "src", "contract"), (name) => name.endsWith(".ts"));
+		assert.isAbove(sources.length, 0, "found no contract sources to check");
+		const offenders: Array<string> = [];
+		for (const file of sources) {
+			const source = readFileSync(file, "utf8");
+			for (const match of source.matchAll(/(?:from|import\()\s*"([^"]+)"/g)) {
+				const specifier = match[1] ?? "";
+				const allowed =
+					specifier === "effect" ||
+					specifier.startsWith("effect/") ||
+					specifier === "@effected/schemastore" ||
+					specifier.startsWith("./");
+				if (!allowed) offenders.push(`${file.slice(repoRoot.length)}: ${specifier}`);
+			}
+		}
+		assert.deepStrictEqual(offenders, []);
+	});
+});

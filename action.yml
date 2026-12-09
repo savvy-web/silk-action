@@ -35,7 +35,7 @@ outputs:
     description: The rendered greeting. Empty when the run failed before greeting.
   result:
     description: >-
-      The structured run result, as JSON. Validated by the versioned document the payload names in its own `$schema` field (schemas/<version>/github-action-template-<version>.json); generated from the same Effect Schema the action encodes it through.
+      The structured run result, as JSON. Validated by the versioned document the payload names in its own `$schema` field (schemas/<version>/silk-result-<version>.json); generated from the same Effect Schema the action encodes it through.
 runs:
   using: node24
   main: dist/main.js

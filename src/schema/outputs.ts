@@ -1,7 +1,7 @@
 import type { ActionOutputError } from "@effected/github-actions";
 import { ActionOutputs } from "@effected/github-actions";
 import { Effect } from "effect";
-import { RunResult, toRunResult } from "./result.js";
+import { RunResult, emptyResult } from "../contract/result.js";
 
 /**
  * The `action.yml` output names, verbatim, as a const tuple.
@@ -23,10 +23,9 @@ export type OutputName = (typeof OUTPUT_NAMES)[number];
  *
  * @remarks
  * This is the action's INTERNAL model, not its published contract: the
- * structured `result` output is `schema/result.ts`'s {@link RunResult}, and
- * `toRunResult` is the one projection between them. Keeping the two apart is
- * what lets this model change shape without moving a contract downstream
- * consumers pin.
+ * structured `result` output is `contract/result.ts`'s {@link RunResult}.
+ * Until the plan executor replaces this demo, the `result` output is always
+ * {@link emptyResult} whatever the model holds.
  */
 export interface OutputsModel {
 	readonly greeting: string;
@@ -58,10 +57,11 @@ export const initialOutputs: OutputsModel = {
  * via `setJson`, which takes the schema as its ENCODER — the same `RunResult`
  * value `schemastore.config.ts` publishes a JSON Schema document
  * from, so the emitted payload and the committed document cannot disagree.
+ * The demo has no plan to report on, so it publishes {@link emptyResult}.
  */
 export const emitOutputs = (model: OutputsModel): Effect.Effect<void, ActionOutputError, ActionOutputs> =>
 	Effect.gen(function* () {
 		const outputs = yield* ActionOutputs;
 		yield* outputs.set("greeting", model.greeting);
-		yield* outputs.setJson("result", toRunResult(model), RunResult);
+		yield* outputs.setJson("result", emptyResult, RunResult);
 	});

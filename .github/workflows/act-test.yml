@@ -60,12 +60,11 @@ jobs:
           REHEARSAL: ${{ steps.rehearsal.outputs.result }}
         run: |
           test "$GREETING" = "Hello, act!"
-          # The structured output is JSON: assert on the parsed payload.
-          echo "$RESULT" | jq -e '.greeting == "Hello, act!"'
-          echo "$RESULT" | jq -e '.summaryWritten == true'
-          echo "$RESULT" | jq -e '.dryRun == false'
-          echo "$REHEARSAL" | jq -e '.greeting == "Hello, act, Ada and Grace."'
-          echo "$REHEARSAL" | jq -e '.summaryWritten == false and .dryRun == true'
+          # The structured output is JSON: assert on the parsed payload. Until
+          # the plan executor replaces the demo it is the empty baseline.
+          for payload in "$RESULT" "$REHEARSAL"; do
+            echo "$payload" | jq -e '.planId == "" and .conclusion == "failure" and .phases == [] and .operations == []'
+          done
 
       # Validate each payload against the document it names in `$schema`, read
       # from THIS checkout — so a payload naming a document nobody committed,

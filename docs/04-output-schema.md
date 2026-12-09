@@ -6,16 +6,16 @@ The `greeting` output is a plain string. The `result` output is **JSON with a pu
 
 | Path | Role |
 | --- | --- |
-| `src/schema/result.ts` | `RunResultIdentity` (a `HostedSchema`: where the document lives and which version is current), `RunResult` (the one `Schema.Class` — the codec `setJson` encodes through AND the source the document is generated from) and `toRunResult` (the pure projection from the internal model). |
+| `src/contract/identity.ts`, `src/contract/result.ts` | `ResultIdentity` (a `HostedSchema`: where the document lives and which version is current) and `RunResult` (the one `Schema.Class` — the codec `setJson` encodes through AND the source the document is generated from), with `emptyResult`, the baseline that says nothing ran. The plan and event documents sit beside it. |
 | `src/schema/outputs.ts` | `emitOutputs` passes `RunResult` to `ActionOutputs.setJson`, which takes the schema as its **encoder**. |
-| `schemastore.config.ts` | The `defineConfig` value `effected schema` reads: one entry, keyed by `RunResultIdentity.name`, `hosted: RunResultIdentity`, `drift: "open"`. |
-| `schemas/<version>/github-action-template-<version>.json` | The committed document. Generated; never hand-edited. |
+| `schemastore.config.ts` | The `defineConfig` value `effected schema` reads: one entry per document, keyed by each identity's `name`, `hosted` by that identity, `drift: "open"`. |
+| `schemas/<version>/silk-result-<version>.json` | The committed document. Generated; never hand-edited. |
 
 ## One identity, one schema
 
-`RunResultIdentity` is declared once, beside the schema it names, and read twice: every payload asserts its `$id` as `$schema` (a `Schema.Literal`, so a payload can only ever name the document that validates it), and `schemastore.config.ts` hands the same value to `defineConfig` as `hosted`. The committed document's `$id`, its write path (`schemas/<version>/<name>-<version>.json`) and the URL every payload carries all derive from that one value — nothing is spelled by hand, so there is nothing to keep in sync and no test pinning two URLs equal.
+`ResultIdentity` is declared once, beside the schema it names, and read twice: every payload asserts its `$id` as `$schema` (a `Schema.Literal`, so a payload can only ever name the document that validates it), and `schemastore.config.ts` hands the same value to `defineConfig` as `hosted`. The committed document's `$id`, its write path (`schemas/<version>/<name>-<version>.json`) and the URL every payload carries all derive from that one value — nothing is spelled by hand, so there is nothing to keep in sync and no test pinning two URLs equal.
 
-`RunResult` is likewise one schema used twice: `setJson`'s encoder and the config entry's `schema`. Two schemas describing "the same" output drift independently; one used for both never can. What absorbs internal churn is `toRunResult`, a plain total function from the action's internal `OutputsModel` to the published shape — so a model change is a compile error at that one call site rather than a silently changed contract downstream.
+`RunResult` is likewise one schema used twice: `setJson`'s encoder and the config entry's `schema`. Two schemas describing "the same" output drift independently; one used for both never can.
 
 `@effected/schemastore` is therefore a runtime `dependency` (the action reads the identity from it) while `@effected/plugin` — the `effected` tool, which carries the ajv engine — stays a `devDependency`. The two must carry the same `@effected/schemastore` version (the identity is version-stamped and the tool refuses a mismatch with exit `2`), which is why `package.json` takes `@effected/plugin` from the `catalog:effected:exact` catalog. The bundle-truth integration test (`__test__/integration/bundle.int.test.ts`) asserts no engine reaches `dist/`.
 
@@ -38,7 +38,7 @@ The entry ships `drift: "open"`. Under the open rules the schema **regenerates i
 
 From then on a published label never changes its contract in place. Under the default `semantic` rules, a contract change (anything a validator asserts, including `default`, `examples`, `readOnly`, `writeOnly`) makes `build` and `check` exit `1` and write nothing, naming the label to bump to (`needs a version bump`). An annotation-only change (a `description` edit) still rewrites the file in place. The response to drift is a version bump, never `--force`:
 
-1. Append the suggested label to `RunResultIdentity`'s `versions` in `src/schema/result.ts` — `versions: ["1.0.0", "1.1.0"]`. The newest label is current; the previous one becomes a **frozen** file the command verifies on every run (it exists and declares its derived `$id`) and never regenerates.
+1. Append the suggested label to the identity's `versions` in `src/contract/identity.ts` — `versions: ["1.0.0", "1.1.0"]`. The newest label is current; the previous one becomes a **frozen** file the command verifies on every run (it exists and declares its derived `$id`) and never regenerates.
 2. Run `pnpm schema:build` and commit the new document beside the old one. Payloads now carry the new `$id` automatically.
 
 ## When the check goes red
@@ -62,14 +62,14 @@ Never hand-edit the committed document to make the check pass. That is the one a
 An action that publishes only scalar outputs has no contract to version and should not carry this machinery. To remove it completely:
 
 1. **`action.yml`** — delete the `result` output.
-2. **`src/schema/result.ts`** — delete the file.
+2. **`src/contract/`** — delete the files.
 3. **`src/schema/outputs.ts`** — drop `"result"` from `OUTPUT_NAMES`, the `setJson` call from `emitOutputs`, and the `result.js` import.
 4. **`schemas/`** and **`schemastore.config.ts`** — delete both.
 5. **`package.json`** — remove `@effected/schemastore` from `dependencies`, and the `schema:build` / `schema:check` scripts (keep `@effected/plugin`: it is also the action builder). Run `pnpm install`.
 6. **`turbo.json`** — delete the `schema:build` task and drop it from `build:prod`'s `dependsOn`.
 7. **`.github/workflows/test.yml`** — delete the `schema-freshness` job.
 8. **`.github/workflows/act-test.yml`** — delete the `result` assertions and the "Validate the result payloads" step.
-9. **Tests** — delete `__test__/unit/schema/result.test.ts`; remove the `result` assertions from `schema/outputs.test.ts`, `program.test.ts` and `integration/bundle.int.test.ts` (including the committed-document read).
+9. **Tests** — delete `__test__/unit/contract/result.test.ts`; remove the `result` assertions from `schema/outputs.test.ts`, `program.test.ts` and `integration/bundle.int.test.ts` (including the committed-document read).
 10. **Docs** — delete this chapter and its entries in `docs/README.md`, `docs/01-getting-started.md`, `README.md`, and the `schemastore.config.ts` / `schema:*` lines in `CLAUDE.md` and `src/CLAUDE.md`.
 
 Then run `pnpm typecheck`, `pnpm test` and `pnpm build`: the output-mirror test and the dependency-honesty test fail loudly on anything missed.

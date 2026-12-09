@@ -99,6 +99,9 @@ export class Plan extends Schema.Class<Plan>("Plan")(
 				"Default false: every operation runs even after an earlier one failed. True: the rest are reported skipped.",
 		}),
 		operations: Schema.Array(RunOperation)
+			.annotate({
+				description: "The ordered operations, possibly none. Ids are unique within the plan.",
+			})
 			.check(
 				Schema.makeFilter(
 					(operations: ReadonlyArray<RunOperation>) => {
@@ -113,10 +116,7 @@ export class Plan extends Schema.Class<Plan>("Plan")(
 					},
 					{ description: "Operation ids are unique within the plan." },
 				),
-			)
-			.annotate({
-				description: "The ordered operations, possibly none. Ids are unique within the plan.",
-			}),
+			),
 	}).annotate({
 		title: "Silk plan",
 		description: "A plan for the silk-action executor: what to check out and the operations to run, in order.",

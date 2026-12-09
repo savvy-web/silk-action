@@ -1,8 +1,8 @@
 import { assert, describe, it } from "@effect/vitest";
 import { ActionEnvironment, ActionInput, ActionLogger } from "@effected/github-actions";
 import { Effect, Exit, Layer } from "effect";
+import { emptyResult } from "../../src/contract/result.js";
 import { program } from "../../src/program.js";
-import { RunResultIdentity } from "../../src/schema/result.js";
 import type { ActionOutputsRecording, ActionStateRecording, LogLine } from "../utils/doubles.js";
 import { actionOutputsTestLayer, actionStateTestLayer, captureLogger } from "../utils/doubles.js";
 import { runnerInputs } from "../utils/manifest.js";
@@ -51,6 +51,9 @@ const resultPayload = (recording: ActionOutputsRecording, index = -1): Record<st
 	return JSON.parse(write.value) as Record<string, unknown>;
 };
 
+/** The `result` output while the demo runs: the empty baseline, whatever the run did. */
+const emptyPayload = JSON.parse(JSON.stringify(emptyResult)) as Record<string, unknown>;
+
 describe("program", () => {
 	it.effect("greets, saves state, publishes outputs and reports", () =>
 		Effect.gen(function* () {
@@ -63,12 +66,7 @@ describe("program", () => {
 			assert.isTrue(lines.some((line) => line.message.includes("Greeting composed: Hello, world.")));
 			// Outputs: the folded model.
 			assert.strictEqual(output(outputs, "greeting"), "Hello, world.");
-			assert.deepStrictEqual(resultPayload(outputs), {
-				$schema: RunResultIdentity.$id,
-				greeting: "Hello, world.",
-				summaryWritten: true,
-				dryRun: false,
-			});
+			assert.deepStrictEqual(resultPayload(outputs), emptyPayload);
 			// Cross-phase state was saved under the declared key.
 			assert.isTrue(state.entries.has("startTime"));
 		}),
@@ -97,7 +95,7 @@ describe("program", () => {
 		}),
 	);
 
-	it.effect("logs the SKIPPED reason and folds the default when the summary is disabled", () =>
+	it.effect("logs the SKIPPED reason when the summary is disabled", () =>
 		Effect.gen(function* () {
 			const { exit, outputs, lines } = yield* runProgram({ "write-summary": "false" });
 			assert.isTrue(Exit.isSuccess(exit));
@@ -106,7 +104,7 @@ describe("program", () => {
 					line.message.includes("Step: Write job summary — SKIPPED: disabled by the write-summary input"),
 				),
 			);
-			assert.strictEqual(resultPayload(outputs).summaryWritten, false);
+			assert.strictEqual(outputs.summaries.length, 0);
 		}),
 	);
 
@@ -115,12 +113,7 @@ describe("program", () => {
 			const { exit, outputs } = yield* runProgram({ "dry-run": "true" });
 			assert.isTrue(Exit.isSuccess(exit));
 			assert.strictEqual(outputs.summaries.length, 0);
-			assert.deepStrictEqual(resultPayload(outputs), {
-				$schema: RunResultIdentity.$id,
-				greeting: "Hello, world.",
-				summaryWritten: false,
-				dryRun: true,
-			});
+			assert.deepStrictEqual(resultPayload(outputs), emptyPayload);
 		}),
 	);
 
@@ -138,12 +131,7 @@ describe("program", () => {
 				["greeting", "result", "greeting", "result"],
 			);
 			assert.strictEqual(outputs.sets[0]?.value, "");
-			assert.deepStrictEqual(resultPayload(outputs, 0), {
-				$schema: RunResultIdentity.$id,
-				greeting: "",
-				summaryWritten: false,
-				dryRun: false,
-			});
+			assert.deepStrictEqual(resultPayload(outputs, 0), emptyPayload);
 		}),
 	);
 
@@ -160,7 +148,7 @@ describe("program", () => {
 				["greeting", "result"],
 			);
 			assert.strictEqual(output(outputs, "greeting"), "");
-			assert.strictEqual(resultPayload(outputs).greeting, "");
+			assert.deepStrictEqual(resultPayload(outputs), emptyPayload);
 		}),
 	);
 
@@ -172,7 +160,7 @@ describe("program", () => {
 			// and nothing re-publishes it afterwards.
 			assert.strictEqual(outputs.sets.length, 2);
 			assert.strictEqual(output(outputs, "greeting"), "");
-			assert.strictEqual(resultPayload(outputs).summaryWritten, false);
+			assert.deepStrictEqual(resultPayload(outputs), emptyPayload);
 		}),
 	);
 });

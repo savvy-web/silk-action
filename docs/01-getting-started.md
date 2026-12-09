@@ -13,7 +13,7 @@ This template is a **working** GitHub Action built on the [`@effected`](https://
 | `src/layers/app.ts` | Only what `Action.run`'s default runtime omits. Config-dependent layers take decided values (`makeAppLayer(dryRun)`). |
 | `src/schema/inputs.ts` | `INPUT_NAMES` + `readInputs`: decoded once, validated once, tested separately. `guests` is the live line-list example (`ActionInput.list`). |
 | `src/schema/outputs.ts` | `OUTPUT_NAMES` + the all-disabled baseline + `emitOutputs` (every output exactly once; the baseline is written **before any work**). |
-| `src/schema/result.ts` | The structured `result` output's published contract: one `HostedSchema` identity, one `Schema.Class`, and a pure projection. |
+| `src/contract/` | The published documents (plan, event, `result`): one `HostedSchema` identity and one `Schema.Class` each. |
 | `schemastore.config.ts` | Declares the committed JSON Schema for `result`, built from that same class and identity by `effected schema build`. See [the output-schema chapter](./04-output-schema.md). |
 | `effected.toml` | The `[action]` tables `effected action build` (from `@effected/plugin`) reads: the `main`/`post` entries, build options, and the `persistLocal` copy to `.github/actions/local/`. |
 | `src/shims/` | Tracked local stand-ins for kit surfaces checked absent — today `step-debug.ts` (step debugging → `Debug` log level). See the shim register in `CLAUDE.md`. |
@@ -31,7 +31,7 @@ pnpm test            # vitest + strict coverage; the structural guards run here
 pnpm build           # turbo → types:check + schema:build → effected action build → dist/ + .github/actions/local/
 pnpm local           # run the built dist/ main then post over temp runner files (input=value …, --debug)
 pnpm validate        # effected action build --check: validates effected.toml + action.yml, fails if the committed bundles are stale
-pnpm schema:build    # regenerate schemas/ from src/schema/result.ts (effected schema build)
+pnpm schema:build    # regenerate schemas/ from src/contract/ (effected schema build)
 pnpm schema:check    # the drift gate, on its own (effected schema check; CI runs it)
 ```
 
@@ -41,7 +41,7 @@ pnpm schema:check    # the drift gate, on its own (effected schema check; CI run
 
 1. **Freeze the I/O contract first.** Edit `action.yml`, then let the failing sync tests walk you through `schema/inputs.ts` and `schema/outputs.ts` — names AND defaults are checked against the manifest. Prefer line-list inputs (`guests` is the example); reach for a JSON input only for genuinely nested structure — and then publish its schema (the `effected` plugin's skills cover this).
 2. **Add a step per concern** under `src/steps/`, deciding its failure posture at design time: fail the job, degrade to a warning (see `write-summary.ts`), or double-net it (see `post.ts`). An error class exists only if the step constructs it.
-3. **Publish structured output through one schema and one identity.** `src/schema/result.ts` is both the `setJson` encoder and the source the committed JSON Schema is generated from, and its `HostedSchema` names the document; never write a second shape for it. Drop the entry's `drift: "open"` at your first real release. No structured output? [Remove it](./04-output-schema.md#remove-the-structured-output).
+3. **Publish structured output through one schema and one identity.** `src/contract/result.ts` is both the `setJson` encoder and the source the committed JSON Schema is generated from, and its `HostedSchema` names the document; never write a second shape for it. Drop the entry's `drift: "open"` at your first real release. No structured output? [Remove it](./04-output-schema.md#remove-the-structured-output).
 4. **Keep every rendered string in `format.ts`** and every skipped step logging `Step: X — SKIPPED: <reason>` — the program suite asserts on the log stream.
 5. **Add services to `makeAppLayer`** only when the default runtime doesn't already provide them — and keep `__test__/unit/layers/app.test.ts` green: it is a compile-time, two-sided proof that neither the layer nor the program requires anything `Action.run` does not supply.
 6. Need GitHub App credentials? Follow [the App-auth chapter](./02-github-app-auth.md).
