@@ -32,6 +32,26 @@ export class SummaryWriteError extends Data.TaggedError("SummaryWriteError")<{
 }> {}
 
 /**
+ * Appends markdown to the job summary, shaping a refusal from the runner as a
+ * {@link SummaryWriteError}. The caller decides what that error becomes: a
+ * warning, in every step that writes a summary.
+ */
+export const appendSummary = (content: string): Effect.Effect<void, SummaryWriteError, ActionOutputs> =>
+	Effect.gen(function* () {
+		const outputs = yield* ActionOutputs;
+		yield* outputs.summary(content).pipe(
+			Effect.mapError(
+				(cause) =>
+					new SummaryWriteError({
+						reason: "write-failed",
+						message: String(cause),
+						cause,
+					}),
+			),
+		);
+	});
+
+/**
  * What the write-summary step did.
  */
 export interface WriteSummaryResult {
@@ -53,19 +73,8 @@ export const writeSummary = (params: {
 			yield* Effect.logInfo(formatSkipped("Write job summary", "disabled by the write-summary input"));
 			return { written: false };
 		}
-		const outputs = yield* ActionOutputs;
 		const dryRun = yield* DryRun;
-		const write = outputs.summary(buildSummaryPanel(params.outputs)).pipe(
-			Effect.as(true),
-			Effect.mapError(
-				(cause) =>
-					new SummaryWriteError({
-						reason: "write-failed",
-						message: String(cause),
-						cause,
-					}),
-			),
-		);
+		const write = appendSummary(buildSummaryPanel(params.outputs)).pipe(Effect.as(true));
 		const written = yield* dryRun
 			.guard("append the greeting panel to the job summary", write, false)
 			.pipe(

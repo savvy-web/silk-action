@@ -13,6 +13,7 @@
  */
 
 import { GitHubMarkdown } from "@effected/github-actions";
+import type { OperationResult, RunResult } from "./contract/result.js";
 import type { Inputs } from "./schema/inputs.js";
 import type { OutputsModel } from "./schema/outputs.js";
 
@@ -84,3 +85,53 @@ export const formatDecodedInputs = (inputs: Inputs): string => `Decoded inputs: 
  */
 export const formatDurationLine = (elapsedMs: number): string =>
 	`Action completed in ${(elapsedMs / 1000).toFixed(2)}s`;
+
+/**
+ * A duration for a person: whole milliseconds below one second, otherwise
+ * seconds to one decimal. It stays in seconds past a minute (`125.3 s`).
+ *
+ * @remarks
+ * Rounds to a whole millisecond first, so `999.6` is `1.0 s` and never
+ * `1000 ms`. The seconds rounding is `toFixed(1)`: `59999` is `60.0 s`.
+ */
+export const formatDuration = (ms: number): string => {
+	const whole = Math.round(ms);
+	return whole < 1000 ? `${whole} ms` : `${(whole / 1000).toFixed(1)} s`;
+};
+
+/**
+ * One operation as a log line: `<name>: <conclusion>`, with ` (exit <code>)`
+ * when there is a code (zero is a code).
+ */
+export const operationLine = (result: OperationResult, name: string): string =>
+	`${name}: ${result.conclusion}${result.exitCode === undefined ? "" : ` (exit ${result.exitCode})`}`;
+
+/**
+ * The warning logged when the job summary could not be written.
+ */
+export const formatSummaryDegraded = (message: string): string => `Job summary degraded to a warning: ${message}`;
+
+/**
+ * The run summary: a heading with the run's conclusion and, when any
+ * operation ran or was skipped, a table with one row per operation.
+ *
+ * @remarks
+ * `names` maps an operation id to its display name; an id with no entry is
+ * shown as itself. A name comes from the plan, which is not ours to trust as
+ * markdown, so it is rendered as inline code: `GitHubMarkdown` widens the
+ * delimiter around a backtick, shows markup literally, and escapes a pipe so
+ * it cannot shift the columns. `Exit` is empty when there is no code.
+ */
+export const buildRunSummary = (result: RunResult, names: Readonly<Record<string, string>>): string => {
+	const heading = GitHubMarkdown.heading(`Silk: ${result.conclusion}`);
+	if (result.operations.length === 0) {
+		return heading;
+	}
+	const rows = result.operations.map((operation) => [
+		GitHubMarkdown.code(names[operation.id] ?? operation.id),
+		operation.conclusion,
+		operation.exitCode === undefined ? "" : String(operation.exitCode),
+		formatDuration(operation.durationMs),
+	]);
+	return [heading, GitHubMarkdown.table(["Operation", "Conclusion", "Exit", "Duration"], rows)].join("\n\n");
+};
