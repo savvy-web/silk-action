@@ -1,7 +1,8 @@
+import { tmpdir } from "node:os";
 import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
 import { AmbientPackageManager, PackageManagerInstaller, PackageManagerInstallerError } from "@effected/github-actions";
-import { Cause, Duration, Effect, Exit, Option } from "effect";
+import { Cause, Duration, Effect, Exit, FileSystem, Option } from "effect";
 import { SetupPackageManager } from "../../../src/contract/setup.js";
 import { SetupError } from "../../../src/setup/error.js";
 import type { Host } from "../../../src/setup/host.js";
@@ -12,6 +13,9 @@ import { managerVersionScript, recordingManagerInstaller, stageManager } from ".
 import { stageRuntime, versionScript } from "../../utils/runtimes.js";
 
 const LINUX: Host = { platform: "linux", arch: "x64" };
+
+/** A directory that exists, for a probe that does not care where it runs. */
+const CWD = tmpdir();
 
 const HEX = "a".repeat(128);
 const INTEGRITY = `sha512.${HEX}`;
@@ -50,7 +54,7 @@ const install = (
 			);
 			const calls: Array<InstallCall> = [];
 			const exit = yield* Effect.exit(
-				installPackageManager(manager, runtimes, LINUX, options.environment ?? {}).pipe(
+				installPackageManager(manager, runtimes, LINUX, options.environment ?? {}, CWD).pipe(
 					Effect.provide(recordingManagerInstaller(calls, () => options.failWith ?? staged)),
 				),
 			);
@@ -119,24 +123,82 @@ describe("installPackageManager: the kit fails", () => {
 		);
 	}
 
-	it.live("an integrity mismatch is plainly one: it says the download does not match the plan's integrity", () =>
-		Effect.gen(function* () {
-			const mismatch = new PackageManagerInstallerError({
+	// The three shapes the kit really raises `integrityMismatch` in (`PackageManagerInstaller.js`): the
+	// wrapper tarball against the pin (`expected` is the pin's own integrity, `actual` what was measured),
+	// pnpm 12's native binary against the registry's record (`expected` is the registry's digest, the
+	// plan's integrity or none at all), and the could-not-verify arm (a packument that cannot be read or
+	// lists no usable SRI, a failed hash): no `expected` and no `actual`.
+	describe("an integrity mismatch says which integrity it is about", () => {
+		const REGISTRY = `sha512.${"d".repeat(128)}`;
+		const MEASURED = `sha512.${"e".repeat(128)}`;
+		const mismatch = (fields: { readonly expected?: string; readonly actual?: string }) =>
+			new PackageManagerInstallerError({
 				reason: "integrityMismatch",
 				name: "pnpm",
 				version: "12.10.1",
+				subject: "https://registry.example.test/x.tgz SUBJECT-TEXT",
+				...fields,
 			});
-			const other = new PackageManagerInstallerError({ reason: "downloadFailed", name: "pnpm", version: "12.10.1" });
-			const said = setupErrorOf(
-				(yield* install(managerOf("pnpm", "12.10.1", INTEGRITY), [node], { failWith: mismatch })).exit,
-			);
-			const otherSaid = setupErrorOf(
-				(yield* install(managerOf("pnpm", "12.10.1", INTEGRITY), [node], { failWith: other })).exit,
-			);
-			assert.include(said.message, "does not match the integrity");
-			assert.notInclude(otherSaid.message, "does not match the integrity");
-		}),
-	);
+		const said = (manager: SetupPackageManager, failWith: PackageManagerInstallerError) =>
+			Effect.gen(function* () {
+				const error = setupErrorOf((yield* install(manager, [node], { failWith })).exit);
+				for (const hidden of [INTEGRITY, REGISTRY, MEASURED, "SUBJECT-TEXT", "registry.example.test"]) {
+					assert.notInclude(error.message, hidden);
+				}
+				return error.message;
+			});
+
+		it.live("the download does not match the integrity the plan gave", () =>
+			Effect.gen(function* () {
+				const message = yield* said(
+					managerOf("pnpm", "12.10.1", INTEGRITY),
+					mismatch({ expected: INTEGRITY, actual: MEASURED }),
+				);
+				assert.include(message, "does not match the integrity the plan gave");
+			}),
+		);
+
+		it.live("a digest the plan did not give did not match: the registry's record, with a plan integrity present", () =>
+			Effect.gen(function* () {
+				const message = yield* said(
+					managerOf("pnpm", "12.10.1", INTEGRITY),
+					mismatch({ expected: REGISTRY, actual: MEASURED }),
+				);
+				assert.include(message, "the registry published");
+				assert.notInclude(message, "plan gave");
+			}),
+		);
+
+		it.live("a digest the plan did not give did not match: the registry's record, with no plan integrity", () =>
+			Effect.gen(function* () {
+				const message = yield* said(managerOf("pnpm", "12.10.1"), mismatch({ expected: REGISTRY, actual: MEASURED }));
+				assert.include(message, "the registry published");
+				assert.notInclude(message, "plan gave");
+			}),
+		);
+
+		it.live("the download could not be verified: no digests at all", () =>
+			Effect.gen(function* () {
+				const withPlan = yield* said(managerOf("pnpm", "12.10.1", INTEGRITY), mismatch({}));
+				const without = yield* said(managerOf("pnpm", "12.10.1"), mismatch({}));
+				for (const message of [withPlan, without]) {
+					assert.include(message, "could not be verified");
+					assert.notInclude(message, "plan gave");
+					assert.notInclude(message, "the registry published");
+				}
+			}),
+		);
+
+		it.live("another reason never says any of it", () =>
+			Effect.gen(function* () {
+				const other = new PackageManagerInstallerError({ reason: "downloadFailed", name: "pnpm", version: "12.10.1" });
+				const message = yield* said(managerOf("pnpm", "12.10.1", INTEGRITY), other);
+				for (const phrase of ["plan gave", "the registry published", "could not be verified"]) {
+					assert.notInclude(message, phrase);
+				}
+			}),
+		);
+	});
 
 	it.live("the runner's own copy is refused: the plan asked for one that is installed, not whatever is there", () =>
 		Effect.scoped(
@@ -148,7 +210,7 @@ describe("installPackageManager: the kit fails", () => {
 						),
 				});
 				const exit = yield* Effect.exit(
-					installPackageManager(managerOf("npm", "11.0.0"), [node], LINUX, {}).pipe(Effect.provide(ambient)),
+					installPackageManager(managerOf("npm", "11.0.0"), [node], LINUX, {}, CWD).pipe(Effect.provide(ambient)),
 				);
 				const error = setupErrorOf(exit);
 				assert.include(error.message, "npm 11.0.0");
@@ -164,7 +226,7 @@ describe("installPackageManager: bun", () => {
 	const never = PackageManagerInstaller.layerTest();
 
 	const run = (manager: SetupPackageManager, runtimes: ReadonlyArray<InstalledRuntime>) =>
-		Effect.exit(installPackageManager(manager, runtimes, LINUX, {}).pipe(Effect.provide(never))).pipe(
+		Effect.exit(installPackageManager(manager, runtimes, LINUX, {}, CWD).pipe(Effect.provide(never))).pipe(
 			Effect.provide(NodeServices.layer),
 		);
 
@@ -233,7 +295,7 @@ describe("installPackageManager: the installed manager must say it is the versio
 		Effect.scoped(
 			Effect.gen(function* () {
 				const exit = yield* Effect.exit(
-					installPackageManager(managerOf("pnpm", "12.10.1"), [node], LINUX, {}).pipe(
+					installPackageManager(managerOf("pnpm", "12.10.1"), [node], LINUX, {}, CWD).pipe(
 						Effect.provide(recordingManagerInstaller([], () => ({ directory: "/nowhere", binDir: "/nowhere/.bin" }))),
 					),
 				);
@@ -247,16 +309,10 @@ describe("installPackageManager: the installed manager must say it is the versio
 			Effect.gen(function* () {
 				const staged = yield* stageManager("pnpm", "#!/bin/sh\nwhile :; do :; done\n");
 				const exit = yield* Effect.exit(
-					installPackageManager(
-						managerOf("pnpm", "12.10.1"),
-						[node],
-						LINUX,
-						{},
-						{
-							timeout: Duration.millis(300),
-							killGrace: Duration.millis(200),
-						},
-					).pipe(Effect.provide(recordingManagerInstaller([], () => staged))),
+					installPackageManager(managerOf("pnpm", "12.10.1"), [node], LINUX, {}, CWD, {
+						timeout: Duration.millis(300),
+						killGrace: Duration.millis(200),
+					}).pipe(Effect.provide(recordingManagerInstaller([], () => staged))),
 				);
 				assert.include(setupErrorOf(exit).message, "did not answer");
 			}),
@@ -324,6 +380,26 @@ describe("installPackageManager: the environment the manager runs in", () => {
 			});
 			assert.isTrue(Exit.isSuccess(exit));
 		}),
+	);
+
+	it.live("the manager runs in the directory it is given, not the action's own", () =>
+		Effect.scoped(
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const directory = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "silk-manager-cwd-" }));
+				const script = onlyIf(`[ "$(pwd -P)" = '${directory}' ]`);
+				const staged = yield* stageManager("pnpm", script);
+				const run = (cwd: string) =>
+					Effect.exit(
+						installPackageManager(managerOf("pnpm", "12.10.1"), [node], LINUX, {}, cwd).pipe(
+							Effect.provide(recordingManagerInstaller([], () => staged)),
+						),
+					);
+				assert.isTrue(Exit.isSuccess(yield* run(directory)));
+				// Control: anywhere else the same script answers another version.
+				assert.include(setupErrorOf(yield* run(CWD)).message, "0.0.0");
+			}),
+		).pipe(Effect.provide(NodeServices.layer)),
 	);
 
 	it.live("control: the check fails when a withheld variable is present (the script can tell)", () =>

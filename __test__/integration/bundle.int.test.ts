@@ -417,6 +417,30 @@ describe("dist/ run as the runner runs it", () => {
 		}, 30_000);
 	});
 
+	// `RUNNER_ARCH` is only the setup phase's business. The kit's tool installers read it too, optionally,
+	// when the action starts (for every plan), so this pins that a plan with no `setup` still runs when it
+	// is missing, empty or a value no runtime is built for.
+	for (const [label, options] of [
+		["unset", { unset: ["RUNNER_ARCH"] }],
+		["empty", { runner: { RUNNER_ARCH: "" } }],
+		["unsupported", { runner: { RUNNER_ARCH: "S390X" } }],
+	] as const) {
+		it(`a plan without setup runs when RUNNER_ARCH is ${label}`, async () => {
+			const run = await runBundleAsync({
+				distDir,
+				inputs: runnerInputs({ plan: JSON.stringify(planOf([{ id: "hello", command: "echo hello" }])) }),
+				...options,
+			});
+			assert.strictEqual(run.main.status, 0, run.main.stdout + run.main.stderr);
+			assert.strictEqual(run.main.outputs.conclusion, "success");
+			const result = await resultOf(run, `no setup, RUNNER_ARCH ${label}`);
+			assert.deepStrictEqual(
+				(result.phases as ReadonlyArray<{ name: string }>).map(({ name }) => name),
+				["plan", "operations"],
+			);
+		}, 30_000);
+	}
+
 	it("inline plan: needs no OIDC environment", async () => {
 		const run = await runInline([{ id: "hello", command: "echo hello" }]);
 		// The harness builds its environment from scratch: no token variables were set.

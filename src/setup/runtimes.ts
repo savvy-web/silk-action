@@ -17,7 +17,7 @@
  *    passed: runtime downloads are not checksum-verified in this build (an
  *    owner decision), and the version probe below is the only check on what
  *    came down.
- * 3. **Probe.** `<binDir>/<binary> --version` runs by absolute path (`setup/probe.ts`: the
+ * 3. **Probe.** `<binDir>/<binary> --version` runs by absolute path in a neutral directory (`setup/probe.ts`: the
  *    action's inputs, state, credentials and runner command files withheld, at most 1 KiB read,
  *    30 seconds, `SIGTERM` then `SIGKILL`), and the version it reports must be the one asked for.
  *    Whatever the cache or the network handed over, a binary that does not say it is that
@@ -45,7 +45,7 @@ import { EXACT_VERSION } from "../contract/setup.js";
 import { SetupError } from "./error.js";
 import type { Host } from "./host.js";
 import type { ProbeLimits } from "./probe.js";
-import { DEFAULT_PROBE_LIMITS, linesOf, probeFailure, probeVersion } from "./probe.js";
+import { DEFAULT_PROBE_LIMITS, checkVersion, linesOf, probeVersion } from "./probe.js";
 
 /** A runtime that was installed, and where its executable is. */
 export interface InstalledRuntime {
@@ -112,28 +112,21 @@ const verifyVersion = (
 	host: Host,
 	file: string,
 	environment: Readonly<Record<string, string>>,
+	cwd: string,
 	limits: ProbeLimits,
 ): Effect.Effect<void, SetupError, ChildProcessSpawner.ChildProcessSpawner> =>
-	Effect.gen(function* () {
-		const outcome = yield* probeVersion(file, { host, environment, limits });
-		const subject = `The installed ${named(runtime)} for ${onHost(host)}`;
-		const problem = probeFailure(subject, limits, outcome);
-		if (Option.isSome(problem)) {
-			return yield* Effect.fail(failed(problem.value));
-		}
-		if (outcome._tag !== "Reported") {
-			return;
-		}
-		const reported = reportedVersion(runtime.name, outcome.text);
-		if (Option.isNone(reported)) {
-			return yield* Effect.fail(failed(`${subject} reported a version that could not be read.`));
-		}
-		if (reported.value !== runtime.version) {
-			return yield* Effect.fail(
-				failed(`${subject} reported version ${reported.value}, not the ${runtime.version} that was asked for.`),
-			);
-		}
-	});
+	probeVersion(file, { host, environment, cwd, limits }).pipe(
+		Effect.flatMap((outcome) =>
+			checkVersion(
+				`The installed ${named(runtime)} for ${onHost(host)}`,
+				limits,
+				(text) => reportedVersion(runtime.name, text),
+				runtime.version,
+				outcome,
+			),
+		),
+		Effect.mapError(failed),
+	);
 
 /**
  * Installs one runtime for this host: resolves its archive, provisions it in
@@ -142,7 +135,8 @@ const verifyVersion = (
  * @remarks
  * `environment` is the action's whole environment (`ActionEnvironment`'s
  * `all`), read once by the caller: the probe's own environment is that, with
- * the action's inputs, state and credentials removed. Fails with a
+ * the action's inputs, state and credentials removed, and `cwd` is the directory
+ * it runs in (the runner's temp directory, never the plan's repository). Fails with a
  * `SetupError` for the `runtimes` component. See the module doc for what a
  * message may carry.
  */
@@ -150,6 +144,7 @@ export const installRuntime = (
 	runtime: SetupRuntime,
 	host: Host,
 	environment: Readonly<Record<string, string>>,
+	cwd: string,
 	limits: ProbeLimits = DEFAULT_PROBE_LIMITS,
 ): Effect.Effect<InstalledRuntime, SetupError, ToolInstaller | ChildProcessSpawner.ChildProcessSpawner> =>
 	Effect.gen(function* () {
@@ -168,6 +163,6 @@ export const installRuntime = (
 					failed(`Cannot install ${named(runtime)} on ${onHost(host)}: the installer failed (${error.reason}).`),
 				),
 			);
-		yield* verifyVersion(runtime, host, `${binDir}/${distribution.binary}`, environment, limits);
+		yield* verifyVersion(runtime, host, `${binDir}/${distribution.binary}`, environment, cwd, limits);
 		return { name: runtime.name, version: runtime.version, binDir };
 	});

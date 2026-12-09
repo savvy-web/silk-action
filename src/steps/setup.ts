@@ -74,8 +74,8 @@ export class SetupStepError extends Data.TaggedError("SetupStepError")<{
 
 /** Where and for whom the setup runs. */
 export interface SetupContext {
-	/** The workspace directory. */
-	readonly workspace: string;
+	/** A directory outside the plan's repository that a version check runs in: the runner's temp directory. */
+	readonly tempDirectory: string;
 	/** The runner's machine. */
 	readonly host: Host;
 	/** The action's whole environment, read once by the caller from `ActionEnvironment`'s `all`. */
@@ -89,8 +89,10 @@ const NOTHING_FINISHED: SetupReport = { runtimes: [] };
  * The host the runner is, from `RUNNER_ARCH` and the `RUNNER_OS` the caller already read.
  *
  * @remarks
- * Only a plan with a `setup` section calls this, so a plan without one needs no
- * `RUNNER_ARCH`. An unreadable `RUNNER_ARCH` and an unsupported host both fail
+ * Only a plan with a `setup` section calls this, so a plan without one is not
+ * refused for its `RUNNER_ARCH` (the kit's tool installers read it optionally when
+ * the layer is built, whatever the plan, and never fail on it). An unreadable
+ * `RUNNER_ARCH` and an unsupported host both fail
  * as `component: "host"`, with nothing finished.
  */
 export const detectHost = (os: string): Effect.Effect<Host, SetupStepError, ActionEnvironment> =>
@@ -167,16 +169,24 @@ export const runSetup = (
 		// The report is read when the error is made, so it holds what finished by then.
 		const stopped = (cause: SetupError) => new SetupStepError({ cause, report: reportOf(installed) });
 		for (const runtime of setup.runtimes ?? []) {
-			installed.push(yield* installRuntime(runtime, context.host, context.environment).pipe(Effect.mapError(stopped)));
+			installed.push(
+				yield* installRuntime(runtime, context.host, context.environment, context.tempDirectory).pipe(
+					Effect.mapError(stopped),
+				),
+			);
 		}
 		const wanted = setup.packageManager;
 		const manager =
 			wanted === undefined
 				? undefined
 				: {
-						installed: yield* installPackageManager(wanted, installed, context.host, context.environment).pipe(
-							Effect.mapError(stopped),
-						),
+						installed: yield* installPackageManager(
+							wanted,
+							installed,
+							context.host,
+							context.environment,
+							context.tempDirectory,
+						).pipe(Effect.mapError(stopped)),
 						integrity: wanted.integrity,
 					};
 		if (setup.install !== undefined) {

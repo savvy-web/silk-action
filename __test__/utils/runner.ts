@@ -105,6 +105,8 @@ export interface RunBundleOptions {
 	readonly inputs: Readonly<Record<string, string>>;
 	/** Extra runner variables (`RUNNER_DEBUG`, `ACTIONS_ID_TOKEN_REQUEST_URL`, …); these win over the harness's own. */
 	readonly runner?: Readonly<Record<string, string>>;
+	/** Runner variables to leave out entirely (unset, not empty), after the harness's and `runner`'s are applied. */
+	readonly unset?: ReadonlyArray<string>;
 	/**
 	 * Sends `SIGINT` to the `main` process once this file exists and is not empty (polled every 50 ms), if
 	 * it is still running: for a test that must signal only after a command has started.
@@ -377,12 +379,15 @@ export const runBundleAsync = async (options: RunBundleOptions): Promise<ActionR
 		mkdirSync(workspace);
 		mkdirSync(runnerTemp);
 		mkdirSync(toolCache);
-		const base = {
+		const base: Record<string, string> = {
 			...inherited(),
 			...runnerContext(workspace, runnerTemp, toolCache),
 			...options.runner,
 			...options.inputs,
 		};
+		for (const name of options.unset ?? []) {
+			delete base[name];
+		}
 		if (options.toolCache !== undefined) {
 			await seedToolCache(base.RUNNER_TOOL_CACHE, base.RUNNER_ARCH, options.toolCache);
 		}

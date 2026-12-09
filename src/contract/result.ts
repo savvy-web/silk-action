@@ -76,7 +76,8 @@ const SetupResult = Schema.Struct({
 			name: PackageManagerName,
 			version: ExactVersion,
 			integrity: Schema.optionalKey(Integrity).annotateKey({
-				description: "The integrity the package manager was verified against. Absent when the plan named none.",
+				description:
+					"The integrity the plan gave for the package manager, echoed as given. It says what was asked for, not that anything was checked against it. Absent when the plan named none.",
 			}),
 		}).annotate({ description: "The package manager that was set up." }),
 	).annotateKey({ description: "Absent when none was named or it did not finish." }),

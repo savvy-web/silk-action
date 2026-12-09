@@ -147,7 +147,7 @@
 									"description": "A sha512 integrity in corepack's form: sha512. and 128 lower-case hex characters, the text after the + in a packageManager field.",
 									"allOf": [
 										{
-											"description": "The integrity the package manager was verified against. Absent when the plan named none."
+											"description": "The integrity the plan gave for the package manager, echoed as given. It says what was asked for, not that anything was checked against it. Absent when the plan named none."
 										}
 									]
 								}

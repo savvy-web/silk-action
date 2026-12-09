@@ -243,9 +243,9 @@ const runPhases = (
 			return yield* finish(checkedOut.failure.state, announce, checkedOut.failure.error);
 		}
 
-		// Setup, when the plan has one. The host is read here, not before: a plan
-		// without a setup needs no `RUNNER_ARCH`. A failure skips every operation,
-		// is still reported, and leaves what finished in the result.
+		// Setup, when the plan has one. The host is read and vetted here, not
+		// before: a plan without a setup is not refused for its `RUNNER_ARCH`. A
+		// failure skips every operation, is still reported, and leaves what finished in the result.
 		const setupPhase = (from: RunState) =>
 			Effect.gen(function* () {
 				const spec = plan.setup;
@@ -260,7 +260,7 @@ const runPhases = (
 						Effect.gen(function* () {
 							const host = yield* detectHost(context.os);
 							const outcome = yield* runSetup(spec, {
-								workspace: context.workspace,
+								tempDirectory: context.tempDirectory,
 								host,
 								environment: context.environment,
 							});

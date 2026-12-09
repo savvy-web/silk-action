@@ -92,7 +92,8 @@ export class SetupPackageManager extends Schema.Class<SetupPackageManager>("Setu
 		name: PackageManagerName,
 		version: ExactVersion,
 		integrity: Schema.optionalKey(Integrity).annotateKey({
-			description: "The integrity the downloaded package manager must have. Absent means the version alone pins it.",
+			description:
+				"The integrity the downloaded package must have, checked when it is downloaded. A package manager already in the runner's tool cache is used as it is. For pnpm 12 it covers the package the plan names, and the native binary is checked against the registry's own record. Absent means the version alone pins the download.",
 		}),
 	}).annotate({
 		title: "Setup package manager",

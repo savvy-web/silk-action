@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os";
 import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
 import { ToolInstaller, ToolInstallerError } from "@effected/github-actions";
@@ -20,6 +21,9 @@ import {
 } from "../../utils/runtimes.js";
 
 const LINUX: Host = { platform: "linux", arch: "x64" };
+
+/** A directory that exists, for a probe that does not care where it runs. */
+const CWD = tmpdir();
 const MAC: Host = { platform: "darwin", arch: "arm64" };
 
 const VERSIONS = { node: "26.14.0", bun: "1.4.5", deno: "2.9.9" } as const;
@@ -53,7 +57,7 @@ const install = (
 			const staged = yield* stageRuntime(runtime.name, options.script ?? versionScript(runtime.name, runtime.version));
 			const calls: Array<ProvisionCall> = [];
 			const exit = yield* Effect.exit(
-				installRuntime(runtime, host, options.environment ?? {}, options.limits).pipe(
+				installRuntime(runtime, host, options.environment ?? {}, CWD, options.limits).pipe(
 					Effect.provide(recordingInstaller(calls, () => staged)),
 				),
 			);
@@ -160,7 +164,9 @@ describe("installRuntime: the installer fails", () => {
 							cause: new Error("SECRET-CAUSE"),
 						});
 						const exit = yield* Effect.exit(
-							installRuntime(runtimeOf("bun"), LINUX, {}).pipe(Effect.provide(recordingInstaller([], () => failure))),
+							installRuntime(runtimeOf("bun"), LINUX, {}, CWD).pipe(
+								Effect.provide(recordingInstaller([], () => failure)),
+							),
 						);
 						const error = setupErrorOf(exit);
 						assert.include(error.message, "bun");
@@ -196,7 +202,9 @@ describe("installRuntime: the cache", () => {
 					},
 					{ cached: [{ tool: "node", version: VERSIONS.node, files }] },
 				);
-				const exit = yield* Effect.exit(installRuntime(runtimeOf("node"), LINUX, {}).pipe(Effect.provide(installer)));
+				const exit = yield* Effect.exit(
+					installRuntime(runtimeOf("node"), LINUX, {}, CWD).pipe(Effect.provide(installer)),
+				);
 				return { exit, downloads, staged };
 			}),
 		).pipe(Effect.provide(NodeServices.layer));
@@ -302,7 +310,7 @@ describe("installRuntime: the version probe", () => {
 				const script = `#!/bin/sh\nprintf '%s' "$$" > '${marker}/pid'\nwhile :; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; done\n`;
 				const staged = yield* stageRuntime("node", script);
 				const exit = yield* Effect.exit(
-					installRuntime(runtimeOf("node"), LINUX, {}).pipe(Effect.provide(recordingInstaller([], () => staged))),
+					installRuntime(runtimeOf("node"), LINUX, {}, CWD).pipe(Effect.provide(recordingInstaller([], () => staged))),
 				);
 				assert.include(setupErrorOf(exit).message, "could not be read");
 				const pid = Number(yield* fs.readFileString(`${marker}/pid`));
@@ -338,7 +346,7 @@ describe("installRuntime: the version probe", () => {
 				const fs = yield* FileSystem.FileSystem;
 				const empty = yield* fs.makeTempDirectoryScoped({ prefix: "silk-runtime-empty-" });
 				const exit = yield* Effect.exit(
-					installRuntime(runtimeOf("node"), LINUX, {}).pipe(
+					installRuntime(runtimeOf("node"), LINUX, {}, CWD).pipe(
 						Effect.provide(recordingInstaller([], () => ({ directory: empty, binDir: empty }))),
 					),
 				);
@@ -399,7 +407,9 @@ describe("installRuntime: the version probe", () => {
 				const staged = yield* stageRuntime("node", script);
 				const fiber = yield* Effect.forkChild(
 					Effect.exit(
-						installRuntime(runtimeOf("node"), LINUX, {}).pipe(Effect.provide(recordingInstaller([], () => staged))),
+						installRuntime(runtimeOf("node"), LINUX, {}, CWD).pipe(
+							Effect.provide(recordingInstaller([], () => staged)),
+						),
 					),
 				);
 				// The process is real and the clock is not: wait for the script to have started.
@@ -426,13 +436,38 @@ describe("installRuntime: the version probe", () => {
 /** A real deadline and a real grace short enough for a test, in place of the 30 seconds and the 2 the action uses. */
 const QUICK: ProbeLimits = { timeout: Duration.millis(300), killGrace: Duration.millis(200) };
 
+describe("installRuntime: where the probe runs", () => {
+	/** A node whose `--version` is right only when it runs in `expected`. */
+	const onlyIn = (expected: string) =>
+		`#!/bin/sh\nif [ "$(pwd -P)" = '${expected}' ]; then printf 'v26.14.0\\n'; else printf 'v0.0.0\\n'; fi\n`;
+
+	it.live("in the directory it is given, not the action's own", () =>
+		Effect.scoped(
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const directory = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "silk-probe-cwd-" }));
+				const staged = yield* stageRuntime("node", onlyIn(directory));
+				const run = (cwd: string) =>
+					Effect.exit(
+						installRuntime(runtimeOf("node"), LINUX, {}, cwd).pipe(
+							Effect.provide(recordingInstaller([], () => staged)),
+						),
+					);
+				assert.isTrue(Exit.isSuccess(yield* run(directory)));
+				// Control: anywhere else the same script answers another version.
+				assert.include(setupErrorOf(yield* run(CWD)).message, "0.0.0");
+			}),
+		).pipe(Effect.provide(NodeServices.layer)),
+	);
+});
+
 describe("installRuntime: a probe that ignores SIGTERM", () => {
 	/**
 	 * Installs node from a script that ignores `SIGTERM` and then does `body`, and answers how
 	 * long that took, the error, and whether the script is still running afterwards. A survivor is
 	 * killed before the test ends, so a failure cannot leave a spinning process behind.
 	 */
-	const stubborn = (body: string) =>
+	const stubborn = (body: string, limits: ProbeLimits = QUICK) =>
 		Effect.scoped(
 			Effect.gen(function* () {
 				const fs = yield* FileSystem.FileSystem;
@@ -441,7 +476,7 @@ describe("installRuntime: a probe that ignores SIGTERM", () => {
 				const staged = yield* stageRuntime("node", script);
 				const started = Date.now();
 				const exit = yield* Effect.exit(
-					installRuntime(runtimeOf("node"), LINUX, {}, QUICK).pipe(
+					installRuntime(runtimeOf("node"), LINUX, {}, CWD, limits).pipe(
 						Effect.provide(recordingInstaller([], () => staged)),
 					),
 				);
@@ -462,9 +497,14 @@ describe("installRuntime: a probe that ignores SIGTERM", () => {
 		"one that never answers is given up on at the deadline and killed after the grace",
 		() =>
 			Effect.gen(function* () {
-				const { exit, elapsed, survived } = yield* stubborn("while :; do :; done");
+				// The deadline is long enough that the script has written its pid file before it fires, even on a
+				// loaded machine; the short grace is what is under test.
+				const { exit, elapsed, survived } = yield* stubborn("while :; do :; done", {
+					timeout: Duration.seconds(3),
+					killGrace: QUICK.killGrace,
+				});
 				assert.include(setupErrorOf(exit).message, "did not answer");
-				assert.isBelow(elapsed, 5_000, "the deadline did not bound the probe");
+				assert.isBelow(elapsed, 10_000, "the deadline did not bound the probe");
 				assert.isFalse(survived, "the probe was left running");
 			}),
 		20_000,
@@ -474,8 +514,14 @@ describe("installRuntime: a probe that ignores SIGTERM", () => {
 		"one that never stops printing is cut off at the cap and killed after the grace",
 		() =>
 			Effect.gen(function* () {
+				// The cap is what ends this one, so the deadline is far past anything a loaded machine needs to reach
+				// it; the short grace is what is under test. With the short deadline the outcome could be a timeout.
 				const { exit, elapsed, survived } = yield* stubborn(
 					"while :; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; done",
+					{
+						timeout: Duration.seconds(10),
+						killGrace: QUICK.killGrace,
+					},
 				);
 				assert.include(setupErrorOf(exit).message, "could not be read");
 				assert.isBelow(elapsed, 5_000, "the cap did not bound the probe");

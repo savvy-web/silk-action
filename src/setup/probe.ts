@@ -12,9 +12,15 @@
  * and, 2 seconds later, `SIGKILL`, so a binary that ignores `SIGTERM` is gone
  * too: without `forceKillAfter` the spawner waits for the exit with no limit.
  *
- * A probe never fails: how it ended is its answer ({@link Probe}), and the
- * caller words the failure. Nothing the child printed leaves this module
- * except the text of a report that ended inside the limit.
+ * It runs in a directory the caller names, never the action's own: after a
+ * checkout that is the plan's repository, whose `packageManager`, `devEngines`
+ * and `.npmrc` a package manager's `--version` could act on, so the answer
+ * would depend on the repository and not on the binary.
+ *
+ * A probe never fails: how it ended is its answer ({@link Probe}), and
+ * {@link checkVersion} rules on it, for every component alike. Nothing the child
+ * printed leaves this module except the text of a report that ended inside the
+ * limit.
  *
  * Imports nothing from `bot/`, `steps/` or `program.ts`.
  *
@@ -86,13 +92,14 @@ export type Probe =
  * `killGrace` if anything in the group is still alive. The process's exit status is read only
  * when its output ended inside the limit.
  */
-const spawnProbe = (file: string, env: WithheldEnv, killGrace: Duration.Duration) =>
+const spawnProbe = (file: string, env: WithheldEnv, cwd: string, killGrace: Duration.Duration) =>
 	Effect.scoped(
 		Effect.gen(function* () {
 			const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 			const handle = yield* spawner.spawn(
 				ChildProcess.make(file, ["--version"], {
 					...env,
+					cwd,
 					stdin: "ignore",
 					stderr: "ignore",
 					forceKillAfter: killGrace,
@@ -140,6 +147,8 @@ export const probeVersion = (
 	options: {
 		readonly host: Host;
 		readonly environment: Readonly<Record<string, string>>;
+		/** The directory the binary runs in. */
+		readonly cwd: string;
 		readonly pathPrepends?: ReadonlyArray<string>;
 		readonly limits: ProbeLimits;
 	},
@@ -152,7 +161,7 @@ export const probeVersion = (
 				? {}
 				: ChildEnv.prependPath([first, ...rest], { base: options.environment, platform: host.platform }).env;
 		const env = ChildEnv.withhold(options.environment, { ...PROBE_WITHHELD, platform: host.platform, set: prepended });
-		return yield* spawnProbe(file, env, limits.killGrace).pipe(
+		return yield* spawnProbe(file, env, options.cwd, limits.killGrace).pipe(
 			Effect.timeoutOption(limits.timeout),
 			Effect.map((finished) => Option.getOrElse(finished, (): Probe => ({ _tag: "TimedOut" }))),
 			Effect.orElseSucceed((): Probe => ({ _tag: "CouldNotRun" })),
@@ -160,28 +169,47 @@ export const probeVersion = (
 	});
 
 /**
- * The sentence for a probe that did not report, or `None` when it did.
+ * Rules on how a probe ended: succeeds only when the binary reported the version asked for.
  *
  * @remarks
- * `subject` is the binary as the message names it ("The installed node 26.14.0 for linux x64").
- * Fixed text and the exit code only, never the child's output.
+ * Every outcome is ruled on here and nowhere else, so a variant added to {@link Probe} fails to compile in
+ * this switch and cannot pass a version check by being unhandled. `subject` is the binary as the message
+ * names it ("The installed node 26.14.0 for linux x64"); `parse` reads the version out of a report, or
+ * `None` when it does not have the shape that binary prints. The failure is fixed text, the exit code and a
+ * version only when `parse` read one, never the child's output; each component turns it into its own error.
  */
-export const probeFailure = (subject: string, limits: ProbeLimits, outcome: Probe): Option.Option<string> => {
+export const checkVersion = (
+	subject: string,
+	limits: ProbeLimits,
+	parse: (text: string) => Option.Option<string>,
+	expected: string,
+	outcome: Probe,
+): Effect.Effect<void, string> => {
+	const unreadable = Effect.fail(`${subject} reported a version that could not be read.`);
 	switch (outcome._tag) {
-		case "CouldNotRun":
-			return Option.some(`${subject} could not be run to check its version.`);
+		case "Reported": {
+			const reported = parse(outcome.text);
+			if (Option.isNone(reported)) {
+				return unreadable;
+			}
+			return reported.value === expected
+				? Effect.void
+				: Effect.fail(`${subject} reported version ${reported.value}, not the ${expected} that was asked for.`);
+		}
+		case "TooLong":
+			return unreadable;
+		case "Failed":
+			return Effect.fail(`${subject} failed with exit code ${outcome.code} when asked for its version.`);
+		case "Signaled":
+			return Effect.fail(`${subject} was stopped by a signal when asked for its version.`);
 		case "TimedOut":
-			return Option.some(
+			return Effect.fail(
 				`${subject} did not answer within ${Duration.toSeconds(limits.timeout)} seconds when asked for its version.`,
 			);
-		case "Signaled":
-			return Option.some(`${subject} was stopped by a signal when asked for its version.`);
-		case "Failed":
-			return Option.some(`${subject} failed with exit code ${outcome.code} when asked for its version.`);
-		case "TooLong":
-			return Option.some(`${subject} reported a version that could not be read.`);
-		case "Reported":
-			return Option.none();
+		case "CouldNotRun":
+			return Effect.fail(`${subject} could not be run to check its version.`);
+		default:
+			return outcome satisfies never;
 	}
 };
 

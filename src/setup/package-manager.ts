@@ -9,8 +9,18 @@
  * is installed in this run, and the runner's npm may not be the one that would
  * run once it is first on `PATH`). The pin is one string,
  * `<name>@<version>` and `+<integrity>` when the plan gave one, so the kit
- * verifies what it downloaded against that integrity and fails closed
- * (`integrityMismatch`). The plan's integrity is optional by an owner decision:
+ * checks the package it downloads against that integrity and fails closed
+ * (`integrityMismatch`). That is all the integrity covers:
+ *
+ * - **A package manager already in the runner's tool cache is used as it is.**
+ *   The kit answers a hit without hashing anything, so the integrity protects a
+ *   fresh download and not an entry something else put there.
+ * - **For pnpm 12 it covers the package the plan names, not the binary that
+ *   runs.** The kit then downloads pnpm's native binary (`@pnpm/exe.<target>`)
+ *   and checks it against the integrity the registry publishes for it. The shim
+ *   a command runs executes that binary.
+ *
+ * The plan's integrity is optional by an owner decision:
  * `requireIntegrity` is not asked for, and without one the kit proceeds with a
  * logged warning and the version alone pins the download. The kit's own install
  * spawns nothing (it downloads, unpacks and writes shims), so it needs no
@@ -30,8 +40,10 @@
  * **What a failure says.** Every message is fixed text plus the plan's name
  * and version and the kit's `reason` literal. It never carries the kit's
  * `subject` (a URL or a path), `expected`, `actual` or `cause`, or a child's
- * output. An `integrityMismatch` says so in words, because it is the one a bot
- * author has to act on.
+ * output. An `integrityMismatch` says which integrity it is about, chosen from
+ * the kit's `expected` and `actual` without printing them: the plan's own did not
+ * match (the one a bot author acts on), the registry's record for the native
+ * binary did not match, or the download could not be verified.
  *
  * Imports nothing from `bot/`, `steps/` or `program.ts`.
  *
@@ -48,7 +60,7 @@ import { EXACT_VERSION } from "../contract/setup.js";
 import { SetupError } from "./error.js";
 import type { Host } from "./host.js";
 import type { ProbeLimits } from "./probe.js";
-import { DEFAULT_PROBE_LIMITS, linesOf, probeFailure, probeVersion } from "./probe.js";
+import { DEFAULT_PROBE_LIMITS, checkVersion, linesOf, probeVersion } from "./probe.js";
 import type { InstalledRuntime } from "./runtimes.js";
 
 /** A package manager that was installed, and where its executables are. */
@@ -78,14 +90,34 @@ const pinOf = (manager: SetupPackageManager): Result.Result<PackageManagerPin, S
 	);
 
 /**
- * Why the kit could not install the manager: its `reason`, in words where the
- * plan's author has to act on it.
+ * What an `integrityMismatch` is about, from the fields the kit sets and this module never prints.
+ *
+ * @remarks
+ * The kit raises it in three situations, and only the first is about the plan's integrity:
+ *
+ * - the downloaded package against the pin: `expected` is the pin's own integrity, so it equals the
+ *   plan's (the plan's value is what went into the pin);
+ * - pnpm 12's native binary against the registry's own record: `expected` is the registry's digest,
+ *   which is not the plan's, and the plan may have given none;
+ * - a record that could not be read or a download that could not be hashed: no `expected` and no `actual`.
+ *
+ * A bot author acts on the first (the value they passed is wrong), so it is the only one that says so.
  */
+const mismatchWording = (manager: SetupPackageManager, error: PackageManagerInstallerError): string => {
+	if (error.expected === undefined || error.actual === undefined) {
+		return "the download could not be verified";
+	}
+	return manager.integrity !== undefined && error.expected === manager.integrity
+		? "the downloaded package does not match the integrity the plan gave"
+		: "a downloaded package does not match the integrity the registry published for it, which the plan did not give";
+};
+
+/** Why the kit could not install the manager: its `reason`, and for an `integrityMismatch` which integrity. */
 const refused = (manager: SetupPackageManager, error: PackageManagerInstallerError): SetupError =>
 	failed(
-		error.reason === "integrityMismatch"
-			? `Cannot install ${named(manager)}: the downloaded package manager does not match the integrity the plan gave (${error.reason}).`
-			: `Cannot install ${named(manager)}: the installer failed (${error.reason}).`,
+		`Cannot install ${named(manager)}: ${
+			error.reason === "integrityMismatch" ? mismatchWording(manager, error) : "the installer failed"
+		} (${error.reason}).`,
 	);
 
 /** The version a manager's `--version` states: one line, an exact version and nothing else. */
@@ -104,29 +136,16 @@ const verifyVersion = (
 	host: Host,
 	file: string,
 	environment: Readonly<Record<string, string>>,
+	cwd: string,
 	pathPrepends: ReadonlyArray<string>,
 	limits: ProbeLimits,
 ): Effect.Effect<void, SetupError, ChildProcessSpawner.ChildProcessSpawner> =>
-	Effect.gen(function* () {
-		const outcome = yield* probeVersion(file, { host, environment, pathPrepends, limits });
-		const subject = `The installed ${named(manager)}`;
-		const problem = probeFailure(subject, limits, outcome);
-		if (Option.isSome(problem)) {
-			return yield* Effect.fail(failed(problem.value));
-		}
-		if (outcome._tag !== "Reported") {
-			return;
-		}
-		const reported = reportedVersion(outcome.text);
-		if (Option.isNone(reported)) {
-			return yield* Effect.fail(failed(`${subject} reported a version that could not be read.`));
-		}
-		if (reported.value !== manager.version) {
-			return yield* Effect.fail(
-				failed(`${subject} reported version ${reported.value}, not the ${manager.version} that was asked for.`),
-			);
-		}
-	});
+	probeVersion(file, { host, environment, cwd, pathPrepends, limits }).pipe(
+		Effect.flatMap((outcome) =>
+			checkVersion(`The installed ${named(manager)}`, limits, reportedVersion, manager.version, outcome),
+		),
+		Effect.mapError(failed),
+	);
 
 /** `bun` as a package manager: the runtime at the same version, which is already installed, or a failure. */
 const bunFromRuntime = (
@@ -160,7 +179,9 @@ const bunFromRuntime = (
  * manager's shim runs `node` from there). `environment` is the action's whole
  * environment (`ActionEnvironment`'s `all`), read once by the caller; the
  * probe's own is that with the action's inputs, state, credentials and runner
- * command files removed. Fails with a `SetupError` for the `packageManager`
+ * command files removed, and `cwd` is the directory it runs in (the runner's
+ * temp directory, never the plan's repository). Fails with a `SetupError` for the
+ * `packageManager`
  * component. See the module doc for what a message may carry.
  */
 export const installPackageManager = (
@@ -168,6 +189,7 @@ export const installPackageManager = (
 	runtimes: ReadonlyArray<InstalledRuntime>,
 	host: Host,
 	environment: Readonly<Record<string, string>>,
+	cwd: string,
 	limits: ProbeLimits = DEFAULT_PROBE_LIMITS,
 ): Effect.Effect<
 	InstalledPackageManager,
@@ -195,6 +217,7 @@ export const installPackageManager = (
 			host,
 			`${installed.binDir}/${manager.name}`,
 			environment,
+			cwd,
 			runtimes.map(({ binDir }) => binDir),
 			limits,
 		);

@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os";
 import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
 import { ActionEnvironment, PackageManagerInstallerError, ToolInstallerError } from "@effected/github-actions";
@@ -13,7 +14,7 @@ import { printing, recordingInstaller, stageRuntime, versionScript } from "../..
 
 const host: Host = { platform: "linux", arch: "x64" };
 
-const context = { workspace: "/work", host, environment: {} } as const;
+const context = { tempDirectory: tmpdir(), host, environment: {} } as const;
 
 const node = new SetupRuntime({ name: "node", version: "22.11.0" });
 const bun = new SetupRuntime({ name: "bun", version: "1.4.5" });
