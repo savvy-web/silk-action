@@ -182,10 +182,36 @@ describe("installDependencies", () => {
 				assert.strictEqual(env.get("NPM_CONFIG_UPDATE_NOTIFIER"), "false");
 				assert.strictEqual(env.get("NPM_CONFIG_FUND"), "false");
 				assert.strictEqual(env.get("HUSKY"), "0");
+				// pnpm 12 switches itself to the version a project's `packageManager` or `devEngines.packageManager`
+				// names. `error` makes it refuse a mismatch instead (probed against pnpm 12.10.1 for all three forms).
+				assert.strictEqual(env.get("pnpm_config_pm_on_fail"), "error");
 				assert.strictEqual(env.get("PATH"), "/prepended/a:/prepended/b:/usr/bin:/bin");
 				// The runner files are throwaway ones, not the action's own, and no operation's: an operation id
 				// matches ^[a-z0-9][a-z0-9-]*$, so a directory that starts with an underscore is none of theirs.
 				assert.strictEqual(env.get("GITHUB_OUTPUT"), `${a.temp}/silk/_install/output`);
+			}),
+		),
+	);
+
+	it.live("the pnpm setting is for pnpm alone: an npm and a bun install do not carry it", () =>
+		live(
+			Effect.gen(function* () {
+				const npm = yield* arrange({ name: "npm" });
+				yield* call(npm);
+				const npmEnv = yield* npm.fs.readFileString(`${npm.out}/env`);
+				// The control: the install's other variables are there, so an empty file is not what passed.
+				assert.include(npmEnv, "HUSKY=0");
+				assert.notInclude(npmEnv, "pnpm_config_pm_on_fail");
+
+				const bun = yield* arrange();
+				const runtime = yield* stageRuntime("bun", recording(bun.out));
+				yield* call(bun, {
+					manager: { name: "bun", version: "1.4.5", binDir: Option.none() },
+					runtimes: [{ name: "bun", version: "1.4.5", binDir: runtime.binDir }],
+				});
+				const bunEnv = yield* bun.fs.readFileString(`${bun.out}/env`);
+				assert.include(bunEnv, "HUSKY=0");
+				assert.notInclude(bunEnv, "pnpm_config_pm_on_fail");
 			}),
 		),
 	);

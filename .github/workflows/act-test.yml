@@ -461,7 +461,8 @@ jobs:
 
       # The same plan over a project whose package.json the lockfile no longer matches: the frozen install
       # must refuse it, the setup phase must fail with every operation skipped, and the step passes only
-      # when the log says the install is what failed, so setup failing for any other reason fails it.
+      # when the log holds the install's message and pnpm's own reason for refusing the lockfile, so setup
+      # (or the install) failing for any other reason fails it.
       - name: Run the same plan over a lockfile that is out of date
         id: install-stale
         env:
@@ -500,6 +501,57 @@ jobs:
           cat "$RUNNER_TEMP/install-stale.log"
           test "$status" -ne 0 || { echo "the action succeeded; the frozen install should have refused the lockfile"; exit 1; }
           grep -F "\`pnpm install --frozen-lockfile --ignore-scripts\` exited with exit code" "$RUNNER_TEMP/install-stale.log"
+          # pnpm's own reason for it: a registry, store or config failure would also exit non-zero.
+          grep -F "ERR_PNPM_OUTDATED_LOCKFILE" "$RUNNER_TEMP/install-stale.log"
+
+      # A project that pins ANOTHER pnpm (12.28.0, `devEngines.packageManager` with `onFail: "download"`) than
+      # the plan's. pnpm 12 would download that version and hand the install to it, so the pnpm the action
+      # installed and checked would not be the one that ran. The install sets `pnpm_config_pm_on_fail=error`,
+      # so pnpm 12.10.1 refuses: the step passes only when pnpm's own reason is in the log, pnpm 12.10.1 is the
+      # one that answered, and no 12.28.0 ran or was put in the tool cache.
+      - name: Run the same plan over a project that pins another pnpm
+        id: install-pin
+        env:
+          INPUT_PLAN: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-install-pnpm-pin",
+              "setup": {
+                "runtimes": [{ "name": "node", "version": "26.14.0" }],
+                "packageManager": {
+                  "name": "pnpm",
+                  "version": "12.10.1",
+                  "integrity": "sha512.ba40a37eb1a370d60fea8c4cf1d364c13bcccef518e98ad2bcee954f539d38da37458e58261a3fa55e06523450ea0ffff9f497b135be41f2c15c1642bacace6c"
+                },
+                "install": { "mode": "frozen", "ignoreScripts": true }
+              },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "resolves",
+                  "name": "The dependency resolves from node_modules",
+                  "command": "test \"$(node -p \"require('ms')(60000)\")\" = \"1m\""
+                }
+              ]
+            }
+        run: |
+          fixture="$RUNNER_TEMP/install-pnpm-pin"
+          rm -rf "$fixture"
+          cp -R .github/fixtures/install-pnpm "$fixture"
+          jq '.devEngines = { "packageManager": { "name": "pnpm", "version": "12.28.0", "onFail": "download" } }' "$fixture/package.json" > "$fixture/package.json.new"
+          mv "$fixture/package.json.new" "$fixture/package.json"
+          set +e
+          GITHUB_WORKSPACE="$fixture" node .github/actions/local/dist/main.js > "$RUNNER_TEMP/install-pin.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/install-pin.log"
+          test "$status" -ne 0 || { echo "the action succeeded; pnpm 12.10.1 should have refused the project's pin"; exit 1; }
+          grep -F "\`pnpm install --frozen-lockfile --ignore-scripts\` exited with exit code" "$RUNNER_TEMP/install-pin.log"
+          grep -F "ERR_PNPM_BAD_PM_VERSION" "$RUNNER_TEMP/install-pin.log"
+          grep -F "This project is configured to use 12.28.0 of pnpm" "$RUNNER_TEMP/install-pin.log"
+          grep -F "v12.10.1" "$RUNNER_TEMP/install-pin.log"
+          if grep -E "using pnpm v12\.28\.0" "$RUNNER_TEMP/install-pin.log"; then echo "pnpm 12.28.0 ran the install"; exit 1; fi
+          if find "$RUNNER_TOOL_CACHE" -path "*12.28.0*" | grep -q .; then echo "pnpm 12.28.0 is in the tool cache"; exit 1; fi
 
       - name: Assert the install results
         env:
@@ -507,6 +559,8 @@ jobs:
           INSTALL: ${{ steps.install.outputs.result }}
           STALE_CONCLUSION: ${{ steps.install-stale.outputs.conclusion }}
           STALE: ${{ steps.install-stale.outputs.result }}
+          PIN_CONCLUSION: ${{ steps.install-pin.outputs.conclusion }}
+          PIN: ${{ steps.install-pin.outputs.result }}
         run: |
           test "$INSTALL_CONCLUSION" = "success"
           echo "$INSTALL" | jq -e '
@@ -526,12 +580,21 @@ jobs:
             and (.setup | has("install") | not)
             and all(.operations[]; .conclusion == "skipped")'
 
+          test "$PIN_CONCLUSION" = "failure"
+          echo "$PIN" | jq -e '
+            .conclusion == "failure"
+            and (.phases | map(.name + ":" + .conclusion)) == ["plan:success", "setup:failure"]
+            and (.setup.packageManager | .name + " " + .version) == "pnpm 12.10.1"
+            and (.setup | has("install") | not)
+            and all(.operations[]; .conclusion == "skipped")'
+
       - name: Validate the install result payloads against the committed schema
         env:
           INSTALL: ${{ steps.install.outputs.result }}
           STALE: ${{ steps.install-stale.outputs.result }}
+          PIN: ${{ steps.install-pin.outputs.result }}
         run: |
-          for payload in "$INSTALL" "$STALE"; do
+          for payload in "$INSTALL" "$STALE" "$PIN"; do
             url="$(echo "$payload" | jq -r '.["$schema"]')"
             # https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path> -> <path>
             document="$(echo "$url" | sed -E 's#^https://raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+/##')"

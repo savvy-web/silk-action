@@ -8,6 +8,14 @@
  * (`<binDir>/<name>` for `npm` and `pnpm`, the installed runtime's directory for `bun`), so a `pnpm` the
  * checked-out repository or the runner puts on `PATH` is never the one that runs.
  *
+ * **The installed pnpm stays in charge.** The path does not stop pnpm 12 handing the command to another
+ * version: it reads the project's `packageManager` or `devEngines.packageManager` and, when they name a
+ * different version, downloads that pnpm and runs it. So a pnpm install also gets
+ * `pnpm_config_pm_on_fail=error` ({@link PNPM_STAYS_IN_CHARGE}): a mismatch fails the install with
+ * `ERR_PNPM_BAD_PM_VERSION` and nothing is downloaded, and a repository whose pin agrees with the plan, or has
+ * none, installs as before. `npm` and `bun` do not switch versions (`npm` only checks `devEngines` and warns
+ * or fails). This covers the install only: a plan's own commands run `pnpm` in the repository's context.
+ *
  * **No lockfile check of its own.** In `frozen` mode the manager refuses a missing or stale lockfile, and its
  * exit code is the failure.
  *
@@ -15,7 +23,7 @@
  * `ignoreScripts`, so the install is trusted exactly as a plan's command is. It gets the environment a
  * command gets (`buildChildEnv`: the action's inputs, state and credentials withheld, throwaway runner command
  * files, the setup phase's directories in front of `PATH`) plus `NPM_CONFIG_UPDATE_NOTIFIER=false`,
- * `NPM_CONFIG_FUND=false` and `HUSKY=0`. Its output goes to the log unchanged and the action reads none of it.
+ * `NPM_CONFIG_FUND=false` and `HUSKY=0` (and, for pnpm, the setting above). Its output goes to the log unchanged and the action reads none of it.
  * It has no deadline of its own (the plan has no field for one); a cancelled run closes the scope that holds it,
  * which sends its process group `SIGTERM` and `SIGKILL` after five seconds (`KILL_GRACE` in `operations/spawn.ts`), so a manager that ignores
  * `SIGTERM` cannot outlive the action. Its throwaway runner files are under `<temp>/silk/_install/`, a name no
@@ -24,7 +32,8 @@
  * **What a failure says.** Fixed text, the command line from the table and the exit code or signal. Never
  * the child's output, and no path.
  *
- * Imports nothing from `bot/`, `steps/` or `program.ts`.
+ * Imports from `src/setup/`, `src/contract/`, `operations/child-env.ts` and `operations/spawn.ts` only (a structure
+ * test enforces the allowlist), so these four move together.
  *
  * @module setup/install
  */
@@ -45,6 +54,21 @@ const INSTALL_ENVIRONMENT = {
 	NPM_CONFIG_FUND: "false",
 	HUSKY: "0",
 } as const;
+
+/**
+ * What keeps the installed pnpm in charge of the install: `pmOnFail` is `error`.
+ *
+ * @remarks
+ * pnpm 12 reads the project's `packageManager` field and `devEngines.packageManager` and, when they name
+ * another version, downloads that version and hands the command to it (`onFail: "download"`, the default for a
+ * `packageManager` field). That pnpm is not the one the plan named and the action installed and checked, yet
+ * the result would still say it was. With `pmOnFail` set to `error` pnpm refuses instead
+ * (`ERR_PNPM_BAD_PM_VERSION`, exit 1, nothing downloaded), whichever of those forms the project uses. A pin that
+ * agrees with the plan, or a project with none, installs as before. Probed against pnpm 12.10.1; `ignore` and
+ * `warn` would carry on as the plan's pnpm and say nothing or little, and `npm_config_pm_on_fail` is not read.
+ * `npm` and `bun` do not hand a command to another version, so only pnpm gets it.
+ */
+const PNPM_STAYS_IN_CHARGE = { pnpm_config_pm_on_fail: "error" } as const;
 
 /** The install's runner files go here under the temp directory, a name no operation id (`^[a-z0-9]`) can have. */
 const RUNNER_FILES_DIRECTORY = "_install";
@@ -143,7 +167,8 @@ export const installDependencies = (params: {
 					base: params.environment,
 					platform: params.platform,
 					files,
-					extra: INSTALL_ENVIRONMENT,
+					extra:
+						params.manager.name === "pnpm" ? { ...INSTALL_ENVIRONMENT, ...PNPM_STAYS_IN_CHARGE } : INSTALL_ENVIRONMENT,
 					pathPrepends: params.pathPrepends,
 				});
 				const handle = yield* spawner.spawn(

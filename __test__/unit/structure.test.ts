@@ -256,26 +256,50 @@ describe("contract purity", () => {
 });
 
 /**
- * Whether a specifier written in `src/setup/` reaches `src/bot/`, `src/steps/` or `src/program.ts`.
+ * What `src/setup/` may import from the rest of `src/`: its own directory, `src/contract/`, and exactly the
+ * two modules it shares with the operations, `operations/child-env.ts` and `operations/spawn.ts`.
  *
  * @remarks
- * Setup is meant to move to a shared package, so it may not lean on the action's own
- * boundary services, steps or composition. A path that climbs out of `src/setup/` and names one
- * of them is a violation, however it is spelled.
+ * Setup is meant to move to a shared package, and what it imports from the action goes with it. So the rule is
+ * an allowlist: any other relative specifier (`bot/`, `steps/`, `program.ts`, `format.ts`, `operations/run.ts`, a
+ * sibling directory added later) is a violation, however it is spelled. A specifier that is not relative is a
+ * package, which the dependency-honesty test covers.
  */
-const leavesSetup = (specifier: string): boolean => /^\.\.\/(?:bot|steps)\/|^\.\.\/program(?:\.js)?$/u.test(specifier);
+const SETUP_MAY_IMPORT = /^\.\/|^\.\.\/contract\/|^\.\.\/operations\/(?:child-env|spawn)(?:\.js)?$/u;
+
+/** Whether a specifier written in `src/setup/` reaches somewhere outside the allowlist. */
+const leavesSetup = (specifier: string): boolean => specifier.startsWith(".") && !SETUP_MAY_IMPORT.test(specifier);
 
 describe("setup confinement", () => {
-	it("recognises an import of bot, steps and program, and only those (the control)", () => {
-		for (const bad of ["../bot/reporter.js", "../steps/operations.js", "../program.js", "../program"]) {
+	it("refuses every relative import outside the allowlist, and allows the allowlist (the control)", () => {
+		for (const bad of [
+			"../bot/reporter.js",
+			"../steps/operations.js",
+			"../program.js",
+			"../program",
+			"../format.js",
+			"../operations/run.js",
+			"../operations/child-env-extra.js",
+			"../state.js",
+			"../schema/inputs.js",
+			"../../__test__/utils/runner.js",
+		]) {
 			assert.isTrue(leavesSetup(bad), bad);
 		}
-		for (const fine of ["./host.js", "./error.js", "effect", "../contract/setup.js", "../format.js"]) {
+		for (const fine of [
+			"./host.js",
+			"./error.js",
+			"effect",
+			"@effected/github-actions",
+			"../contract/setup.js",
+			"../operations/child-env.js",
+			"../operations/spawn.js",
+		]) {
 			assert.isFalse(leavesSetup(fine), fine);
 		}
 	});
 
-	it("src/setup imports nothing from src/bot, src/steps or src/program.ts", () => {
+	it("src/setup imports only src/setup, src/contract and the two shared operations modules", () => {
 		const sources = walk(join(repoRoot, "src", "setup"), (name) => name.endsWith(".ts"));
 		assert.isAbove(sources.length, 0, "found no setup sources to check");
 		const offenders: Array<string> = [];
@@ -285,5 +309,15 @@ describe("setup confinement", () => {
 			}
 		}
 		assert.deepStrictEqual(offenders, []);
+	});
+
+	it("the two shared operations modules import only packages and each other, so they move with setup", () => {
+		for (const name of ["child-env.ts", "spawn.ts"]) {
+			const file = join(repoRoot, "src", "operations", name);
+			const relative = specifiersOf(readFileSync(file, "utf8")).filter((specifier) => specifier.startsWith("."));
+			for (const specifier of relative) {
+				assert.match(specifier, /^\.\/(?:child-env|spawn)\.js$/u, `${name} imports ${specifier}`);
+			}
+		}
 	});
 });
