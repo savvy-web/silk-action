@@ -144,10 +144,19 @@ export const KEY_ELLIPSIS = "\u2026";
  * One step of where a plan failed to decode.
  *
  * @remarks
- * `Key` is a key the contract defines. `Index` is a position in an array.
+ * `Key` is a name the contract defines. `Index` is a position in an array.
  * `Other` is a key the contract does not define (an unknown key, an `env`
  * name): the plan's own text, so it is carried as data for each sink to make
  * inert, bounded here by {@link boundKey}.
+ *
+ * **The test for `Key` is by name, not by position.** The set of names is every
+ * field of {@link Plan}, {@link PlanCheckout} and {@link RunOperation}, read from
+ * their schemas, whatever the depth. So a misplaced contract name (a top-level
+ * `command`) or an `env` variable that is called like a field (`id`) is a `Key`
+ * and is shown unquoted, like a field; any other name is `Other` and is shown
+ * quoted. Either way the text is one the contract itself spells, so it is inert.
+ * A position-aware test would need the nesting of the contract written down a
+ * second time, beside the schemas that already state it.
  */
 export type PathSegment =
 	| { readonly _tag: "Key"; readonly name: string }

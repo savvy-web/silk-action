@@ -231,6 +231,11 @@ const HOSTILE_KEYS: ReadonlyArray<readonly [label: string, key: string]> = [
 	["a pipe", "a|b"],
 	["a mention", "@octocat"],
 	["an issue reference and a shortcode", "#123 :tada:"],
+	["a right-to-left override", "a\u202eb"],
+	["line and paragraph separators", "a\u2028b\u2029c"],
+	["DEL and NEL", "a\u007fb\u0085c"],
+	["a zero-width space inside a name", "i\u200bd"],
+	["64 control characters", "\u0001".repeat(64)],
 	["an empty key", ""],
 ];
 
@@ -259,14 +264,58 @@ describe("formatPlanPath", () => {
 	for (const [label, key] of HOSTILE_KEYS) {
 		it(`stays one bounded line for a key that is ${label}`, () => {
 			const text = formatPlanPath(envKeyPath(key));
-			assert.notMatch(text, /[\r\n]/);
-			assert.isBelow(text.length, 200);
-			// The key is shown, quoted: it is the offending text, so the author must see it.
-			assert.include(text, JSON.stringify(boundKey(key)).replaceAll("##[", "##\\u005b"));
+			assert.notMatch(text, /[\r\n\u2028\u2029]/);
+			// Fixed text, quotes, at most 64 characters at 6 characters each (`\uXXXX`), and the ellipsis.
+			assert.isAtMost(text.length, "operations.0.env.".length + 2 + 64 * 6 + 1);
+			// The key is shown, quoted: it is the offending text, so the author must see it. Read back as
+			// JSON it is the key the plan wrote (bounded), whatever was spelled as an escape.
+			const shown = text.slice("operations.0.env.".length);
+			assert.strictEqual(JSON.parse(shown), boundKey(key));
 			// No `##[` (the runner's legacy command syntax, read anywhere in a line) comes from a plan.
 			assert.notInclude(text, "##[");
 		});
 	}
+});
+
+/** Every character `formatPlanPath` must not leave raw: C0 (JSON escapes these), DEL, C1, separators, bidi and zero-width. */
+const INVISIBLES: ReadonlyArray<number> = [
+	...Array.from({ length: 0x20 }, (_, at) => at),
+	...Array.from({ length: 0x21 }, (_, at) => 0x7f + at),
+	0x061c,
+	0x200b,
+	0x200c,
+	0x200d,
+	0x200e,
+	0x200f,
+	0x2028,
+	0x2029,
+	...Array.from({ length: 5 }, (_, at) => 0x202a + at),
+	0x2060,
+	...Array.from({ length: 4 }, (_, at) => 0x2066 + at),
+	0xfeff,
+];
+
+describe("formatPlanPath, invisible characters", () => {
+	it("spells each of them as a \\uXXXX escape and shows no raw one", () => {
+		for (const code of INVISIBLES) {
+			const char = String.fromCodePoint(code);
+			const text = formatPlanPath(envKeyPath(`a${char}b`));
+			assert.notInclude(text, char, `U+${code.toString(16)} is raw`);
+			assert.strictEqual(JSON.parse(text.slice("operations.0.env.".length)), `a${char}b`);
+			if (code >= 0x7f) {
+				assert.include(text, `a\\u${code.toString(16).padStart(4, "0")}b`);
+			}
+		}
+	});
+
+	it("leaves visible text alone, accents and emoji included", () => {
+		assert.strictEqual(formatPlanPath(envKeyPath("caf\u00e9 \u{1F600}")), 'operations.0.env."caf\u00e9 \u{1F600}"');
+	});
+
+	it("keeps the rendered key within 6 characters a code point, so the bound on the key bounds the line", () => {
+		const longest = formatPlanPath(envKeyPath("\u0001".repeat(10_000)));
+		assert.isAtMost(longest.length, "operations.0.env.".length + 2 + 64 * 6 + "\u2026".length);
+	});
 });
 
 describe("formatPlanInvalid", () => {
@@ -321,7 +370,13 @@ describe("buildPlanFailedSummary", () => {
 			assert.strictEqual(content, formatPlanPath(envKeyPath(key)));
 			const longestRun = Math.max(0, ...(content.match(/`+/g) ?? []).map((run) => run.length));
 			assert.isAbove(delimiter.length, longestRun);
-			assert.isBelow(summary.length, 300);
+			// Heading, blank line, fixed text, a delimiter either side (the key's longest backtick run is
+			// at most 5 here), the bounded path (as in `formatPlanPath`) and the full stop.
+			const path = "operations.0.env.".length + 2 + 64 * 6 + 1;
+			assert.isAtMost(
+				summary.length,
+				"## Silk: failure\n\n".length + "The plan is not valid at ".length + 2 * 6 + path + 1,
+			);
 		});
 	}
 });

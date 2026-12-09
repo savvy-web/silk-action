@@ -170,6 +170,17 @@ describe("issuePaths", () => {
 		}),
 	);
 
+	it.effect("tests a key by name, not by depth: a contract name out of place is a Key", () =>
+		Effect.gen(function* () {
+			// Documented behaviour: `command` is a field of an operation, `id` of the plan and the operation.
+			assert.deepStrictEqual(yield* pathsOfExcess("command"), [[key("command")]]);
+			const envId = issuePaths(yield* Effect.flip(decodePlan(withOp(valid, { env: { id: 7 } }))));
+			assert.deepStrictEqual(envId, [[key("operations"), index(0), key("env"), key("id")]]);
+			// A name no contract field spells is Other at every depth.
+			assert.deepStrictEqual(yield* pathsOfExcess("Command"), [[other("Command")]]);
+		}),
+	);
+
 	it.effect("a document that is not an object is the plan itself: the empty path", () =>
 		Effect.gen(function* () {
 			assert.deepStrictEqual(issuePaths(yield* Effect.flip(decodePlan("a string"))), [[]]);

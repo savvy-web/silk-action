@@ -638,6 +638,11 @@ describe("dist/ shows a key the plan wrote, safely", () => {
 		["a script tag", "<script>alert(1)</script>"],
 		["a pipe", "a|b"],
 		["a mention", "@octocat"],
+		["a right-to-left override", "a\u202eb"],
+		["line and paragraph separators", "a\u2028b\u2029c"],
+		["DEL and NEL", "a\u007fb\u0085c"],
+		["a zero-width space inside a name", "i\u200bd"],
+		["64 control characters", "\u0001".repeat(64)],
 		["an empty key", ""],
 		["a plain typo", "nme"],
 	];
@@ -669,7 +674,13 @@ describe("dist/ shows a key the plan wrote, safely", () => {
 				assert.notInclude(run.main.stdout, "##[");
 				const failure = commands.find((line) => line.startsWith("::error::")) ?? "";
 				assert.include(failure, "::error::Action failed: [PlanSourceError]: The plan is not valid at ");
-				assert.isBelow(failure.length, 1_000);
+				// The line is fixed text and one key, bounded where it is built: at most 64 characters, each
+				// at worst a 6-character `\uXXXX` escape, with the quotes and the ellipsis. The fixed text
+				// is under 100 characters (`::error::Action failed: [PlanSourceError]: The plan is not
+				// valid at ` and the full stop), so 100 + 64 * 6 + 3 = 487 is a bound the line can reach.
+				assert.isAtMost(failure.length, 100 + 64 * 6 + 3);
+				// And the runner's own line splitting (CR and LF only) cannot see a second line in it.
+				assert.notMatch(failure, /[\r\n]/);
 				if (key === "%0A::warning::x") {
 					// `%` is escaped, so the runner shows the text it was given, not a line ending.
 					assert.include(failure, "%250A::warning::x");
@@ -722,6 +733,15 @@ describe("dist/ and the token input", () => {
 		GITHUB_ACTOR: "a",
 	});
 
+	/** The text of the first line the kit's checkout prints: its phase heading (styled, so matched by inclusion). */
+	const CHECKOUT_PHASE = "Checkout o/r @ main";
+
+	/** Whether every mask line appears before the checkout's own first line. */
+	const masksPrecedeCheckout = (lines: ReadonlyArray<string>, masks: ReadonlyArray<string>): boolean => {
+		const phase = lines.findIndex((line) => line.includes(CHECKOUT_PHASE));
+		return phase > 0 && masks.every((mask) => lines.indexOf(mask) !== -1 && lines.indexOf(mask) < phase);
+	};
+
 	it("a plan with a checkout has the kit register the token and its credential header, before any git runs", async () => {
 		// A checkout against a server with no repository fails and is retried, so the phase is
 		// ended by the harness once the lines under test have been written.
@@ -734,9 +754,20 @@ describe("dist/ and the token input", () => {
 				runner: checkoutEnv(bot.apiUrl),
 				phaseTimeoutMs: 3_000,
 			});
-			const masks = linesOf(run.main.stdout).filter((line) => line.startsWith("::add-mask::"));
-			assert.include(masks, `::add-mask::${TOKEN}`);
-			assert.include(masks, `::add-mask::${Buffer.from(`x-access-token:${TOKEN}`).toString("base64")}`);
+			const lines = linesOf(run.main.stdout);
+			const header = `::add-mask::${Buffer.from(`x-access-token:${TOKEN}`).toString("base64")}`;
+			const token = `::add-mask::${TOKEN}`;
+			assert.include(lines, token);
+			assert.include(lines, header);
+			// The kit's checkout opens its own phase with a `Checkout o/r @ main` line, and everything it
+			// prints after that (git's output, a failure) can hold text from git. A mask registered
+			// after it would be too late, so both masks come first.
+			assert.isTrue(masksPrecedeCheckout(lines, [token, header]), lines.join("\n"));
+			// The control: the same output with the checkout's first line moved ahead of the masks fails the
+			// same check, so the assertion above can tell a late mask from an early one.
+			const first = lines.findIndex((line) => line.includes(CHECKOUT_PHASE));
+			const reordered = [...lines.slice(0, 1), lines[first] ?? "", ...lines.slice(1, first), ...lines.slice(first + 1)];
+			assert.isFalse(masksPrecedeCheckout(reordered, [token, header]));
 		} finally {
 			await bot.close();
 		}

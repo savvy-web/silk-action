@@ -120,6 +120,24 @@ const MAX_PATHS = 5;
 /** What a path reads as when the plan is not even an object. */
 const PLAN_ITSELF = "the plan itself";
 
+/**
+ * The characters JSON leaves raw that a reader cannot see, or that change what
+ * a reader sees: DEL and the C1 controls (NEL included), the line and paragraph
+ * separators, the bidirectional format characters, the zero-width characters
+ * and the word joiner. A key is an identifier the author must be able to read
+ * exactly: `id` and `i` + a zero-width space + `d` are different keys that look
+ * alike, and a right-to-left override can make a key read as another.
+ */
+const INVISIBLE = /[\u007f-\u009f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff]/gu;
+
+/** A key from the plan as one line of visible characters: a JSON string, with `INVISIBLE` and `##[` spelled as escapes. */
+const quoteKey = (name: string): string =>
+	JSON.stringify(name)
+		.replace(INVISIBLE, (char) => `\\u${(char.codePointAt(0) ?? 0).toString(16).padStart(4, "0")}`)
+		// `\u005b` is `[`, JSON's own spelling of it: the runner's legacy command syntax is `##[` anywhere
+		// in a line, so no line this action writes holds one from a plan, whichever parser reads it.
+		.replaceAll("##[", "##\\u005b");
+
 const formatSegment = (segment: PathSegment): string => {
 	switch (segment._tag) {
 		case "Key":
@@ -127,9 +145,7 @@ const formatSegment = (segment: PathSegment): string => {
 		case "Index":
 			return String(segment.index);
 		case "Other":
-			// `\u005b` is `[`, JSON's own spelling of it: the runner's legacy command syntax is `##[` anywhere
-			// in a line, so no line this action writes holds one from a plan, whichever parser reads it.
-			return JSON.stringify(segment.name).replaceAll("##[", "##\\u005b");
+			return quoteKey(segment.name);
 	}
 };
 
@@ -137,8 +153,8 @@ const formatSegment = (segment: PathSegment): string => {
  * Where a plan failed to decode, as plain text: the contract's key names and
  * array indexes joined by dots, and a key the contract does not define as a
  * JSON string, so nothing the plan wrote can break the line or read as
- * anything but characters (`operations.0.env."FOO"`, and `##[` spelled
- * `##\u005b`). The text is for the
+ * anything but characters (`operations.0.env."FOO"`; `##[` and the invisible
+ * characters of `INVISIBLE` are spelled as `\uXXXX` escapes). The text is for the
  * failure line and the log; the kit's logger neutralizes an `Info` line, and
  * its failure line escapes `%` and line endings.
  */

@@ -16,8 +16,16 @@
  *
  * The token stays `Redacted` throughout: this module hands it to the kit and
  * never unwraps it, and no `CheckoutStepError` message is built from anything
- * but the kit error's own message (made of refs, commits and a fixed-phrase
- * detail, never a credential) or the fixed phrases below.
+ * but the kit error's own message or the fixed phrases below. The kit's message
+ * is passed through unscrubbed. The token never reaches a git command line (a
+ * credentials file, no userinfo in the URL, redacted config values) and
+ * `CheckoutAuthError.detail` is a fixed phrase; the one carrier is git's own
+ * stderr inside a `GitCommandError`, which holds the token only if the workflow
+ * author turns on curl tracing with redaction off. The kit registers the token
+ * and its credential header as masks before any git runs, and the checkout runs
+ * before any plan command, so the runner masks it on every line after. The
+ * bundle test "a plan with a checkout has the kit register the token ..."
+ * (`bundle.int.test.ts`) pins that ordering.
  *
  * @module steps/checkout
  */
