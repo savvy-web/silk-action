@@ -36,7 +36,7 @@ type Runner = typeof import("../../__test__/utils/runner.js");
 
 const helper = (name: string): string => new URL(`../../__test__/utils/${name}.ts`, import.meta.url).href;
 const { runnerInputs }: Manifest = await import(helper("manifest"));
-const { runBundleAsync }: Runner = await import(helper("runner"));
+const { interruptRunning, runBundleAsync }: Runner = await import(helper("runner"));
 
 const USAGE = [
 	"Usage: pnpm local [--plan-file <path>] [--debug] [input=value ...]",
@@ -81,6 +81,11 @@ if (planFile !== undefined) {
 		fail(`Cannot read ${planFile}: ${error instanceof Error ? error.message : String(error)}`);
 	}
 }
+
+// Ctrl-C reaches the action directly (it shares this terminal's process group), but a signal sent to
+// this process alone would not. Either way the action's own handler interrupts the program and stops
+// the plan's command, then the run finishes as a runner's would: `post`, then the report below.
+for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => interruptRunning(signal));
 
 const run = await runBundleAsync({
 	distDir: fileURLToPath(new URL("../../dist", import.meta.url)),

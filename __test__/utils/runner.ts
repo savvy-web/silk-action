@@ -32,12 +32,17 @@
  * as chunks, with no size limit, or only counted (`discardStdout`) for a
  * command that writes more than a test should hold.
  *
+ * A phase that outlives `phaseTimeoutMs` is killed together with everything it started (a plan's
+ * command runs in a process group of its own, so killing the phase alone would orphan it), and a
+ * phase still running when this process exits is killed the same way.
+ *
  * Deliberately free of RELATIVE value imports: `pnpm local` runs through
  * Node's own type stripping, which does not map a `.js` specifier to its
  * `.ts` source the way vitest and the bundler do.
  */
 
-import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -77,7 +82,11 @@ export interface RunBundleOptions {
 	readonly signalMainAfterMs?: number;
 	/** Counts each phase's stdout bytes without keeping them, for a command that writes tens of megabytes. */
 	readonly discardStdout?: boolean;
-	/** Kills a phase that runs this long (`SIGKILL`; the phase's `status` is then `null`). Defaults to 60 seconds. */
+	/**
+	 * Kills a phase, and everything it started, that runs this long (`SIGKILL`; the phase's `status` is then
+	 * `null`). Defaults to 20 seconds, under the integration suite's own per-test timeouts, so it is the
+	 * harness that ends a hung run.
+	 */
 	readonly phaseTimeoutMs?: number;
 }
 
@@ -120,6 +129,66 @@ const inherited = (): Record<string, string> => {
 		if (value !== undefined) env[name] = value;
 	}
 	return env;
+};
+
+/** The phase processes running now, so a signal or the end of this process can reach them. */
+const live = new Set<ChildProcess>();
+
+/** `root` and every process descended from it, from one snapshot of the process table. */
+const treeOf = (root: number): ReadonlyArray<number> => {
+	const table = spawnSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8" }).stdout;
+	const children = new Map<number, Array<number>>();
+	for (const line of table.split("\n")) {
+		const [pid, ppid] = line.trim().split(/\s+/).map(Number);
+		if (pid === undefined || ppid === undefined || Number.isNaN(pid) || Number.isNaN(ppid)) continue;
+		children.set(ppid, [...(children.get(ppid) ?? []), pid]);
+	}
+	const tree: Array<number> = [];
+	const queue = [root];
+	for (let pid = queue.pop(); pid !== undefined; pid = queue.pop()) {
+		tree.push(pid);
+		queue.push(...(children.get(pid) ?? []));
+	}
+	return tree;
+};
+
+/**
+ * `SIGKILL`s a phase process and every descendant.
+ *
+ * @remarks
+ * Killing only the process leaves a plan's command running: the kit starts it in a process group of
+ * its own (so a process-group kill of the phase misses it), and it holds the inherited stdout pipe,
+ * so the phase's `close` would not even fire. The tree is read BEFORE anything is killed, because a
+ * killed parent's children are re-parented and can no longer be found through it. A process that
+ * leaves the tree deliberately (`setsid`, a daemon) is out of reach.
+ */
+const killTree = (root: number): void => {
+	for (const pid of treeOf(root)) {
+		try {
+			process.kill(pid, "SIGKILL");
+		} catch {
+			// Already gone.
+		}
+	}
+};
+
+let reaperInstalled = false;
+
+/** Makes sure no phase process outlives this one when it exits normally (not after a `SIGKILL` of this process). */
+const installReaper = (): void => {
+	if (reaperInstalled) return;
+	reaperInstalled = true;
+	process.once("exit", () => {
+		for (const child of live) if (child.pid !== undefined) killTree(child.pid);
+	});
+};
+
+/**
+ * Sends `signal` to the phase process running now, if any. For `pnpm local`, which stands between the
+ * terminal and the action: the action's own handler then interrupts the program and stops its command.
+ */
+export const interruptRunning = (signal: NodeJS.Signals): void => {
+	for (const child of live) child.kill(signal);
 };
 
 /**
@@ -186,15 +255,23 @@ const runPhase = (
 			if (options.discardStdout !== true) stdout.push(chunk);
 		});
 		child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
-		const timers = [setTimeout(() => child.kill("SIGKILL"), options.phaseTimeoutMs ?? 60_000)];
+		live.add(child);
+		installReaper();
+		const timers = [
+			setTimeout(() => {
+				if (child.pid !== undefined) killTree(child.pid);
+			}, options.phaseTimeoutMs ?? 20_000),
+		];
 		if (phase === "main" && options.signalMainAfterMs !== undefined) {
 			timers.push(setTimeout(() => child.kill("SIGINT"), options.signalMainAfterMs));
 		}
 		child.on("error", (error) => {
+			live.delete(child);
 			for (const timer of timers) clearTimeout(timer);
 			reject(error);
 		});
 		child.on("close", (status) => {
+			live.delete(child);
 			for (const timer of timers) clearTimeout(timer);
 			resolve({
 				status,

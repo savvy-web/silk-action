@@ -371,6 +371,40 @@ describe("the runner harness", () => {
 		}
 	}, 30_000);
 
+	it("a hung command is reaped with its run when the harness's own timeout fires", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "action-hang-"));
+		const pidFile = join(directory, "pids");
+		const pids: Array<number> = [];
+		try {
+			const started = Date.now();
+			// bash's own pid, then the pid of the `sleep` it waits on.
+			const run = await runInline(
+				[
+					{
+						id: "hang",
+						command: 'echo $$ > "$PID_FILE"; sleep 300 & echo $! >> "$PID_FILE"; wait',
+						env: { PID_FILE: pidFile },
+					},
+				],
+				{ phaseTimeoutMs: 3000 },
+			);
+			const elapsed = Date.now() - started;
+			pids.push(...readFileSync(pidFile, "utf8").trim().split("\n").map(Number));
+			assert.lengthOf(pids, 2, "the command had not started when the harness's timeout fired");
+			// The run came back shortly after the timeout, not when the command would have ended.
+			assert.isBelow(elapsed, 15_000);
+			// Killed by the harness, not exited by itself; post still ran.
+			assert.isNull(run.main.status);
+			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+			// Neither bash nor its `sleep` survived the run.
+			const gone = await until(() => pids.every((pid) => !alive(pid)), 5000);
+			assert.isTrue(gone, `still running after the run: ${pids.filter(alive).join(", ")}`);
+		} finally {
+			for (const pid of pids) if (alive(pid)) process.kill(pid, "SIGKILL");
+			rmSync(directory, { recursive: true, force: true });
+		}
+	}, 30_000);
+
 	it("gives each run its own workspace and removes it afterwards", async () => {
 		const directory = mkdtempSync(join(tmpdir(), "action-workspace-"));
 		const record = join(directory, "workspace");
@@ -557,27 +591,26 @@ describe("dist/ carries no heavy engine", () => {
 	// the `effected` tool in `@effected/plugin` (a devDependency), Azure to the cache/artifact
 	// tier, Sigstore to `@effected/sbom`, octokit to `@effected/github`. The fake
 	// bot's `@effected/github` and `@effected/jwt` are devDependencies read by the
-	// tests only, so they cannot reach the bundle either.
-	const forbidden = ["ajv", "@azure", "sigstore", "octokit"];
+	// tests only, so they cannot reach the bundle either. `unit/structure.test.ts`
+	// separately guards that `src/` itself never imports `@effected/github` or octokit.
+	const engines = ["ajv", "@azure", "sigstore"];
 
 	/**
-	 * A tracked stand-in for a kit defect, in the spirit of `src/shims/`.
+	 * The entries octokit is expected in, and why.
 	 *
 	 * @remarks
-	 * `OidcTokenIssuer` (the one the remote plan source and the reporter mint
-	 * their tokens through) imports `ActionsOidcClaims` from the
-	 * `@effected/github` root, whose only export path is the barrel, so octokit's
-	 * request, graphql and endpoint cores ride into `main.js` (about 390 KB). This
-	 * action imports neither `@effected/github` nor octokit. The entry is
-	 * asserted PRESENT, so the day the kit stops pulling it in this test fails and
-	 * says to delete the entry. The need for an upstream issue is recorded in the
-	 * task 10 report (`.superpowers/sdd/2026-12-08-silk-action-executor-slice-1/`).
+	 * The kit's `Checkout.layer` builds a `GitHubClient` (from `@effected/github`)
+	 * for two REST reads, the repository's hash algorithm and its default branch,
+	 * so the octokit request, graphql and endpoint cores ride into every entry
+	 * that checks out: `main.js`. `post.js` does not check out and has none.
+	 * Whether `Checkout` should reach the REST client at all is an open design
+	 * question with the kit's owner.
 	 *
-	 * Removal condition: `@effected/github-actions` no longer drags octokit into a
-	 * bundle that uses `OidcTokenIssuer` (a subpath export for `ActionsOidc`, or
-	 * the claims moved down to `@effected/oidc`).
+	 * Delete this entry (and the "still carries" case below) when the kit's
+	 * `Checkout` stops using `GitHubClient`, or when this action stops using
+	 * `Checkout.layer`.
 	 */
-	const knownKitLeaks: Readonly<Record<string, ReadonlyArray<string>>> = { octokit: ["main.js"] };
+	const expectedByEntry: ReadonlyArray<string> = ["main.js"];
 
 	it("scans real bundle content (the control)", () => {
 		// Without this, an empty or unreadable file would pass every absence
@@ -587,19 +620,27 @@ describe("dist/ carries no heavy engine", () => {
 		}
 	});
 
-	for (const needle of forbidden) {
+	for (const needle of engines) {
 		it(`contains no ${needle}`, () => {
 			for (const { file, source } of bundles) {
-				if (knownKitLeaks[needle]?.includes(file) === true) {
-					assert.include(
-						source.toLowerCase(),
-						needle,
-						`${needle} is gone from dist/${file}: delete its knownKitLeaks entry`,
-					);
-				} else {
-					assert.notInclude(source.toLowerCase(), needle, `${needle} reached dist/${file}`);
-				}
+				assert.notInclude(source.toLowerCase(), needle, `${needle} reached dist/${file}`);
 			}
+		});
+	}
+
+	for (const { file, source } of bundles.filter((bundle) => !expectedByEntry.includes(bundle.file))) {
+		it(`${file} contains no octokit`, () => {
+			assert.notInclude(source.toLowerCase(), "octokit", `octokit reached dist/${file}`);
+		});
+	}
+
+	for (const { file, source } of bundles.filter((bundle) => expectedByEntry.includes(bundle.file))) {
+		it(`${file} carries octokit through the kit's Checkout REST client, and no GitHub App code`, () => {
+			assert.include(source.toLowerCase(), "octokit", `octokit is gone from dist/${file}: delete this case`);
+			// Checkout's two reads: the route is in the bundle.
+			assert.include(source, "hash-algorithm");
+			// The GitHub App module only a non-shaken `@effected/github` barrel would bring in.
+			assert.notInclude(source, "app/installations");
 		});
 	}
 });

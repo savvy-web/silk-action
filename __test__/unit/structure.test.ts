@@ -87,6 +87,69 @@ describe("dependency honesty", () => {
 	});
 });
 
+/** Every module specifier a source imports: `from "x"`, a side-effect `import "x"`, and `import("x")`. */
+const specifiersOf = (source: string): ReadonlyArray<string> =>
+	[...source.matchAll(/(?:\bfrom|\bimport)\s*\(?\s*["'`]([^"'`]+)["'`]/g)].map((match) => match[1] ?? "");
+
+/**
+ * Whether a specifier reaches octokit, directly or through `@effected/github`.
+ *
+ * @remarks
+ * `@effected/github-actions` and `@effected/github-commands` are different
+ * packages and must not match.
+ */
+const reachesOctokit = (specifier: string): boolean =>
+	specifier === "@effected/github" ||
+	specifier.startsWith("@effected/github/") ||
+	specifier === "octokit" ||
+	specifier.startsWith("octokit/") ||
+	specifier.startsWith("@octokit/");
+
+describe("engine confinement", () => {
+	it("recognises every import form of octokit and @effected/github, and only those (the control)", () => {
+		const forms = [
+			'import { ActionsOidc } from "@effected/github";',
+			'import type { Repo } from "@effected/github";',
+			'import "@effected/github/side-effect";',
+			'const lazy = await import("octokit");',
+			'export { request } from "@octokit/request";',
+			'import { Octokit } from "@octokit/core/types";',
+		];
+		for (const form of forms) {
+			assert.isTrue(specifiersOf(form).some(reachesOctokit), `missed: ${form}`);
+		}
+		const innocent = [
+			'import { Action } from "@effected/github-actions";',
+			'import { x } from "@effected/github-commands";',
+			'import { y } from "@effected/github-references";',
+			'import { z } from "octokit-like-name-that-is-not-octokit-slash";',
+		];
+		for (const form of innocent) {
+			assert.isFalse(specifiersOf(form).some(reachesOctokit), `false positive: ${form}`);
+		}
+	});
+
+	it("src/ imports neither @effected/github nor octokit", () => {
+		// Only a devDependency (the fake bot's) names them, so `dependencies`
+		// honesty cannot see a stray import; the bundle scan asserts octokit IS
+		// in main.js (the kit puts it there), so it could not see one either.
+		const sources = walk(join(repoRoot, "src"), (name) => name.endsWith(".ts"));
+		assert.isAbove(sources.length, 0, "found no sources to scan");
+		const all = sources.flatMap((file) =>
+			specifiersOf(readFileSync(file, "utf8")).map((specifier) => ({ file, specifier })),
+		);
+		// Control: the scan reads real imports, including the kit package whose name this one prefixes.
+		assert.isTrue(
+			all.some(({ specifier }) => specifier === "@effected/github-actions"),
+			"the scan found no imports in src/",
+		);
+		const offenders = all
+			.filter(({ specifier }) => reachesOctokit(specifier))
+			.map(({ file, specifier }) => `${file.slice(repoRoot.length)}: ${specifier}`);
+		assert.deepStrictEqual(offenders, []);
+	});
+});
+
 describe("test harness", () => {
 	it("every test file runs on @effect/vitest", () => {
 		// A declared-but-never-imported harness is invisible without this: the
