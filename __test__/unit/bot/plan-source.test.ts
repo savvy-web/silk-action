@@ -1,6 +1,14 @@
 import { assert, describe, it } from "@effect/vitest";
-import { OidcTokenError, OidcTokenIssuer } from "@effected/github-actions";
+import { ActionsOidc } from "@effected/github";
+import {
+	ActionEnvironment,
+	ActionOutputs,
+	OidcTokenError,
+	OidcTokenIssuer,
+	TestOidcRunner,
+} from "@effected/github-actions";
 import { Effect, Fiber, Layer, Redacted } from "effect";
+import { SecureRandom, Signature } from "effect/crypto";
 import { TestClock } from "effect/testing";
 import { PlanSource, PlanSourceError } from "../../../src/bot/plan-source.js";
 import { PlanIdentity } from "../../../src/contract/identity.js";
@@ -452,6 +460,84 @@ describe("planSourceLayer", () => {
 				return yield* (yield* PlanSource).resolve;
 			}).pipe(Effect.flip, Effect.provide(planSourceLayer(error)));
 			assert.strictEqual(failed, error);
+		}),
+	);
+});
+
+/**
+ * The remote layer over the kit's REAL `OidcTokenIssuer.layer`, with the runner
+ * under it in memory (`TestOidcRunner`), so the token is requested, enveloped,
+ * masked and decoded as on a runner and can be verified as the bot would.
+ */
+describe("PlanSource.layerRemote with the real OIDC issuer", () => {
+	const CryptoLive = Signature.layerWebCrypto.pipe(Layer.provide(SecureRandom.layerWebCrypto));
+
+	/** One resolve over the real issuer; the bot answers from `answers`. */
+	const resolveWithRealIssuer = (answers: ReadonlyArray<Answer>, withheld: ReadonlyArray<string> = []) =>
+		Effect.gen(function* () {
+			const runner = yield* TestOidcRunner.make();
+			const outputs = ActionOutputs.recording();
+			const sent: Array<SentRequest> = [];
+			const env = Object.fromEntries(Object.entries(runner.env).filter(([name]) => !withheld.includes(name)));
+			const issuer = OidcTokenIssuer.layer.pipe(
+				Layer.provide(Layer.mergeAll(ActionEnvironment.layerTest(env), runner.httpClient, outputs.layer)),
+			);
+			const layer = PlanSource.layerRemote({ apiUrl: API_URL, planId: "pln_1" }).pipe(
+				Layer.provide(Layer.merge(fakeBot(answers, sent), issuer)),
+			);
+			const fiber = yield* Effect.gen(function* () {
+				const source = yield* PlanSource;
+				return yield* source.resolve;
+			}).pipe(Effect.exit, Effect.provide(layer), Effect.forkChild);
+			// Signing a token takes real time (WebCrypto), so one `adjust` made before
+			// it finishes would leave a retry's wait unmet: advance a second at a time,
+			// with a real tick between, until the resolve settles.
+			const realTick = Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 2)));
+			const advance = Effect.forever(TestClock.adjust("1 second").pipe(Effect.andThen(realTick)));
+			const exit = yield* Effect.race(Fiber.join(fiber), advance);
+			return { exit, sent, runner, outputs };
+		}).pipe(Effect.provide(CryptoLive));
+
+	/** The JWT a request carried as its bearer. */
+	const bearerOf = (request: SentRequest | undefined): string => {
+		const header = request?.headers.authorization ?? "";
+		assert.match(header, /^Bearer .+/);
+		return header.slice("Bearer ".length);
+	};
+
+	it.effect("sends a token that verifies for the bot's origin, and mints a new one for the retry", () =>
+		Effect.gen(function* () {
+			const { exit, sent, runner, outputs } = yield* resolveWithRealIssuer([status(503), ok()]);
+			assert.strictEqual(exit._tag, "Success");
+			assert.strictEqual(sent.length, 2);
+			// What the bot sees: a signed token whose audience is the bot, which its verifier accepts.
+			for (const request of sent) {
+				const claims = yield* ActionsOidc.verify(bearerOf(request), { audience: API_URL }).pipe(
+					Effect.provide(Layer.merge(runner.issuer.resolverLayer, CryptoLive)),
+				);
+				assert.strictEqual(claims.aud, API_URL);
+			}
+			// The retry did not reuse the first token.
+			assert.notStrictEqual(bearerOf(sent[0]), bearerOf(sent[1]));
+			assert.deepStrictEqual(runner.audiences(), [API_URL, API_URL]);
+			// The issuer masked each token it minted.
+			const masked = outputs
+				.entries()
+				.filter((entry) => entry.member === "setSecret")
+				.map((entry) => entry.value);
+			assert.deepStrictEqual(masked, [bearerOf(sent[0]), bearerOf(sent[1])]);
+		}),
+	);
+
+	it.effect("a runner that granted no id-token permission fails oidc, without asking the bot", () =>
+		Effect.gen(function* () {
+			const { exit, sent } = yield* resolveWithRealIssuer(
+				[ok()],
+				["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"],
+			);
+			const error = failureOf(exit);
+			assert.strictEqual(error.reason, "oidc");
+			assert.deepStrictEqual(sent, []);
 		}),
 	);
 });

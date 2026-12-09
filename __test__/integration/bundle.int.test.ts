@@ -673,7 +673,7 @@ describe("dist/ carries no heavy engine", () => {
 	// the `effected` tool in `@effected/plugin` (a devDependency), Azure to the cache/artifact
 	// tier, Sigstore to `@effected/sbom`, octokit to `@effected/github`. Nothing in
 	// either bundle reaches octokit: the kit's `Checkout` is git-only, and the
-	// fake bot's `@effected/github` and `@effected/jwt` are devDependencies read
+	// fake bot's `@effected/github` is a devDependency read
 	// by the tests only. The YAML engine (`@effected/yaml`) parses `action.yml`
 	// for the kit's manifest reader and `Checkout.inputs` no longer carries it
 	// along. `unit/structure.test.ts` separately guards that `src/` itself never
