@@ -33,7 +33,9 @@ export class OperationResult extends Schema.Class<OperationResult>("OperationRes
 		exitCode: Schema.optionalKey(Schema.Int).annotateKey({
 			description: "The process exit code. Absent when there was none: skipped, or killed on a timeout.",
 		}),
-		durationMs: Schema.Finite.annotate({ description: "Wall-clock milliseconds the operation took." }),
+		durationMs: Schema.Finite.annotate({
+			description: "Elapsed milliseconds the operation took, measured on a monotonic clock.",
+		}),
 	}).annotate({
 		title: "Operation result",
 		description: "The outcome of one operation: ids, a conclusion, an exit code and a duration. Never its output.",
@@ -47,7 +49,9 @@ export class PhaseResult extends Schema.Class<PhaseResult>("PhaseResult")(
 			description: "The phase: plan, checkout, setup or operations.",
 		}),
 		conclusion: Verdict.annotate({ description: "Whether the phase succeeded." }),
-		durationMs: Schema.Finite.annotate({ description: "Wall-clock milliseconds the phase took." }),
+		durationMs: Schema.Finite.annotate({
+			description: "Elapsed milliseconds the phase took, measured on a monotonic clock.",
+		}),
 	}).annotate({
 		title: "Phase result",
 		description: "The outcome of one phase of the run.",

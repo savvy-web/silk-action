@@ -170,7 +170,7 @@ Before any work happens, the action publishes `emptyResult` as the `result` outp
 
 **The runner is checked first.** Right after the plan phase, and before the checkout, the action reads the runner variables the operations need (`GITHUB_WORKSPACE`, `RUNNER_TEMP` and `RUNNER_OS`) and refuses a Windows runner. A refusal fails the `operations` phase: the phases are `plan: success` and `operations: failure`, there is no `checkout`, and every operation is `skipped`. Nothing has been fetched.
 
-Each `durationMs` is whole milliseconds on the monotonic clock, so a wall clock that is set back during a phase cannot make it negative.
+Each `durationMs` in the result, of a phase and of an operation, is whole milliseconds measured on a monotonic clock, so a wall clock that is set back during it cannot make it negative. The `Action completed in` line the post step logs is not one of these: it spans two processes, which share no monotonic clock, so it is the wall-clock time since `main` started.
 
 **No command output leaves the runner.** The runner masks secrets in its own log, but it cannot mask a body this action posts elsewhere, and the action cannot know which values the runner treats as secret. No field in the events or the result can carry output. The bot's check should link to the run for the log.
 

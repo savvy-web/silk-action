@@ -84,6 +84,25 @@ describe("timedPhase", () => {
 		}),
 	);
 
+	it.effect("is not moved by a wall clock set back during the phase", () =>
+		Effect.gen(function* () {
+			yield* TestClock.setTime(10_000);
+			// `setTime` backwards moves the wall clock and leaves the monotonic one where it was: a
+			// duration read from the wall clock would be -8000 here.
+			const timed = yield* timedPhase("operations", TestClock.setTime(2_000));
+			assert.strictEqual(timed.phase("success").durationMs, 0);
+		}),
+	);
+
+	it.effect("rounds to whole milliseconds", () =>
+		Effect.gen(function* () {
+			const up = yield* timedPhase("plan", TestClock.setTime(1_500.6));
+			assert.strictEqual(up.phase("success").durationMs, 1501);
+			const down = yield* timedPhase("plan", TestClock.setTime(3_000.4));
+			assert.strictEqual(down.phase("success").durationMs, 1500);
+		}),
+	);
+
 	it.effect("catches only the typed failure", () =>
 		Effect.gen(function* () {
 			const timed = yield* timedPhase("plan", Effect.fail("boom"));

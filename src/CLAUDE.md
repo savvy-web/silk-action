@@ -28,6 +28,6 @@ The minimum level follows the runner's step debugging, and `Action.run` owns tha
 - Never `setFailed`-and-return where the effect should fail: the job's verdict comes from the error channel.
 - No `as never` (or any cast) on an effect's `R`: a dropped layer must fail to compile.
 - `ActionEnvironment` is the only environment source; the entry guards are the sanctioned exceptions.
-- Time goes through `Clock` (`Clock.currentTimeMillis`, or `Effect.timed` for a duration, which is monotonic), never `Date.now()`: a test pins it with `TestClock`.
+- Time goes through `Clock` (`Clock.currentTimeMillis`, or `Effect.timed` for a duration, which is monotonic), never `Date.now()`: a test pins it with `TestClock`. A duration inside one process is `Effect.timed` (the result's phases and operations); only `post`'s line, which spans two processes, reads the wall clock.
 - No error class without a constructor site; no `new Error` where a step failure needs a tag.
 - Adding a service that `Action.run`'s runtime does not supply must fail to COMPILE: `__test__/unit/layers/app.test.ts` proves it from both sides: the layer's input channel and the program's requirement channel. The second half is not a restatement; a service resolved inside a step METHOD never enters any layer's input channel.

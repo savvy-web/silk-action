@@ -148,6 +148,38 @@ describe("runOperation", () => {
 		),
 	);
 
+	it.live(
+		"measures the duration on the monotonic clock: a wall clock that runs backwards cannot make it negative",
+		() =>
+			live(
+				Effect.gen(function* () {
+					// Real bash needs the real clock for its timers, so `TestClock` cannot stage this. The wall
+					// clock is replaced instead: every read of it is ten seconds earlier than the last, and
+					// everything else (sleeping, the monotonic read) is the real clock's. A duration taken from
+					// two wall-clock reads would be -10000 here.
+					const real = yield* Clock.Clock;
+					let wall = 1_000_000_000;
+					const nextWall = () => {
+						wall -= 10_000;
+						return wall;
+					};
+					const backwards: Clock.Clock = {
+						currentTimeMillisUnsafe: nextWall,
+						currentTimeMillis: Effect.sync(nextWall),
+						currentTimeNanosUnsafe: () => BigInt(nextWall()) * 1_000_000n,
+						currentTimeNanos: Effect.sync(() => BigInt(nextWall()) * 1_000_000n),
+						monotonicTimeNanosUnsafe: () => real.monotonicTimeNanosUnsafe(),
+						monotonicTimeNanos: real.monotonicTimeNanos,
+						sleep: (duration) => real.sleep(duration),
+					};
+					const { result } = yield* run({ command: "sleep 0.05" }).pipe(Effect.provideService(Clock.Clock, backwards));
+					assert.strictEqual(result.conclusion, "success");
+					assert.isAtLeast(result.durationMs, 40);
+					assert.isBelow(result.durationMs, 10_000);
+				}),
+			),
+	);
+
 	it.live("a non-zero exit is failure with its code", () =>
 		live(
 			Effect.gen(function* () {

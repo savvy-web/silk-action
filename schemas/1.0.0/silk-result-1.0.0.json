@@ -18,7 +18,7 @@
 				},
 				"durationMs": {
 					"type": "number",
-					"description": "Wall-clock milliseconds the phase took."
+					"description": "Elapsed milliseconds the phase took, measured on a monotonic clock."
 				}
 			},
 			"required": ["name", "conclusion", "durationMs"],
@@ -50,7 +50,7 @@
 				},
 				"durationMs": {
 					"type": "number",
-					"description": "Wall-clock milliseconds the operation took."
+					"description": "Elapsed milliseconds the operation took, measured on a monotonic clock."
 				}
 			},
 			"required": ["id", "conclusion", "durationMs"],

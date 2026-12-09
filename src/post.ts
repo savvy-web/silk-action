@@ -20,6 +20,10 @@ import { STATE_KEYS, StartTimeState } from "./state.js";
  * The post-phase program, exported for tests.
  *
  * @remarks
+ * The duration line is the one place a wall clock is right: `main` and `post`
+ * are two processes, which share no monotonic clock, so it is the wall-clock
+ * time since the start `main` saved. The result's durations are monotonic.
+ *
  * Step debugging needs nothing here: `Action.run` lowers the minimum log level
  * to `Debug` under `RUNNER_DEBUG=1`, so `Effect.logDebug` reaches the runner as
  * a `::debug::` line.

@@ -37,7 +37,7 @@
  * @module operations/run
  */
 
-import { Cause, Clock, Duration, Effect, FileSystem, Option, Path } from "effect";
+import { Cause, Duration, Effect, FileSystem, Option, Path } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import type { RunOperation } from "../contract/plan.js";
 import { OperationResult } from "../contract/result.js";
@@ -125,8 +125,10 @@ const execute = (operation: RunOperation, context: OperationContext) =>
  * Runs one `run` operation's command and reports how it ended.
  *
  * @remarks
- * Never fails. `durationMs` is measured on the `Clock`, from before the runner
- * files are created to after the process group is gone. The `Error` line
+ * Never fails. `durationMs` is measured with `Effect.timed`, which reads the
+ * clock's monotonic time, from before the runner files are created to after
+ * the process group is gone, so a wall clock set back mid-command cannot make
+ * it negative. The `Error` line
  * logged when the command cannot start names the operation id and the reason,
  * never the command's environment.
  */
@@ -135,21 +137,21 @@ export const runOperation = (
 	context: OperationContext,
 ): Effect.Effect<OperationResult, never, ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path> =>
 	Effect.gen(function* () {
-		const started = yield* Clock.currentTimeMillis;
-		const outcome: Outcome = yield* execute(operation, context).pipe(
-			Effect.catchCause((cause) =>
-				Cause.hasInterruptsOnly(cause)
-					? Effect.interrupt
-					: Effect.as(
-							Effect.logError(`Operation ${operation.id} could not run: ${Cause.squash(cause)}`).pipe(
-								Effect.andThen(
-									Effect.logDebug(`Operation ${operation.id} could not run, cause:\n${Cause.pretty(cause)}`),
+		const [duration, outcome]: readonly [Duration.Duration, Outcome] = yield* Effect.timed(
+			execute(operation, context).pipe(
+				Effect.catchCause((cause) =>
+					Cause.hasInterruptsOnly(cause)
+						? Effect.interrupt
+						: Effect.as(
+								Effect.logError(`Operation ${operation.id} could not run: ${Cause.squash(cause)}`).pipe(
+									Effect.andThen(
+										Effect.logDebug(`Operation ${operation.id} could not run, cause:\n${Cause.pretty(cause)}`),
+									),
 								),
+								{ conclusion: "failure" } satisfies Outcome,
 							),
-							{ conclusion: "failure" } satisfies Outcome,
-						),
+				),
 			),
 		);
-		const ended = yield* Clock.currentTimeMillis;
-		return new OperationResult({ id: operation.id, ...outcome, durationMs: ended - started });
+		return new OperationResult({ id: operation.id, ...outcome, durationMs: Math.round(Duration.toMillis(duration)) });
 	});

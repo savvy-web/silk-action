@@ -1,7 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
 import { Effect, Schema } from "effect";
 import { ResultIdentity } from "../../../src/contract/identity.js";
-import { OperationResult, RunResult, emptyResult } from "../../../src/contract/result.js";
+import { OperationResult, PhaseResult, RunResult, emptyResult } from "../../../src/contract/result.js";
 
 /**
  * The run result, spec section 7.4. What the kit owns (the identity's URL
@@ -114,4 +114,19 @@ describe("RunResult", () => {
 			]);
 		}),
 	);
+});
+
+describe("durations", () => {
+	// The published description of a duration must say what the code measures: elapsed time on a
+	// monotonic clock, never the wall clock (`runOperation` and `timedPhase` use `Effect.timed`).
+	for (const [name, schema] of [
+		["an operation", OperationResult],
+		["a phase", PhaseResult],
+	] as const) {
+		it(`${name} describes durationMs as monotonic elapsed time`, () => {
+			const document = JSON.stringify(Schema.toJsonSchemaDocument(schema));
+			assert.include(document, "monotonic clock");
+			assert.notInclude(document, "Wall-clock");
+		});
+	}
 });
