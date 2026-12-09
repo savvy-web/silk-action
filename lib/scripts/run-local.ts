@@ -4,8 +4,14 @@
  * @remarks
  * Executes `dist/main.js` then `dist/post.js` as separate Node processes over
  * temp runner files, with every input `action.yml` declares present (the
- * supplied value, else its manifest default, else `""`), then prints what the
- * run wrote. Same harness as `__test__/integration/bundle.int.test.ts`.
+ * supplied value, else its manifest default, else `""`). Each phase's output
+ * is printed as it is written, then the outputs and the job summary. Same
+ * harness as `__test__/integration/bundle.int.test.ts`, without its 20-second
+ * phase limit: a phase may run as long as a GitHub-hosted job (6 hours).
+ *
+ * Ctrl-C cancels the run the way a runner does: the action stops its command,
+ * then `post` runs. A second Ctrl-C, or one while no phase is running, exits at
+ * once and kills whatever the run started.
  *
  * The plan's commands run for real, in an empty temp workspace, on this
  * machine. There is no bot: an inline plan fetches nothing and reports
@@ -84,23 +90,30 @@ if (planFile !== undefined) {
 
 // Ctrl-C reaches the action directly (it shares this terminal's process group), but a signal sent to
 // this process alone would not. Either way the action's own handler interrupts the program and stops
-// the plan's command, then the run finishes as a runner's would: `post`, then the report below.
-for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => interruptRunning(signal));
+// the plan's command, then the run finishes as a runner's would: `post`, then the report below. A
+// second signal, or one with no phase running, exits; the harness's exit handler kills what is left.
+let interrupted = false;
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+	process.on(signal, () => {
+		if (interrupted || !interruptRunning(signal)) process.exit(130);
+		interrupted = true;
+		console.error(`\nInterrupting the action (${signal}). Press Ctrl-C again to exit now.`);
+	});
+}
+
+/** As long as a job on a GitHub-hosted runner may run. */
+const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
 
 const run = await runBundleAsync({
 	distDir: fileURLToPath(new URL("../../dist", import.meta.url)),
 	inputs: runnerInputs(supplied),
 	...(debug ? { runner: { RUNNER_DEBUG: "1" } } : {}),
+	phaseTimeoutMs: SIX_HOURS_MS,
+	echo: true,
+	onPhase: (phase) => console.log(`\n=== ${phase} ===`),
 });
 
-for (const [phase, result] of [
-	["main", run.main],
-	["post", run.post],
-] as const) {
-	console.log(`\n=== ${phase} (exit ${result.status}) ===`);
-	process.stdout.write(result.stdout);
-	if (result.stderr !== "") process.stderr.write(result.stderr);
-}
+console.log(`\n=== exit: main ${run.main.status}, post ${run.post.status} ===`);
 console.log("\n=== outputs ===");
 for (const [name, value] of Object.entries(run.main.outputs)) console.log(`${name}: ${value}`);
 console.log("\n=== job summary ===");
