@@ -16,16 +16,25 @@
  *
  * The token stays `Redacted` throughout: this module hands it to the kit and
  * never unwraps it, and no `CheckoutStepError` message is built from anything
- * but the kit error's own message or the fixed phrases below. The kit's message
- * is passed through unscrubbed. The token never reaches a git command line (a
- * credentials file, no userinfo in the URL, redacted config values) and
- * `CheckoutAuthError.detail` is a fixed phrase; the one carrier is git's own
- * stderr inside a `GitCommandError`, which holds the token only if the workflow
- * author turns on curl tracing with redaction off. The kit registers the token
- * and its credential header as masks before any git runs, and the checkout runs
- * before any plan command, so the runner masks it on every line after. The
- * bundle test "a plan with a checkout has the kit register the token ..."
- * (`bundle.int.test.ts`) pins that ordering.
+ * but the kit error's own words or the fixed phrases below.
+ *
+ * Which words depend on the member. A `GitCommandError`'s `message` carries
+ * git's stderr, its working directory and its argument values, and `Checkout`
+ * hands that error back unscrubbed, so the step prints its `display`
+ * instead: `git <subcommand> failed (exit <n>)` and git's own reading of the
+ * refusal, nothing git said. Every other member of `CheckoutFailure` prints its
+ * `message`. `NotARepositoryError` and `UnknownRefError` have no `display`;
+ * their messages are fixed phrases around a path and a ref. The kit's own
+ * `Checkout*Error` classes, the runner's errors and the platform's carry
+ * the kit's words (`CheckoutAuthError.detail` is a fixed phrase, and
+ * `CheckoutDefaultBranchError.detail` is git's text scrubbed of the token).
+ * The token never reaches a git command line (a credentials file, no userinfo
+ * in the URL, redacted config values). The kit registers the token and its
+ * credential header as masks before any git runs, and the checkout runs before
+ * any plan command, so the runner masks them on every line after. The bundle
+ * test "a plan with a checkout has the kit register the token ..."
+ * (`bundle.int.test.ts`) pins that ordering. The kit's own checkout transcript
+ * is the kit's and is not touched here.
  *
  * @module steps/checkout
  */
@@ -89,7 +98,11 @@ const REASONS: Record<CheckoutFailureKind, Exclude<CheckoutStepError["reason"], 
  *
  * @remarks
  * The kit's own {@link Checkout.classify} sorts the failure; this only names
- * the sort in this action's reasons. The message is the error's own.
+ * the sort in this action's reasons. The message is the error's own, except
+ * for a `GitCommandError`, whose `display` stands in for it (see the module
+ * remarks). The comparison against `"GitCommandError"` is checked by the
+ * compiler twice: a rename of the kit's tag leaves a literal that no member of
+ * `CheckoutFailure` has, and `display` exists only on the member it narrows to.
  *
  * `classify` reads a `CheckoutDefaultBranchError` by its `reason`: `noHead`
  * (the remote names no default branch) is `notFound`, and `listingFailed` (the
@@ -104,7 +117,10 @@ const REASONS: Record<CheckoutFailureKind, Exclude<CheckoutStepError["reason"], 
  * (`runner`), since this action passes no `serverUrl`.
  */
 const toCheckoutStepError = (error: CheckoutFailure): CheckoutStepError =>
-	new CheckoutStepError({ reason: REASONS[Checkout.classify(error)], message: error.message });
+	new CheckoutStepError({
+		reason: REASONS[Checkout.classify(error)],
+		message: error._tag === "GitCommandError" ? error.display : error.message,
+	});
 
 /**
  * Checks out the plan's ref at its sha and answers the ref and commit the kit

@@ -196,13 +196,47 @@ describe("the failure a kit checkout error becomes", () => {
 		);
 	});
 
-	it.effect("passes the kit error's own message through", () =>
+	it.effect("passes the kit error's own message through, except for git's, which is shown as `display`", () =>
 		Effect.gen(function* () {
 			for (const [failure] of FAILURES) {
 				const error = yield* fails(failure);
-				assert.strictEqual(error.message, failure.message);
+				assert.strictEqual(error.message, failure._tag === "GitCommandError" ? failure.display : failure.message);
 			}
 		}),
+	);
+
+	it.effect("shows git's failure without its stderr, its working directory or its argument values", () =>
+		Effect.gen(function* () {
+			// What `message` renders, as the kit builds a failed run: the argv, the working directory and git's own text.
+			// `display` is the account safe to show; here it is derived from the fields because this error was built by hand.
+			const failure = new GitCommandError({
+				kind: "failed",
+				args: ["ls-remote", "--symref", "https://github.com/o/r", "HEAD"],
+				cwd: "/home/runner/work/r/r",
+				exitCode: 128,
+				stderr: `fatal: unable to access 'https://github.com/o/r/': ${secret}`,
+			});
+			assert.include(failure.message, secret, "control: the kit's message does carry git's stderr");
+			const error = yield* fails(failure);
+			assert.strictEqual(error.reason, "git");
+			assert.strictEqual(error.message, "git ls-remote failed (exit 128)");
+			for (const hidden of [secret, "fatal:", "/home/runner/work/r/r", "https://github.com/o/r", "--symref"]) {
+				assert.notInclude(error.message, hidden);
+			}
+		}),
+	);
+
+	it.effect(
+		"keeps a git failure's message useful: the subcommand, the exit code and git's reading of the refusal",
+		() =>
+			Effect.gen(function* () {
+				const error = yield* fails(gitFailure("authentication"));
+				assert.strictEqual(error.reason, "auth");
+				assert.strictEqual(
+					error.message,
+					"git ls-remote failed (exit 128): the remote demanded credentials and none were usable",
+				);
+			}),
 	);
 });
 
