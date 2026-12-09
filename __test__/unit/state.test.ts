@@ -80,16 +80,16 @@ describe("StartTimeState", () => {
 
 describe("DependencyCacheState", () => {
 	const cases = [
-		["a miss that has not installed yet", Option.none<string>(), false],
-		["a partial hit that installed", Option.some("main-store-linux-x64-pnpm@12.10.1-older"), true],
+		["a miss that has not installed yet", false, false],
+		["an exact hit that installed", true, true],
 	] as const;
-	for (const [name, restoredKey, installed] of cases) {
+	for (const [name, exact, installed] of cases) {
 		it.effect(`survives the runner state round trip: ${name}`, () =>
 			Effect.gen(function* () {
 				const value = new DependencyCacheState({
 					paths: ["/home/runner/.local/share/pnpm/store"],
 					key: "main-store-linux-x64-pnpm@12.10.1-0123456789abcdef",
-					restoredKey,
+					exact,
 					installed,
 				});
 				const { restored, published } = yield* acrossPhases(STATE_KEYS.dependencyCache, value, DependencyCacheState);
@@ -108,7 +108,7 @@ describe("DependencyCacheState", () => {
 			const file = `${directory}/state.txt`;
 			yield* fs.writeFileString(file, "");
 			const make = (installed: boolean) =>
-				new DependencyCacheState({ paths: ["/s"], key: "k", restoredKey: Option.none(), installed });
+				new DependencyCacheState({ paths: ["/s"], key: "k", exact: false, installed });
 			yield* Effect.flatMap(ActionState, (state) =>
 				Effect.andThen(
 					state.save(STATE_KEYS.dependencyCache, make(false), DependencyCacheState),

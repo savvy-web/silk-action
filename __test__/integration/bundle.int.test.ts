@@ -578,7 +578,7 @@ describe("dist/ run as the runner runs it", () => {
 							"the install was not told the store directory in both spellings",
 						);
 						assert.strictEqual(first.post.status, 0, first.post.stdout + first.post.stderr);
-						assert.include(first.post.stdout, `Dependency cache: the store is cached under ${key}`);
+						assert.include(first.post.stdout, `Dependency cache: wrote the store under ${key}`);
 						assert.deepStrictEqual(
 							service.entries().map(({ key: saved, finalized }) => ({ key: saved, finalized })),
 							[{ key, finalized: true }],
@@ -623,6 +623,36 @@ describe("dist/ run as the runner runs it", () => {
 					await service.close();
 				}
 			}, 90_000);
+
+			it("a key the service already holds is saved as exists: the post line says nothing was written", async () => {
+				const service = await startFakeCache();
+				try {
+					await scratch(async ({ home, workspace }) => {
+						const key = "deps-store-linux-x64-pnpm@12.10.1-nolock";
+						const base = {
+							distDir,
+							inputs: runnerInputs({ plan: JSON.stringify(cachedPlan([{ id: "one", command: "echo one" }])) }),
+							runner: { HOME: home, GITHUB_WORKSPACE: workspace, ...service.runnerEnv },
+						};
+						const first = await runBundleAsync({ ...base, toolCache: [...seeded, seededPnpm("12.10.1", "store")] });
+						assert.strictEqual(first.post.status, 0, first.post.stdout + first.post.stderr);
+						assert.include(first.post.stdout, `Dependency cache: wrote the store under ${key}`);
+						assert.notInclude(first.post.stdout, "not written");
+						// Another job wrote the key between this run's restore and its save: the service holds it, and says
+						// nothing about it on the lookup, so the restore reads as a miss and the save finds the key taken.
+						service.missNextLookups(1);
+						const second = await runBundleAsync({ ...base, toolCache: [...seeded, seededPnpm("12.10.1", "store")] });
+						assert.include(second.main.stdout, "Dependency cache: miss");
+						assert.strictEqual(second.post.status, 0, second.post.stdout + second.post.stderr);
+						assert.include(second.post.stdout, `Dependency cache: not written, an entry already exists under ${key}`);
+						assert.notInclude(second.post.stdout, "wrote the store");
+						assert.strictEqual(service.entries().length, 1);
+						assert.deepStrictEqual(warningsOf(second), []);
+					});
+				} finally {
+					await service.close();
+				}
+			}, 60_000);
 
 			it("a failed install saves nothing: the state says the install did not finish", async () => {
 				const service = await startFakeCache();

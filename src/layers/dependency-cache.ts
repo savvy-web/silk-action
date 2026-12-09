@@ -8,8 +8,8 @@
  * builds it all the same and a call then answers `misconfigured`. The layer needs nothing beyond `ActionServices`
  * and cannot fail to build.
  *
- * The kit spawns `tar` with no kill grace, and this build adds none (a gap for the kit, not for a local stand-in): see
- * the module doc of `setup/dependency-cache.ts` for what that means for the deadline.
+ * The kit bounds each call itself (`timeout`) and kills a `tar` it asked to stop after five seconds: see the module
+ * doc of `setup/dependency-cache.ts` for the deadline.
  *
  * Its own module, and not part of `app.ts`, so `post` imports the cache and not the rest of `main`'s services.
  * Static, because layers memoize by reference.

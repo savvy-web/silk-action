@@ -22,9 +22,14 @@
  * the write namespace's first, then each other read namespace's, in the plan's order. With `nolock` an exact
  * hit never saves again, which is accepted: a workspace with no lockfile has nothing stable to cache.
  *
- * A restore key is a prefix match, so no part of the identity may be a prefix of another's: a namespace has no
- * `-` (its pattern), and a version's `-` (a pre-release) is written `_` in the key, so the rung for `12.10.1`
- * can never match the store of `12.10.1-beta.1`.
+ * A restore key is a prefix match, so no part of the identity may be a prefix of another's: the key's
+ * separator is `-`, so a segment that holds one is written with the kit's `CacheKey.encodeSegment` (`-` is `%2D`,
+ * one to one, so two values never share a spelling), and the rung for `12.10.1` can never match the store of
+ * `12.10.1-beta.1`, which is `12.10.1%2Dbeta.1`. Per segment: the namespace is encoded (its pattern has no `-`,
+ * `%` or `,`, so it is unchanged today; the encoding keeps a looser pattern from breaking the rule), the manager
+ * and version are encoded together (`pnpm@12.10.1` has nothing to encode; a pre-release has its `-`), and the
+ * literal `store`, the platform and architecture (closed sets of letters and digits) and the generation (hex
+ * or `nolock`) are not, because none of them can hold a `-`.
  *
  * **What is cached.** The package manager's own store or cache directory, and nothing else: never
  * `node_modules`. The directory is {@link storeDirectory}, the kit's `PackageManagerCache.defaultDirectory`,
@@ -35,12 +40,21 @@
  * **Failure posture: degrade-to-warning.** Neither member fails. A backend that cannot be reached, a lockfile
  * that cannot be read and a save that is refused come back as a {@link CacheProblem} for the caller to log, and
  * a restore that went wrong reads as a miss. A restore that did not complete leaves **no state**, so `post` never
- * saves a store that may be half extracted. Each member is abandoned at its deadline ({@link RESTORE_DEADLINE},
- * {@link SAVE_DEADLINE}): the kit sets no timeout of its own on a request, so without one a hung service could
- * hold the job past its own limit. The deadline interrupts the work and the kit's `tar` is sent `SIGTERM`, which
- * ends a real `tar`; a child of the cache step that ignores `SIGTERM` is not force-killed by this build (the kit
- * spawns it with no kill grace), so the deadline cannot end it. A problem is a closed set (an operation and a reason, and the
- * HTTP status when the backend gave one): nothing the backend said is carried.
+ * saves a store that may be half extracted. The kit bounds each call: `restore` and `save` are given
+ * {@link RESTORE_DEADLINE} and {@link SAVE_DEADLINE} as `timeout` (ten minutes, this action's own figure), and past
+ * it the call fails `timedOut`, which is one warning like any other problem (a restore that timed out is a miss and
+ * leaves no state; a save that timed out leaves `post` succeeding). The kit asks the interrupted `tar` to stop and
+ * kills it five seconds later, so the call returns shortly after the deadline. Under that, the kit's own defaults
+ * stand: a silent connection is abandoned after 30 seconds per attempt (and retried), and a blob transfer that makes
+ * no progress after one minute. A slow transfer that keeps moving is not cut off, so the ten minutes is what ends it.
+ * The deadline covers the call to the service and the `tar`, not the work before it: hashing the lockfile that
+ * names the key is local file reading and runs outside the bound. A problem is a closed set (an operation and a
+ * reason, and the HTTP status when the backend gave one): nothing the backend said is carried.
+ *
+ * **Paths.** The store directory is handed to the kit through `ActionCache.literalPath`: the kit reads every
+ * path as a glob, an absolute one too, so a home directory with `[` or `*` in its name would match something else
+ * or nothing. The state keeps the plain directory (the empty-store check reads it); `restore` and `save` both
+ * escape it, because the entry's version is a digest of the path list and the two must agree.
  *
  * Imports only from `src/setup/` and `src/contract/`.
  *
@@ -73,17 +87,14 @@ const GENERATION_LENGTH = 16;
 /** The segments that are the identity: the number a restore key keeps. */
 const IDENTITY_SEGMENTS = 5;
 
-/** A version as a key segment: the pre-release's `-` is the separator, so it is written `_`, which no version holds. */
-const versionSegment = (version: string): string => version.replaceAll("-", "_");
-
 /** The key for a store of this identity at this generation. */
 const keyOf = (identity: StoreIdentity, generation: string): CacheKey =>
 	CacheKey.of(
-		identity.namespace,
+		CacheKey.encodeSegment(identity.namespace),
 		"store",
 		identity.platform,
 		identity.arch,
-		`${identity.manager}@${versionSegment(identity.version)}`,
+		CacheKey.encodeSegment(`${identity.manager}@${identity.version}`),
 		generation,
 	);
 
@@ -157,14 +168,16 @@ export const lockfileNames = (manager: PackageManagerName): ReadonlyArray<string
  * What `main` leaves for `post` to save: the paths, the key to save them under and how the restore went.
  *
  * @remarks
- * Only a plan with a `write` namespace has one. Its encoded form is plain JSON (`OptionFromNullOr`), because
- * it crosses `GITHUB_STATE` as text. `installed` is false until the install has succeeded, so a run that
+ * Only a plan with a `write` namespace has one. Its encoded form is plain JSON, because it crosses `GITHUB_STATE`
+ * as text. `paths` are plain directories (the kit is given them escaped, at the call). `exact` is the kit's own
+ * word that the restore found the primary key itself, and is all `save` needs to know about how it went.
+ * `installed` is false until the install has succeeded, so a run that
  * failed or was cancelled before it saves nothing.
  */
 export class DependencyCacheState extends Schema.Class<DependencyCacheState>("DependencyCacheState")({
 	paths: Schema.Array(Schema.String),
 	key: Schema.String,
-	restoredKey: Schema.OptionFromNullOr(Schema.String),
+	exact: Schema.Boolean,
 	installed: Schema.Boolean,
 }) {}
 
@@ -191,7 +204,7 @@ export type CacheOutcome = "exact" | "partial" | "miss" | "off";
  */
 export interface CacheProblem {
 	readonly operation: "key" | "restore" | "save";
-	readonly reason: ActionCacheError["reason"] | "lockfile" | "timeout";
+	readonly reason: ActionCacheError["reason"] | "lockfile";
 	readonly status?: number;
 }
 
@@ -200,7 +213,7 @@ export interface CacheRestored {
 	readonly outcome: CacheOutcome;
 	/** What `post` needs to save, when there is anything to save. */
 	readonly state: Option.Option<DependencyCacheState>;
-	/** The key that matched, when one did. */
+	/** The key that matched, when the service named one. A hit it did not name is `partial` with none here. */
 	readonly matched: Option.Option<string>;
 	/** What went wrong, when something did: the outcome is then a miss. */
 	readonly problem: Option.Option<CacheProblem>;
@@ -208,7 +221,7 @@ export interface CacheRestored {
 
 /** What a save did. */
 export type CacheSaved =
-	| { readonly _tag: "Saved"; readonly key: string }
+	| { readonly _tag: "Saved"; readonly key: string; readonly result: "written" | "exists" }
 	| {
 			readonly _tag: "Skipped";
 			readonly reason: "notInstalled" | "restoredExactly" | "emptyStore";
@@ -224,18 +237,17 @@ interface DependencyCacheShape {
 }
 
 /**
- * How long a whole restore may take before it is abandoned.
+ * How long a whole restore may take before the kit abandons it (`ActionCacheOptions.timeout`, failing `timedOut`).
  *
  * @remarks
- * The kit's Twirp call retries a transport fault four times (about 24 seconds of backoff) and sets no timeout
- * of its own on a request, so a connection that is accepted and never answered holds one attempt for five minutes
- * (Node's `fetch`). Without a deadline a hung service could hold the job past its `timeout-minutes`, and a cache
- * failure would fail the run. Ten minutes is this action's own figure. A kit-side per-request timeout is the
- * real fix; this is the net under it.
+ * Ten minutes is this action's own figure. Without a bound a service that answers slowly and steadily could hold
+ * the job past its `timeout-minutes`, and a cache failure would fail the run; the kit's per-attempt bounds
+ * (30 seconds for a request, one minute without progress on a transfer) end a service that goes quiet, not one that
+ * keeps moving.
  */
 export const RESTORE_DEADLINE = Duration.minutes(10);
 
-/** How long a whole save may take before it is abandoned: the same figure and the same reason as {@link RESTORE_DEADLINE}. */
+/** How long a whole save may take before the kit abandons it: the same figure and the same reason as {@link RESTORE_DEADLINE}. */
 export const SAVE_DEADLINE = Duration.minutes(10);
 
 /** A restore that did nothing. */
@@ -244,17 +256,6 @@ const OFF: CacheRestored = {
 	state: Option.none(),
 	matched: Option.none(),
 	problem: Option.none(),
-};
-
-/**
- * A restore that was abandoned at its deadline. A miss, with **no state**: the extraction may have been cut
- * off partway, and `post` must not save whatever it left under a key that can never be replaced.
- */
-const TIMED_OUT: CacheRestored = {
-	outcome: "miss",
-	state: Option.none(),
-	matched: Option.none(),
-	problem: Option.some({ operation: "restore", reason: "timeout" }),
 };
 
 /** A backend problem as the closed set: the reason, and the status when the backend gave one. */
@@ -278,10 +279,11 @@ export class DependencyCache extends Context.Service<DependencyCache, Dependency
 	 *
 	 * @remarks
 	 * `restore` reads the manager's lockfile in the workspace for the generation, asks the backend for the
-	 * write key and, as its restore keys, each namespace's newest store, and answers `exact` when the key that
-	 * matched is the write key itself, `partial` for any other, `miss` for none. With no `write` the first read
-	 * namespace stands in for the primary key, and no state is kept. `save` is skipped unless the install
-	 * finished, the restore was not exact and the store directory holds something.
+	 * write key and, as its restore keys, each namespace's newest store, and answers `exact` only when the kit says
+	 * the service named the write key itself (`ActionCacheHit.exact`), `partial` for any other hit (including one
+	 * the service did not name), `miss` for none. With no `write` the first read namespace stands in for the
+	 * primary key, and no state is kept. `save` is skipped unless the install finished, the restore was not exact
+	 * and the store directory holds something, and says whether the kit wrote the entry or found the key taken.
 	 */
 	static readonly layerActions: Layer.Layer<DependencyCache, never, ActionCache | FileSystem.FileSystem | Path.Path> =
 		Layer.effect(
@@ -324,15 +326,16 @@ export class DependencyCache extends Context.Service<DependencyCache, Dependency
 							});
 							const primary = storeKey(identityOf(primaryNamespace), generation);
 							const paths = [request.store];
-							const stateFor = (restoredKey: Option.Option<string>): Option.Option<DependencyCacheState> =>
+							const stateFor = (exact: boolean): Option.Option<DependencyCacheState> =>
 								write === undefined
 									? Option.none()
-									: Option.some(new DependencyCacheState({ paths, key: primary, restoredKey, installed: false }));
+									: Option.some(new DependencyCacheState({ paths, key: primary, exact, installed: false }));
 							const answer = yield* Effect.result(
 								cache.restore(
-									paths,
+									paths.map(ActionCache.literalPath),
 									primary,
 									namespaces.map((namespace) => storeRung(identityOf(namespace))),
+									{ timeout: RESTORE_DEADLINE },
 								),
 							);
 							if (Result.isFailure(answer)) {
@@ -345,40 +348,36 @@ export class DependencyCache extends Context.Service<DependencyCache, Dependency
 									problem: Option.some(problemOf("restore", answer.failure)),
 								};
 							}
+							const exact = Option.exists(answer.success, (hit) => hit.exact);
 							return {
 								outcome: Option.match(answer.success, {
 									onNone: () => "miss" as const,
-									onSome: (matched) => (matched === primary ? ("exact" as const) : ("partial" as const)),
+									onSome: (hit) => (hit.exact ? ("exact" as const) : ("partial" as const)),
 								}),
-								state: stateFor(answer.success),
-								matched: answer.success,
+								state: stateFor(exact),
+								matched: Option.flatMap(answer.success, (hit) => hit.matchedKey),
 								problem: Option.none(),
 							};
-						}).pipe(Effect.timeoutOption(RESTORE_DEADLINE), Effect.map(Option.getOrElse(() => TIMED_OUT))),
+						}),
 					save: (saved) =>
 						Effect.gen(function* () {
 							if (!saved.installed) return { _tag: "Skipped", reason: "notInstalled" } as const;
-							if (Option.exists(saved.restoredKey, (matched) => matched === saved.key)) {
-								return { _tag: "Skipped", reason: "restoredExactly" } as const;
-							}
+							if (saved.exact) return { _tag: "Skipped", reason: "restoredExactly" } as const;
 							// A store directory that is not there or holds nothing is not worth an entry that can never be replaced.
 							const holdings = yield* Effect.forEach(saved.paths, (path) =>
 								fs.readDirectory(path).pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>)),
 							);
 							if (holdings.every((names) => names.length === 0))
 								return { _tag: "Skipped", reason: "emptyStore" } as const;
-							return yield* cache.save(saved.paths, saved.key).pipe(
-								Effect.as({ _tag: "Saved", key: saved.key } as const),
-								Effect.catch((error) => Effect.succeed({ _tag: "Failed", problem: problemOf("save", error) } as const)),
-							);
-						}).pipe(
-							Effect.timeoutOption(SAVE_DEADLINE),
-							Effect.map(
-								Option.getOrElse(
-									(): CacheSaved => ({ _tag: "Failed", problem: { operation: "save", reason: "timeout" } }),
-								),
-							),
-						),
+							return yield* cache
+								.save(saved.paths.map(ActionCache.literalPath), saved.key, { timeout: SAVE_DEADLINE })
+								.pipe(
+									Effect.map((result) => ({ _tag: "Saved", key: saved.key, result }) as const),
+									Effect.catch((error) =>
+										Effect.succeed({ _tag: "Failed", problem: problemOf("save", error) } as const),
+									),
+								);
+						}),
 				};
 			}),
 		);

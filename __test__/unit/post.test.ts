@@ -1,6 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 import { Action, ActionState, ActionStateError } from "@effected/github-actions";
-import { Effect, Exit, Layer, Option, Schema } from "effect";
+import { Effect, Exit, Layer, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { post } from "../../src/post.js";
 import type { CacheSaved } from "../../src/setup/dependency-cache.js";
@@ -34,7 +34,7 @@ const seedCache = (recording: ActionStateRecording, installed = true) =>
 		const value = new DependencyCacheState({
 			paths: ["/home/runner/.local/share/pnpm/store"],
 			key: "deps-store-linux-x64-pnpm@12.10.1-new",
-			restoredKey: Option.some("deps-store-linux-x64-pnpm@12.10.1-older"),
+			exact: false,
 			installed,
 		});
 		const encoded = yield* Schema.encodeUnknownEffect(DependencyCacheState)(value);
@@ -108,7 +108,7 @@ describe("post", () => {
 				const { exit, lines } = yield* runPost(
 					actionStateTestLayer(recording),
 					false,
-					saving(saves, { _tag: "Saved", key: stored.key }),
+					saving(saves, { _tag: "Saved", key: stored.key, result: "written" }),
 				);
 				assert.isTrue(Exit.isSuccess(exit));
 				assert.deepStrictEqual(saves, [stored]);
@@ -116,8 +116,7 @@ describe("post", () => {
 					lines.some(
 						(line) =>
 							line.level === "Info" &&
-							line.message ===
-								"Dependency cache: the store is cached under deps-store-linux-x64-pnpm@12.10.1-new, written now or already present",
+							line.message === "Dependency cache: wrote the store under deps-store-linux-x64-pnpm@12.10.1-new",
 					),
 				);
 			}),

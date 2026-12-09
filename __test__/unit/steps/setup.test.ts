@@ -463,7 +463,7 @@ describe("runSetup", () => {
 								new DependencyCacheState({
 									paths: [store],
 									key,
-									restoredKey: outcome === "miss" ? Option.none() : Option.some(over.matched ?? key),
+									exact: outcome === "exact",
 									installed: false,
 								}),
 							),
@@ -530,10 +530,10 @@ describe("runSetup", () => {
 				Effect.gen(function* () {
 					const { saved } = yield* run(() => answer("partial", { matched: "older" }));
 					assert.deepStrictEqual(
-						saved.map((entry) => [entry.key, entry.value.installed, entry.value.key, entry.value.restoredKey]),
+						saved.map((entry) => [entry.key, entry.value.installed, entry.value.key, entry.value.exact]),
 						[
-							[STATE_KEYS.dependencyCache, false, key, Option.some("older")],
-							[STATE_KEYS.dependencyCache, true, key, Option.some("older")],
+							[STATE_KEYS.dependencyCache, false, key, false],
+							[STATE_KEYS.dependencyCache, true, key, false],
 						],
 					);
 				}),
@@ -582,7 +582,7 @@ describe("runSetup", () => {
 				() =>
 					Effect.gen(function* () {
 						const { exit, lines, saved, written } = yield* run(() =>
-							answer("miss", { state: false, problem: Option.some({ operation: "restore", reason: "timeout" }) }),
+							answer("miss", { state: false, problem: Option.some({ operation: "restore", reason: "timedOut" }) }),
 						);
 						assert.isTrue(Exit.isSuccess(exit));
 						if (!Exit.isSuccess(exit)) return;

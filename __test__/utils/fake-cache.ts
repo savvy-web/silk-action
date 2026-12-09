@@ -8,8 +8,8 @@
  * @remarks
  * It speaks exactly what the kit's `ActionCache` sends and reads, and nothing more: `CreateCacheEntry` (a key and
  * version that already exist answer `409`, as the real service does), a blob `PUT`, `FinalizeCacheEntryUpload`, and
- * `GetCacheEntryDownloadURL` (the exact key first, then each restore key as a prefix, newest entry first) with a blob
- * `GET`. It is the kit's protocol as the kit reads it, not GitHub's: it proves the action's wiring across `main` and
+ * `GetCacheEntryDownloadURL` (the exact key first, then each restore key as a prefix, newest entry first, and the
+ * entry's key as `matchedKey`, which is what the kit reads to say a hit is exact) with a blob `GET`. It is the kit's protocol as the kit reads it, not GitHub's: it proves the action's wiring across `main` and
  * `post`, which a unit test over `ActionCache.layerTest` cannot, and says nothing about the real service. The bearer
  * is checked (`401` otherwise). No body is ever printed.
  */
@@ -34,6 +34,8 @@ export interface FakeCache {
 	readonly entries: () => ReadonlyArray<FakeCacheEntry>;
 	/** Every Twirp method called, in arrival order. */
 	readonly calls: () => ReadonlyArray<string>;
+	/** Answers the next `count` lookups as a miss whatever it holds: another job writing between a restore and a save. */
+	readonly missNextLookups: (count: number) => void;
 	/** Stops the server. */
 	readonly close: () => Promise<void>;
 }
@@ -66,6 +68,7 @@ export const startFakeCache = async (): Promise<FakeCache> => {
 	const stored: Array<StoredEntry> = [];
 	const calls: Array<string> = [];
 	let origin = "";
+	let lookupMisses = 0;
 
 	const lookup = (key: string, restoreKeys: ReadonlyArray<string>, version: string) => {
 		const live = stored.filter((entry) => entry.finalized && entry.version === version);
@@ -126,7 +129,9 @@ export const startFakeCache = async (): Promise<FakeCache> => {
 				return send(response, 200, { ok: true, entryId: String(entry.id) });
 			}
 			case "GetCacheEntryDownloadURL": {
-				const found = lookup(body.key, body.restore_keys ?? [], body.version);
+				const missed = lookupMisses > 0;
+				if (missed) lookupMisses -= 1;
+				const found = missed ? undefined : lookup(body.key, body.restore_keys ?? [], body.version);
 				return found === undefined
 					? send(response, 200, { ok: false })
 					: send(response, 200, { ok: true, signedDownloadUrl: `${origin}/blob/${found.id}`, matchedKey: found.key });
@@ -157,6 +162,9 @@ export const startFakeCache = async (): Promise<FakeCache> => {
 				bytes: entry.data?.byteLength ?? 0,
 			})),
 		calls: () => [...calls],
+		missNextLookups: (count) => {
+			lookupMisses = count;
+		},
 		close: () =>
 			new Promise<void>((resolve) => {
 				server.close(() => resolve());

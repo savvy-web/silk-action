@@ -439,6 +439,11 @@ describe("the dependency cache lines", () => {
 		problem: Option.none(),
 	});
 
+	it("a partial hit the service did not name says so, and prints no key as if it were the match", () => {
+		const line = formatCacheRestored(restored("partial"));
+		assert.strictEqual(line, "Dependency cache: restored a store, the cache service did not say which entry");
+	});
+
 	it("names the outcome and, for a hit, the key that matched", () => {
 		assert.strictEqual(formatCacheRestored(restored("exact", "k1")), "Dependency cache: exact hit on k1");
 		assert.strictEqual(
@@ -469,19 +474,23 @@ describe("the dependency cache lines", () => {
 
 	it("a timeout names the operation and the ten minutes it was abandoned after", () => {
 		assert.strictEqual(
-			formatCacheProblem({ operation: "restore", reason: "timeout" }),
+			formatCacheProblem({ operation: "restore", reason: "timedOut" }),
 			"Dependency cache: the restore timed out after 10 minutes and was abandoned. The install runs without it.",
 		);
 		assert.strictEqual(
-			formatCacheProblem({ operation: "save", reason: "timeout" }),
+			formatCacheProblem({ operation: "save", reason: "timedOut" }),
 			"Dependency cache: the save timed out after 10 minutes and was abandoned. The next run will not find this store.",
 		);
 	});
 
 	it("a save says where the store went or why nothing was saved", () => {
 		assert.strictEqual(
-			formatCacheSaved({ _tag: "Saved", key: "k" }),
-			"Dependency cache: the store is cached under k, written now or already present",
+			formatCacheSaved({ _tag: "Saved", key: "k", result: "written" }),
+			"Dependency cache: wrote the store under k",
+		);
+		assert.strictEqual(
+			formatCacheSaved({ _tag: "Saved", key: "k", result: "exists" }),
+			"Dependency cache: not written, an entry already exists under k",
 		);
 		assert.strictEqual(
 			formatCacheSaved({ _tag: "Skipped", reason: "notInstalled" }),

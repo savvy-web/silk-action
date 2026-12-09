@@ -72,12 +72,18 @@ export const formatSetUp = (report: NonNullable<RunResult["setup"]>): string => 
  * for a hit, the key that matched. A key holds a namespace, a platform, a manager and a version, and no secret.
  */
 export const formatCacheRestored = (restored: CacheRestored): string => {
-	const key = Option.getOrElse(restored.matched, () => "");
 	switch (restored.outcome) {
 		case "exact":
-			return `Dependency cache: exact hit on ${key}`;
+			return Option.match(restored.matched, {
+				onNone: () => "Dependency cache: exact hit",
+				onSome: (key) => `Dependency cache: exact hit on ${key}`,
+			});
 		case "partial":
-			return `Dependency cache: restored the newest store from ${key}`;
+			// A hit the service did not name has no key to show: the primary key is not printed as if it were the match.
+			return Option.match(restored.matched, {
+				onNone: () => "Dependency cache: restored a store, the cache service did not say which entry",
+				onSome: (key) => `Dependency cache: restored the newest store from ${key}`,
+			});
 		case "miss":
 			return "Dependency cache: miss, nothing was restored";
 		case "off":
@@ -94,15 +100,22 @@ export const formatCacheProblem = (problem: CacheProblem): string => {
 	const what = problem.operation === "key" ? "work out the store's key" : `${problem.operation} the store`;
 	const outcome =
 		problem.operation === "save" ? "The next run will not find this store." : "The install runs without it.";
-	const hint =
-		problem.reason === "misconfigured"
-			? " The Actions cache is only reachable from a `uses:` step, never from `run:`."
-			: "";
-	if (problem.reason === "timeout") {
-		const deadline = problem.operation === "save" ? SAVE_DEADLINE : RESTORE_DEADLINE;
-		return `Dependency cache: the ${problem.operation} timed out after ${Duration.toMinutes(deadline)} minutes and was abandoned. ${outcome}`;
+	switch (problem.reason) {
+		case "timedOut": {
+			const deadline = problem.operation === "save" ? SAVE_DEADLINE : RESTORE_DEADLINE;
+			return `Dependency cache: the ${problem.operation} timed out after ${Duration.toMinutes(deadline)} minutes and was abandoned. ${outcome}`;
+		}
+		case "misconfigured":
+			return `Dependency cache: could not ${what} (${problem.reason}${status}). The Actions cache is only reachable from a \`uses:\` step, never from \`run:\`. ${outcome}`;
+		case "lockfile":
+		case "unreachable":
+		case "refused":
+		case "archiveFailed":
+		case "transferFailed":
+			return `Dependency cache: could not ${what} (${problem.reason}${status}). ${outcome}`;
+		default:
+			return problem.reason satisfies never;
 	}
-	return `Dependency cache: could not ${what} (${problem.reason}${status}).${hint} ${outcome}`;
 };
 
 /** The warning for a store directory that cannot be placed: the step does not touch the cache then. */
@@ -124,7 +137,9 @@ const NOT_SAVED: Readonly<Record<Extract<CacheSaved, { readonly _tag: "Skipped" 
 export const formatCacheSaved = (saved: CacheSaved): string => {
 	switch (saved._tag) {
 		case "Saved":
-			return `Dependency cache: the store is cached under ${saved.key}, written now or already present`;
+			return saved.result === "written"
+				? `Dependency cache: wrote the store under ${saved.key}`
+				: `Dependency cache: not written, an entry already exists under ${saved.key}`;
 		case "Skipped":
 			return `Dependency cache: not saved, ${NOT_SAVED[saved.reason]}`;
 		case "Failed":

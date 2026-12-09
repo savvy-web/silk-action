@@ -987,21 +987,26 @@ jobs:
             echo "::error::could not fetch the log of $1 after three attempts" >&2
             return 1
           }
-          saved='Dependency cache: the store is cached under '
+          written='Dependency cache: wrote the store under '
+          exists='Dependency cache: not written, an entry already exists under '
           skipped='Dependency cache: not saved, the store was restored exactly'
 
+          # A miss and a partial hit both end in a write: the key is new in this run's namespace.
           for job in cache-save cache-grow; do
             log="$(logof "$job")"
-            line="$(printf '%s\n' "$log" | grep -F "$saved" || true)"
+            line="$(printf '%s\n' "$log" | grep -F "$written" || true)"
             echo "$job post said: ${line:-<no such line>}"
-            test -n "$line" || { echo "::error::expected the post step of $job to say the store is cached, it did not"; exit 1; }
+            test -n "$line" || { echo "::error::expected the post step of $job to say it wrote the store, it did not"; exit 1; }
+            other="$(printf '%s\n' "$log" | grep -F -e "$exists" -e "$skipped" || true)"
+            test -z "$other" || { echo "::error::$job wrote the store and also said: $other"; exit 1; }
           done
 
+          # An exact hit saves nothing, and says so, and says neither of the other two.
           log="$(logof cache-restore)"
           line="$(printf '%s\n' "$log" | grep -F "$skipped" || true)"
           echo "cache-restore post said: ${line:-<no such line>}"
           test -n "$line" || { echo "::error::expected the post step of cache-restore to say it saved nothing because the restore was exact, it did not"; exit 1; }
-          other="$(printf '%s\n' "$log" | grep -F "$saved" || true)"
+          other="$(printf '%s\n' "$log" | grep -F -e "$written" -e "$exists" || true)"
           test -z "$other" || { echo "::error::cache-restore saved a store after an exact hit: $other"; exit 1; }
 
       - name: The run's namespace holds exactly two entries

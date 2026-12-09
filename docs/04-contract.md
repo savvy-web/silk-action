@@ -247,11 +247,19 @@ A store is identified by the namespace, the operating system, the CPU architectu
 
 The cost of that design is plain. Within one package manager version nothing is pruned: the newest store holds everything the older ones held, so it never sheds a package it no longer needs. Every lockfile change adds one more entry under the namespace, and this action deletes none of them. The repository's cache budget (10 GB for GitHub Actions) and its eviction of the least recently used entries do the pruning.
 
-The key is `<namespace>-store-<platform>-<arch>-<manager>@<version>-<generation>`, for example `deps-store-linux-x64-pnpm@12.10.1-8d3d8993e3226943`. A pre-release version is written with `_` for its `-`, so the store of `12.10.1` is never found by the key of `12.10.1-beta.1`.
+The key is `<namespace>-store-<platform>-<arch>-<manager>@<version>-<generation>`, for example `deps-store-linux-x64-pnpm@12.10.1-8d3d8993e3226943`. The key's separator is `-`, so a segment that can hold one is written with the kit's `CacheKey.encodeSegment`: `-` becomes `%2D` (and `%`, `,` and line breaks are encoded too, one to one, so two values never share a spelling). A restore key is a prefix match, and this keeps the rung for `12.10.1` from matching the store of `12.10.1-beta.1`, whose key says `12.10.1%2Dbeta.1`. Segment by segment:
+
+| Segment | Encoded | Why |
+| --- | --- | --- |
+| namespace | yes | Its pattern has no `-`, `%` or `,`, so the encoding changes nothing today. It keeps a looser pattern from breaking the prefix rule. |
+| `store` | no | A literal. |
+| platform, architecture | no | Closed sets of letters and digits (`linux`, `darwin`, `x64`, `arm64`). |
+| manager and version | yes | A pre-release version holds a `-`. `pnpm@12.10.1` has nothing to encode, so the common key stays readable. |
+| generation | no | Hex digits, or `nolock`. |
 
 The generation is there because of the cache service, not because of the store. The service cannot overwrite an entry, so a store that grew needs a new entry to be saved into. The generation is the first 16 hex characters of the hash of the manager's lockfile in the workspace (`pnpm-lock.yaml`, `package-lock.json` or `npm-shrinkwrap.json`, `bun.lock` or `bun.lockb`), the same hash `hashFiles` computes in a workflow, or `nolock` when there is none. A service that can overwrite would drop it. A plan with no lockfile therefore saves once and never again after an exact hit, which is accepted.
 
-A restore asks for the exact key first, then for the newest entry of each namespace in turn: the `write` namespace, then the `read` namespaces in order, each once. `exact` means the exact key was found. `partial` means another store of the identity was restored. `miss` means nothing was restored. The install then starts from whatever the store directory already holds, which on a fresh runner is nothing.
+A restore asks for the exact key first, then for the newest entry of each namespace in turn: the `write` namespace, then the `read` namespaces in order, each once. `exact` is the kit's own word that the cache service named the exact key. `partial` means any other hit: another store of the identity was restored, or the service did not say which entry it restored (the log line then says so and prints no key). `miss` means nothing was restored. The install then starts from whatever the store directory already holds, which on a fresh runner is nothing.
 
 ### When it is saved
 
@@ -262,15 +270,19 @@ The restore happens in the setup phase, before the install. The save happens in 
 - the restore was not an exact hit, because an exact hit has nothing to add;
 - the store directory is not empty.
 
-A skipped save logs why. A save that went through logs that the store is cached under its key, and does not say whether it was written now or already existed: the service refuses a key it already holds, and the kit answers that as success. A plan with no `write` namespace records nothing for `post` to save and logs only at debug level.
+A skipped save logs why. A save that went through says which of two things happened, in two different lines. `Dependency cache: wrote the store under <key>` means this run uploaded the entry. `Dependency cache: not written, an entry already exists under <key>` means the key was already taken (another job wrote it first): the service refuses a key it already holds, and the kit answers `exists`. Both are a success. A plan with no `write` namespace records nothing for `post` to save and logs only at debug level.
 
 ### A cache failure never fails the run
 
-The cache is an optimisation. A restore that fails is logged as one warning and counts as a miss, and the install runs. A save that fails is logged as one warning and the job's verdict is unchanged. The warning carries a reason (`misconfigured`, `unreachable`, `refused`, `archiveFailed`, `transferFailed`, `timeout`, or `lockfile` when the lockfile could not be read) and the HTTP status when the service gave one. It carries nothing else the service said.
+The cache is an optimisation. A restore that fails is logged as one warning and counts as a miss, and the install runs. A save that fails is logged as one warning and the job's verdict is unchanged. The warning carries a reason (`misconfigured`, `unreachable`, `refused`, `archiveFailed`, `transferFailed`, `timedOut`, or `lockfile` when the lockfile could not be read) and the HTTP status when the service gave one. It carries nothing else the service said.
 
 A restore that did not complete saves nothing later. Whatever the reason, it leaves no state for `post`, because an extraction cut off partway can leave a half-restored store, and the entry saved from it could never be replaced. The install runs on top of what is there. `pnpm` and `npm` check what they read from their own stores; this build makes no claim for `bun`.
 
-A restore and a save are each abandoned after ten minutes. The kit sets no timeout of its own on a request and retries a transport fault, so without a limit a service that accepts a connection and never answers could hold the job past its own `timeout-minutes`, and the job would be cancelled. When the limit is reached the work is interrupted (a `tar` still running is sent `SIGTERM`) and one warning says the restore or the save timed out. A child process of the cache step that ignores `SIGTERM` is not force-killed by this build, so the limit cannot end it; a real `tar` ends on `SIGTERM`. A restore that times out counts as a miss and the install runs. A save that times out leaves the job's verdict unchanged.
+A restore and a save are each given ten minutes, as the kit's own `timeout` for the whole call. Past it the kit fails the call with `timedOut`, interrupts the work, and kills a `tar` that is still running five seconds after asking it to stop, so the call returns shortly after the ten minutes. A `tar` that ignores `SIGTERM` is killed too. The failure is one warning that says the restore or the save timed out. A restore that times out counts as a miss, leaves no state, and the install runs. A save that times out leaves the job's verdict unchanged.
+
+Under the ten minutes, the kit's own limits stand. A request to the cache service that gets no answer is given up on after 30 seconds and retried, and the last attempt fails `unreachable`. A transfer of the archive that makes no progress for one minute is given up on, retried, and fails `transferFailed`. A slow transfer that keeps moving is never cut off by either, so the ten minutes is what ends it. The ten minutes bounds the call to the service and the `tar`. It does not bound the work before it: hashing the lockfile that names the key is local file reading and runs outside it.
+
+The store directory is handed to the kit as a literal path (`ActionCache.literalPath`). The kit reads every path as a glob, an absolute one too, so a home directory with a character such as `[` or `*` in it would match something else, or nothing, and the store would not be cached. Both the restore and the save get the same escaped path, because the entry's version is a digest of the path list.
 
 The cache service is reachable only from a `uses:` step. Under a `run:` step, or with a runner that has no service, the reason is `misconfigured` and the warning says so. A transport failure is retried by the kit before it is given up on, which can take tens of seconds a call.
 
