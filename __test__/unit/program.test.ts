@@ -11,7 +11,7 @@ import {
 } from "@effected/github-actions";
 import { Cause, Effect, Exit, FileSystem, Layer, Option, Schema } from "effect";
 import { PlanSource, PlanSourceError } from "../../src/bot/plan-source.js";
-import type { Reporter } from "../../src/bot/reporter.js";
+import { Reporter } from "../../src/bot/reporter.js";
 import type { PlanEvent } from "../../src/contract/event.js";
 import { PlanIdentity } from "../../src/contract/identity.js";
 import { Plan, PlanCheckout, RunOperation } from "../../src/contract/plan.js";
@@ -99,9 +99,31 @@ const runProgram = (arrangement: Arrangement) =>
 						};
 					}),
 				).pipe(Layer.provide(inner));
+			// The reporter, wrapped so each `run-finished` takes a snapshot of every
+			// output written up to the moment the bot is told.
+			const atRunFinished: Array<ActionOutputsRecording["sets"]> = [];
+			const reported = (inner: Layer.Layer<Reporter>): Layer.Layer<Reporter> =>
+				Layer.effect(
+					Reporter,
+					Effect.gen(function* () {
+						const reporter = yield* Reporter;
+						return {
+							emit: (event) =>
+								Effect.sync(() => {
+									if (event.type === "run-finished") {
+										atRunFinished.push([...outputs.sets]);
+									}
+								}).pipe(Effect.andThen(reporter.emit(event))),
+						};
+					}),
+				).pipe(Layer.provide(inner));
 			const program = makeProgram(
 				(): Layer.Layer<PlanSource | Reporter | Checkout> =>
-					Layer.mergeAll(observed(planSourceLayer(arrangement.plan)), reporterRecordingLayer(events), checkout.layer),
+					Layer.mergeAll(
+						observed(planSourceLayer(arrangement.plan)),
+						reported(reporterRecordingLayer(events)),
+						checkout.layer,
+					),
 			);
 			const exit = yield* Effect.exit(
 				program.pipe(
@@ -123,7 +145,7 @@ const runProgram = (arrangement: Arrangement) =>
 					),
 				),
 			);
-			return { exit, outputs, state, lines, events, groups, phases, checkout, root };
+			return { exit, outputs, state, lines, events, groups, phases, checkout, root, atRunFinished };
 		}),
 	).pipe(Effect.provide(NodeServices.layer));
 
@@ -197,6 +219,48 @@ describe("program", () => {
 			assert.deepStrictEqual(seen, [["conclusion", "result"]]);
 		}),
 	);
+
+	describe("publishes the result before it reports", () => {
+		// At the moment the bot is told, the outputs must already hold the final
+		// result: with a bot that is down, `run-finished` can spend its whole
+		// delivery budget retrying, and a cancel in that window must not leave the
+		// baseline in place of a finished result.
+		const paths: ReadonlyArray<readonly [string, Arrangement]> = [
+			["a successful run", { plan: planOf([op("a", "true")], withCheckout) }],
+			[
+				"a checkout failure",
+				{
+					plan: planOf([op("a", "true")], withCheckout),
+					checkout: Checkout.recording(new CheckoutRefNotFoundError({ ref: REF })),
+				},
+			],
+			["a failed operation (RunFailedError)", { plan: planOf([op("a", "exit 1")]) }],
+			["an unsupported runner", { plan: planOf([op("a", "true")]), runner: { RUNNER_OS: "Windows" } }],
+		];
+		for (const [name, arrangement] of paths) {
+			it.live(name, () =>
+				Effect.gen(function* () {
+					const { events, atRunFinished, outputs } = yield* runProgram(arrangement);
+					assert.strictEqual(atRunFinished.length, 1, "run-finished must be emitted exactly once");
+					const written = atRunFinished[0] ?? [];
+					// The baseline pair, then the final pair: both already recorded.
+					assert.deepStrictEqual(
+						written.map((entry) => entry.name),
+						["conclusion", "result", "conclusion", "result"],
+					);
+					const finished = events.find((event) => event.type === "run-finished");
+					assert.isDefined(finished);
+					if (finished?.type === "run-finished") {
+						const encoded = JSON.parse(JSON.stringify(Schema.encodeUnknownSync(RunResult)(finished.result)));
+						assert.deepStrictEqual(JSON.parse(written[3]?.value ?? "null"), encoded);
+						assert.strictEqual(written[2]?.value, finished.result.conclusion);
+					}
+					// Nothing was written after the report: the snapshot is the whole log.
+					assert.strictEqual(written.length, outputs.sets.length);
+				}),
+			);
+		}
+	});
 
 	it.live("a run that aborts in readInputs still has the baseline, and only that", () =>
 		Effect.gen(function* () {
