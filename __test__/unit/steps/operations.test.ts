@@ -43,7 +43,7 @@ interface Observed {
 	readonly trail: ReadonlyArray<string>;
 }
 
-const arrange = (subject: Plan, os = "Linux") =>
+const arrange = (subject: Plan, os = "Linux", pathPrepends: ReadonlyArray<string> = []) =>
 	Effect.gen(function* () {
 		const fs = yield* FileSystem.FileSystem;
 		const root = yield* fs.makeTempDirectoryScoped({ prefix: "silk-ops-" });
@@ -54,6 +54,7 @@ const arrange = (subject: Plan, os = "Linux") =>
 			tempDirectory: `${root}/temp`,
 			environment: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
 			os,
+			pathPrepends,
 		};
 		const events: Array<PlanEvent> = [];
 		const trail: Array<string> = [];
@@ -74,7 +75,7 @@ const arrange = (subject: Plan, os = "Linux") =>
 			NodeServices.layer,
 		);
 		const exit = yield* Effect.exit(runOperations(subject, context).pipe(Effect.provide(layers)));
-		return { exit, events, trail };
+		return { exit, events, trail, root };
 	});
 
 const observe = (subject: Plan) =>
@@ -93,6 +94,23 @@ const typed = (events: ReadonlyArray<PlanEvent>): ReadonlyArray<string> =>
 	);
 
 const conclusions = (observed: Observed): ReadonlyArray<string> => observed.results.map((r) => r.conclusion);
+
+describe("runOperations PATH", () => {
+	it.live("a command sees the path prepends, in order, in front of the PATH it inherited", () =>
+		Effect.scoped(
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const subject = plan([op("a", 'printf %s "$PATH" > "$PWD/seen"')]);
+				const { exit, root } = yield* arrange(subject, "Linux", ["/silk-first", "/silk-second"]);
+				assert.strictEqual(exit._tag, "Success");
+				const seen = yield* fs.readFileString(`${root}/workspace/seen`);
+				const segments = seen.split(":");
+				assert.deepStrictEqual(segments.slice(0, 2), ["/silk-first", "/silk-second"]);
+				assert.strictEqual(seen, `/silk-first:/silk-second:${process.env.PATH ?? "/usr/bin:/bin"}`);
+			}).pipe(Effect.provide(NodeServices.layer)),
+		),
+	);
+});
 
 describe("runOperations", () => {
 	it.live("runs every operation in order and reports each", () =>

@@ -49,8 +49,11 @@ export const platformOf = (os: string): string => PLATFORMS.get(os) ?? "linux";
  * @remarks
  * One {@link ChildEnv.withhold} call: `base` without
  * {@link ChildEnv.actionPrivate}'s variables, then the kit's `set` overlay
- * applied after the removal and in order: the four runner files, then `extra`
- * (the plan's `env`) on top. The plan wins over everything, the runner files
+ * applied after the removal and in order: `PATH` with `pathPrepends` in front
+ * of it (the setup phase's directories, first wins; none leaves `PATH` as it
+ * was, absent included), the four runner files, then `extra` (the plan's
+ * `env`) on top. An operation that sets `PATH` therefore replaces the
+ * prepended one. The plan wins over everything, the runner files
  * included: the plan is the bot's statement of what to run, and an entry in
  * `set` may re-grant a withheld name, so the plan can too. On `win32` the
  * overlay matches a name in any casing and writes it under the spelling `base`
@@ -63,9 +66,16 @@ export const buildChildEnv = (params: {
 	readonly platform: string;
 	readonly files: RunnerFiles;
 	readonly extra: Readonly<Record<string, string>>;
-}): { readonly env: Readonly<Record<string, string>>; readonly extendEnv: false } =>
-	ChildEnv.withhold(params.base, {
+	readonly pathPrepends: ReadonlyArray<string>;
+}): { readonly env: Readonly<Record<string, string>>; readonly extendEnv: false } => {
+	const [first, ...rest] = params.pathPrepends;
+	const prepended =
+		first === undefined
+			? {}
+			: ChildEnv.prependPath([first, ...rest], { base: params.base, platform: params.platform }).env;
+	return ChildEnv.withhold(params.base, {
 		...ChildEnv.actionPrivate,
 		platform: params.platform,
-		set: { ...params.files, ...params.extra },
+		set: { ...prepended, ...params.files, ...params.extra },
 	});
+};

@@ -19,8 +19,11 @@ const files: RunnerFiles = {
 	GITHUB_STATE: "/runner/_temp/silk/op/state",
 };
 
-const build = (extraBase: Readonly<Record<string, string>> = {}, extra: Readonly<Record<string, string>> = {}) =>
-	buildChildEnv({ base: { ...base, ...extraBase }, platform: "linux", files, extra });
+const build = (
+	extraBase: Readonly<Record<string, string>> = {},
+	extra: Readonly<Record<string, string>> = {},
+	pathPrepends: ReadonlyArray<string> = [],
+) => buildChildEnv({ base: { ...base, ...extraBase }, platform: "linux", files, extra, pathPrepends });
 
 describe("buildChildEnv", () => {
 	it("removes the runtime and OIDC credentials", () => {
@@ -91,6 +94,7 @@ describe("buildChildEnv", () => {
 			platform: "win32",
 			files,
 			extra: { PATH: "C:\\b" },
+			pathPrepends: [],
 		});
 		const spellings = Object.keys(env).filter((key) => /^path$/i.test(key));
 		assert.deepStrictEqual(spellings, ["Path"]);
@@ -98,7 +102,13 @@ describe("buildChildEnv", () => {
 	});
 
 	it("keeps names that differ only in case apart off Windows", () => {
-		const { env } = buildChildEnv({ base: { Path: "/a" }, platform: "linux", files, extra: { PATH: "/b" } });
+		const { env } = buildChildEnv({
+			base: { Path: "/a" },
+			platform: "linux",
+			files,
+			extra: { PATH: "/b" },
+			pathPrepends: [],
+		});
 		assert.strictEqual(env.Path, "/a");
 		assert.strictEqual(env.PATH, "/b");
 	});
@@ -107,6 +117,40 @@ describe("buildChildEnv", () => {
 		const { env } = build({ INPUT_FOO: "from-action", INPUT_BAR: "y" }, { INPUT_FOO: "from-plan" });
 		assert.strictEqual(env.INPUT_FOO, "from-plan");
 		assert.notProperty(env, "INPUT_BAR");
+	});
+});
+
+describe("buildChildEnv PATH", () => {
+	it("puts the prepends, in order, in front of the base PATH", () => {
+		const { env } = build({ PATH: "/usr/bin" }, {}, ["/a", "/b"]);
+		assert.strictEqual(env.PATH, "/a:/b:/usr/bin");
+	});
+
+	it("lets an operation's own PATH replace the prepended one", () => {
+		const { env } = build({ PATH: "/usr/bin" }, { PATH: "/x" }, ["/a", "/b"]);
+		assert.strictEqual(env.PATH, "/x");
+	});
+
+	it("leaves PATH exactly as it was when there are no prepends", () => {
+		assert.strictEqual(build({ PATH: "/usr/bin" }).env.PATH, "/usr/bin");
+	});
+
+	it("leaves PATH absent when there are no prepends and no base PATH", () => {
+		const { PATH: _omitted, ...withoutPath } = base;
+		const { env } = buildChildEnv({ base: withoutPath, platform: "linux", files, extra: {}, pathPrepends: [] });
+		assert.notProperty(env, "PATH");
+	});
+
+	it("gives only the prepends when the base has no PATH", () => {
+		const { PATH: _omitted, ...withoutPath } = base;
+		const { env } = buildChildEnv({
+			base: withoutPath,
+			platform: "linux",
+			files,
+			extra: {},
+			pathPrepends: ["/a", "/b"],
+		});
+		assert.strictEqual(env.PATH, "/a:/b");
 	});
 });
 

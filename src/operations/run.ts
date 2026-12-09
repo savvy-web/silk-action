@@ -52,8 +52,10 @@ export interface OperationContext {
 	readonly tempDirectory: string;
 	/** The action's whole environment, read once by the caller from `ActionEnvironment`'s `all`. */
 	readonly environment: Readonly<Record<string, string>>;
-	/** The runner context's OS name (`RUNNER_OS`). */
+	/** The runner context's OS name (`RUNNER_OS`), which names the platform the command's environment is built for. */
 	readonly os: string;
+	/** Directories the setup phase put in front of the command's `PATH`, first wins; empty when there was no setup. */
+	readonly pathPrepends: ReadonlyArray<string>;
 }
 
 /** How long a group that was sent `SIGTERM` has to exit before it is sent `SIGKILL`. */
@@ -93,6 +95,7 @@ const execute = (operation: RunOperation, context: OperationContext) =>
 				platform: platformOf(context.os),
 				files,
 				extra: operation.env ?? {},
+				pathPrepends: context.pathPrepends,
 			});
 			const command = ChildProcess.make("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", operation.command], {
 				...environment,

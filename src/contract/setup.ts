@@ -16,7 +16,7 @@
  * names is one of them too, because it is by name and not by value.
  *
  * `src/contract/` imports only `effect`, `@effected/schemastore` and relative
- * files; the run result ({@link ./result.ts}) reuses these patterns so no field
+ * files; the run result (`result.ts`) reuses these patterns so no field
  * the action publishes can carry free text.
  *
  * @module contract/setup

@@ -53,6 +53,19 @@ export const formatPlanResolved = (planId: string, operations: number): string =
 export const formatCheckedOut = (ref: string, sha: string): string => `Checked out ${ref} at ${sha}`;
 
 /**
+ * The setup phase's detect-headline: what was set up, by name and exact
+ * version.
+ */
+export const formatSetUp = (report: NonNullable<RunResult["setup"]>): string => {
+	const parts = [
+		...report.runtimes.map((runtime) => `${runtime.name} ${runtime.version}`),
+		...(report.packageManager === undefined ? [] : [`${report.packageManager.name} ${report.packageManager.version}`]),
+		...(report.install === undefined ? [] : [`install (${report.install.mode})`]),
+	];
+	return `Set up ${parts.length === 0 ? "nothing" : parts.join(", ")}`;
+};
+
+/**
  * The message of the error that fails a run whose operations did not all
  * succeed: the failed ids, in plan order.
  */

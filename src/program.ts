@@ -2,7 +2,7 @@
  * The main-phase program: pure composition.
  *
  * @remarks
- * This module holds ONLY the pipeline: inputs, the three phases in order, the
+ * This module holds ONLY the pipeline: inputs, the phases in order, the
  * result fold and the closing report. No I/O of its own, no formatting (that is
  * `format.ts`), no step bodies (those are `steps/*`). It is exported so tests
  * can run it against test layers without module-level execution; the entry
@@ -32,7 +32,14 @@ import { PlanSource } from "./bot/plan-source.js";
 import type { Reporter } from "./bot/reporter.js";
 import type { PhaseResult, RunResult } from "./contract/result.js";
 import { emptyResult } from "./contract/result.js";
-import { formatCheckedOut, formatDecodedInputs, formatPlanResolved, formatRunFailed, formatSkipped } from "./format.js";
+import {
+	formatCheckedOut,
+	formatDecodedInputs,
+	formatPlanResolved,
+	formatRunFailed,
+	formatSetUp,
+	formatSkipped,
+} from "./format.js";
 import { makeAppLayer } from "./layers/app.js";
 import type { RunState } from "./run.js";
 import { emptyRun, timedPhase, toResult, withPhase } from "./run.js";
@@ -45,6 +52,8 @@ import { runCheckout } from "./steps/checkout.js";
 import type { UnsupportedRunnerError } from "./steps/operations.js";
 import { requireSupportedRunner, runOperations, skipAll } from "./steps/operations.js";
 import { report, reportPlanFailure } from "./steps/report.js";
+import type { SetupStepError } from "./steps/setup.js";
+import { detectHost, runSetup } from "./steps/setup.js";
 
 /**
  * Raised when the operations ran and some did not succeed.
@@ -79,14 +88,26 @@ type ProgramError =
 	| ActionEnvironmentError
 	| PlanSourceError
 	| CheckoutStepError
+	| SetupStepError
 	| UnsupportedRunnerError
 	| RunFailedError;
+
+/** What a run with no setup puts in front of a command's `PATH`. */
+const NO_PATH_PREPENDS: ReadonlyArray<string> = [];
+
+/** A phase that ended the run: the state to publish and the error that fails the job. */
+interface Stopped<E> {
+	readonly state: RunState;
+	readonly error: E;
+}
 
 /**
  * The phases, over the services the app layer supplied.
  *
  * @remarks
- * Each phase folds its result into one {@link RunState}. After every phase but
+ * Each phase folds its result into one {@link RunState}, passed from phase to
+ * phase explicitly: a phase that ends the run answers the state to publish and
+ * the error, and the one `finish` ends it. After every phase but
  * the last the state is published as an interim result (`final: false`, so it
  * says `failure`: the run is not over). A run ends in exactly one place,
  * `finish`, which publishes the final result with `emitOutputs`, tells the bot
@@ -107,6 +128,7 @@ const runPhases = (
 	| ActionEnvironmentError
 	| PlanSourceError
 	| CheckoutStepError
+	| SetupStepError
 	| UnsupportedRunnerError
 	| RunFailedError,
 	RuntimeServices | PlanSource | Reporter | Checkout
@@ -157,10 +179,16 @@ const runPhases = (
 		}
 		const plan = planned.outcome.success;
 		const announce = (result: RunResult) => report(result, Option.some(plan));
-		let state = withPhase({ ...emptyRun, planId: plan.id }, planned.phase("success"));
 		/** The run stopped before any operation could start: every operation is skipped. */
-		const stopped = (phase: PhaseResult) => ({ ...withPhase(state, phase), operations: skipAll(plan) });
-		yield* interim(state);
+		const stopped = (from: RunState, phase: PhaseResult): RunState => ({
+			...withPhase(from, phase),
+			operations: skipAll(plan),
+		});
+		/** A phase that ended the run: the state with the failed phase folded in, and why. */
+		const stop = <E>(from: RunState, phase: PhaseResult, error: E): Result.Result<never, Stopped<E>> =>
+			Result.fail({ state: stopped(from, phase), error });
+		const afterPlan = withPhase({ ...emptyRun, planId: plan.id }, planned.phase("success"));
+		yield* interim(afterPlan);
 
 		// What the operations need from the runner, read, and the runner vetted,
 		// before anything is fetched or run: a runner that cannot run them must
@@ -177,41 +205,95 @@ const runPhases = (
 			}),
 		);
 		if (Result.isFailure(prepared.outcome)) {
-			return yield* finish(stopped(prepared.phase("failure")), announce, prepared.outcome.failure);
+			return yield* finish(stopped(afterPlan, prepared.phase("failure")), announce, prepared.outcome.failure);
 		}
 		const context = prepared.outcome.success;
 
 		// Checkout, when the plan has one. A failure skips every operation and is
 		// still reported.
-		if (plan.checkout === undefined) {
-			yield* Effect.logInfo(formatSkipped("Checkout", "the plan has no checkout section"));
-		} else {
-			const spec = plan.checkout;
-			const attempt = yield* timedPhase(
-				"checkout",
-				logger.group(
-					"Checkout",
-					runCheckout(spec, inputs.token).pipe(
-						Effect.tap((landed) => Effect.logInfo(formatCheckedOut(landed.ref, landed.sha))),
+		const checkoutPhase = (from: RunState) =>
+			Effect.gen(function* () {
+				const spec = plan.checkout;
+				if (spec === undefined) {
+					yield* Effect.logInfo(formatSkipped("Checkout", "the plan has no checkout section"));
+					return Result.succeed(from);
+				}
+				const attempt = yield* timedPhase(
+					"checkout",
+					logger.group(
+						"Checkout",
+						runCheckout(spec, inputs.token).pipe(
+							Effect.tap((landed) => Effect.logInfo(formatCheckedOut(landed.ref, landed.sha))),
+						),
 					),
-				),
-			);
-			if (Result.isFailure(attempt.outcome)) {
-				return yield* finish(stopped(attempt.phase("failure")), announce, attempt.outcome.failure);
-			}
-			state = { ...withPhase(state, attempt.phase("success")), checkout: attempt.outcome.success };
-			yield* interim(state);
+				);
+				if (Result.isFailure(attempt.outcome)) {
+					return stop(from, attempt.phase("failure"), attempt.outcome.failure);
+				}
+				const next: RunState = { ...withPhase(from, attempt.phase("success")), checkout: attempt.outcome.success };
+				yield* interim(next);
+				return Result.succeed(next);
+			});
+		const checkedOut = yield* checkoutPhase(afterPlan);
+		if (Result.isFailure(checkedOut)) {
+			return yield* finish(checkedOut.failure.state, announce, checkedOut.failure.error);
+		}
+
+		// Setup, when the plan has one. The host is read here, not before: a plan
+		// without a setup needs no `RUNNER_ARCH`. A failure skips every operation,
+		// is still reported, and leaves what finished in the result.
+		const setupPhase = (from: RunState) =>
+			Effect.gen(function* () {
+				const spec = plan.setup;
+				if (spec === undefined) {
+					yield* Effect.logInfo(formatSkipped("Setup", "the plan has no setup section"));
+					return Result.succeed({ state: from, pathPrepends: NO_PATH_PREPENDS });
+				}
+				const attempt = yield* timedPhase(
+					"setup",
+					logger.group(
+						"Setup",
+						Effect.gen(function* () {
+							const host = yield* detectHost(context.os);
+							const outcome = yield* runSetup(spec, {
+								workspace: context.workspace,
+								host,
+								environment: context.environment,
+							});
+							yield* Effect.logInfo(formatSetUp(outcome.report));
+							return outcome;
+						}),
+					),
+				);
+				if (Result.isFailure(attempt.outcome)) {
+					const error = attempt.outcome.failure;
+					return stop({ ...from, setup: error.report }, attempt.phase("failure"), error);
+				}
+				const { report: finished, pathPrepends } = attempt.outcome.success;
+				const next: RunState = { ...withPhase(from, attempt.phase("success")), setup: finished };
+				yield* interim(next);
+				return Result.succeed({ state: next, pathPrepends });
+			});
+		const setUp = yield* setupPhase(checkedOut.success);
+		if (Result.isFailure(setUp)) {
+			return yield* finish(setUp.failure.state, announce, setUp.failure.error);
 		}
 
 		// Operations. Each opens its own group, and the runner cannot nest groups,
 		// so the phase around them is a heading.
-		const ran = yield* timedPhase("operations", logger.phase("Operations", runOperations(plan, context)));
+		const ran = yield* timedPhase(
+			"operations",
+			logger.phase("Operations", runOperations(plan, { ...context, pathPrepends: setUp.success.pathPrepends })),
+		);
 		// `runOperations` has no typed failure, so the outcome is a success; `merge` reads it without a dead branch.
 		const operations = Result.merge(ran.outcome);
 		const failed = operations
 			.filter((operation) => operation.conclusion === "failure" || operation.conclusion === "timed_out")
 			.map((operation) => operation.id);
-		const ended = { ...withPhase(state, ran.phase(failed.length === 0 ? "success" : "failure")), operations };
+		const ended = {
+			...withPhase(setUp.success.state, ran.phase(failed.length === 0 ? "success" : "failure")),
+			operations,
+		};
 		return yield* finish(
 			ended,
 			announce,

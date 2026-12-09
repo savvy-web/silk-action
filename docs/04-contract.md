@@ -90,6 +90,7 @@ A command runs much as a `run:` step with `shell: bash` does, with these differe
 - Each operation has its own empty `GITHUB_OUTPUT`, `GITHUB_ENV`, `GITHUB_PATH` and `GITHUB_STATE` files. The action reads none of them, so nothing written there reaches a later operation. `GITHUB_STEP_SUMMARY` is the job's own, so a command can add to the job summary.
 - When `bash` exits, any process still in its process group is sent `SIGTERM`, then `SIGKILL` 5 seconds later. A process that left the group, such as a daemon, is left running.
 - The action's inputs, saved state, Actions runtime token and OIDC request variables are removed from the command's environment.
+- `PATH` is the runner's own, with the directories the setup phase produced in front of it, in the order the setup phase gave them. The first directory wins a name collision. A plan with no `setup` leaves `PATH` as the runner has it. An operation whose `env` sets `PATH` replaces the whole value, the setup directories included.
 
 Decoding is strict: an unknown key anywhere in a plan is an error. A plan carrying a section this build does not know would otherwise run without it, which is worse than failing.
 
@@ -97,7 +98,7 @@ A plan that does not decode fails the job. The message names where it failed, as
 
 ## Setup
 
-Status: this build decodes the section and does not act on it yet.
+Status: a plan with `setup` fails in the setup phase, because this build cannot install runtimes yet. The setup phase, its failure rows and the `PATH` a command sees are in place; the components are not.
 
 `setup` says what to set up before the operations run. A part left out of it means "do not set that up". There is no detection and no `auto`: every version comes from the plan and is exact. A range, a partial version, a build suffix, a tag such as `latest` and the word `auto` are all refused.
 
@@ -132,6 +133,17 @@ Rules between the fields. The decoder refuses a plan that breaks one, before any
 - `install` needs `packageManager`.
 - A `packageManager` named `npm` or `pnpm` needs `runtimes` to include `node`.
 - A `packageManager` named `bun` needs `runtimes` to include `bun` at the same version.
+
+The setup phase runs after the checkout, when the plan has a `setup`. A plan with none logs the skipped line for Setup ("the plan has no setup section"), emits no `setup` phase, reads nothing more from the environment and has no `setup` in its result. The action owns the order: runtimes, then the package manager, then the install.
+
+It first reads `RUNNER_ARCH`, with the `RUNNER_OS` it already read, and settles the host: `Linux` or `macOS` on `X64` or `ARM64`. Only a plan with a `setup` reads `RUNNER_ARCH`.
+
+| Failure | Phase | Result | Job |
+| --- | --- | --- | --- |
+| `RUNNER_ARCH` unreadable, or an OS or architecture other than the four above | `setup: failure` | `setup` is `{ "runtimes": [] }`, every operation is `skipped` | fails with a message naming the value |
+| A component cannot finish (in this build the runtimes component always fails: "this build cannot install runtimes yet") | `setup: failure` | `setup` holds what finished before it, every operation is `skipped` | fails with the component's message |
+
+A setup failure is the checkout's: the result is published before the job fails, and `run-finished` is sent. A message is fixed text and the names and versions the plan gave. It never carries a download body or a command's output. After a successful setup the action publishes an interim result, as after every phase that is not the last.
 
 ## Cache
 
@@ -223,16 +235,16 @@ The same document is the `result` output, the `result` field of the `run-finishe
 | --- | --- |
 | `planId` | The plan the result is for. Empty when the run ended before a plan was resolved. |
 | `conclusion` | `success` only when every phase and every operation succeeded; otherwise `failure`. |
-| `phases` | The phases that ran, in order: `plan`, `checkout` (only when the plan has one) and `operations`. A run that stops early lists only the phases that ran, with the failed one last. Each has a `name`, a `conclusion` (`success` or `failure`) and a `durationMs`. The schema also allows a `setup` phase, which version 1 never emits. |
+| `phases` | The phases that ran, in order: `plan`, `checkout` (only when the plan has one), `setup` (only when the plan has one) and `operations`. A run that stops early lists only the phases that ran, with the failed one last. Each has a `name`, a `conclusion` (`success` or `failure`) and a `durationMs`. |
 | `checkout` | The `ref` and `sha` the checkout landed on. Absent when the plan has no checkout or the checkout did not happen. |
-| `setup` | Optional, and absent when the plan named no setup. What the setup phase finished, by name and exact version only: `runtimes` (a list of `name` and `version`), `packageManager` (`name`, `version`, and `integrity` when the plan named one) and `install` (`mode`, `ignoreScripts` and `cache`, one of `exact`, `partial`, `miss` or `off`). After a failed setup it holds what finished. Every string in it is a closed set or one of the plan's own patterns, so it cannot carry free text. This build does not write it yet. |
+| `setup` | Optional, and absent when the plan named no setup. What the setup phase finished, by name and exact version only: `runtimes` (a list of `name` and `version`), `packageManager` (`name`, `version`, and `integrity` when the plan named one) and `install` (`mode`, `ignoreScripts` and `cache`, one of `exact`, `partial`, `miss` or `off`). After a failed setup it holds what finished. Every string in it is a closed set or one of the plan's own patterns, so it cannot carry free text. This build writes only `runtimes`, and only an empty list, because it cannot install one yet. |
 | `operations` | One entry per operation, in plan order: `id`, `conclusion`, `exitCode` (optional) and `durationMs`. |
 
 An operation's `conclusion` is `success`, `failure`, `timed_out` or `skipped`. `exitCode` is absent when there is none: the operation was skipped, was killed by a signal or on a timeout, or could not start.
 
 Before any work happens, the action publishes `emptyResult` as the `result` output: `planId` empty, `conclusion` `failure`, no phases and no operations. Every later write refines it, so the output has a value on every exit path.
 
-**Interim results.** After each phase that is not the last one, the action publishes the result so far: the phases that have finished, the `checkout` when it landed, and no operations. An interim result always says `conclusion` `failure`, because the run is not over and an interim result never claims success. A job that is cancelled or killed after a phase leaves the last interim result in the `result` output, so the output says how far the run got. The final result is published once, when the run ends, and it is the only one sent to the bot.
+**Interim results.** After each phase that is not the last one, the action publishes the result so far: the phases that have finished, the `checkout` when it landed, the `setup` when it finished, and no operations. An interim result always says `conclusion` `failure`, because the run is not over and an interim result never claims success. A job that is cancelled or killed after a phase leaves the last interim result in the `result` output, so the output says how far the run got. The final result is published once, when the run ends, and it is the only one sent to the bot.
 
 **The runner is checked first.** Right after the plan phase, and before the checkout, the action reads the runner variables the operations need (`GITHUB_WORKSPACE`, `RUNNER_TEMP` and `RUNNER_OS`) and refuses a Windows runner. A refusal fails the `operations` phase: the phases are `plan: success` and `operations: failure`, there is no `checkout`, and every operation is `skipped`. Nothing has been fetched.
 

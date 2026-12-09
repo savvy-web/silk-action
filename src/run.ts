@@ -30,6 +30,8 @@ export interface RunState {
 	readonly phases: ReadonlyArray<PhaseResult>;
 	/** What the checkout landed on; absent when there was no checkout or it did not happen. */
 	readonly checkout?: { readonly ref: string; readonly sha: string };
+	/** What the setup phase finished; absent when the plan named no setup. After a failed setup it holds what finished. */
+	readonly setup?: NonNullable<RunResult["setup"]>;
 	/** One result per operation, in plan order; empty until the operations phase ends or the run stops short. */
 	readonly operations: ReadonlyArray<OperationResult>;
 }

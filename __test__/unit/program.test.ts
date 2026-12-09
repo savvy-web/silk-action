@@ -17,9 +17,11 @@ import type { PlanEvent } from "../../src/contract/event.js";
 import { PlanIdentity } from "../../src/contract/identity.js";
 import { Plan, PlanCheckout, RunOperation } from "../../src/contract/plan.js";
 import { RunResult, emptyResult } from "../../src/contract/result.js";
+import { PlanSetup, SetupRuntime } from "../../src/contract/setup.js";
 import { RunFailedError, makeProgram } from "../../src/program.js";
 import { CheckoutStepError } from "../../src/steps/checkout.js";
 import { UnsupportedRunnerError } from "../../src/steps/operations.js";
+import { SetupStepError } from "../../src/steps/setup.js";
 import { runnerInputs } from "../utils/action-manifest.js";
 import type { ActionOutputsRecording, ActionStateRecording, LogLine } from "../utils/doubles.js";
 import {
@@ -39,10 +41,12 @@ const op = (id: string, command: string, extra: { readonly timeoutSeconds?: numb
 
 const planOf = (
 	operations: ReadonlyArray<RunOperation>,
-	extra: { readonly checkout?: PlanCheckout; readonly failFast?: boolean } = {},
+	extra: { readonly checkout?: PlanCheckout; readonly failFast?: boolean; readonly setup?: PlanSetup } = {},
 ): Plan => new Plan({ $schema: PlanIdentity.$id, id: "pln_1", operations, ...extra });
 
 const withCheckout = { checkout: new PlanCheckout({ ref: REF, sha: SHA }) };
+
+const withSetup = { setup: new PlanSetup({ runtimes: [new SetupRuntime({ name: "node", version: "22.11.0" })] }) };
 
 /** What the kit answers when the checkout lands on the plan's commit. */
 const landed = new CheckoutResult({ ref: REF, commit: SHA, path: ".", repository: { owner: "o", name: "r" } });
@@ -165,6 +169,7 @@ const resultPayload = (recording: ActionOutputsRecording, index = -1) => {
 		readonly conclusion: string;
 		readonly phases: ReadonlyArray<{ readonly name: string; readonly conclusion: string; readonly durationMs: number }>;
 		readonly checkout?: { readonly ref: string; readonly sha: string };
+		readonly setup?: { readonly runtimes: ReadonlyArray<{ readonly name: string; readonly version: string }> };
 		readonly operations: ReadonlyArray<{ readonly id: string; readonly conclusion: string }>;
 	};
 };
@@ -666,6 +671,115 @@ describe("program", () => {
 			assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "operations:failure"]);
 		}),
 	);
+
+	describe("the setup phase", () => {
+		it.live("a plan with setup fails the setup phase after the checkout, with every operation skipped", () =>
+			Effect.gen(function* () {
+				const { exit, outputs, events, checkout, groups, lines } = yield* runProgram({
+					plan: planOf([op("a", "true"), op("b", "true")], { ...withCheckout, ...withSetup }),
+				});
+				const error = failureOf(exit);
+				assert.instanceOf(error, SetupStepError);
+				assert.strictEqual(error instanceof SetupStepError ? error.cause.component : "", "runtimes");
+				assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "checkout:success", "setup:failure"]);
+				// The checkout ran, then the setup opened its group; no operation did.
+				assert.strictEqual(checkout.checkouts().length, 1);
+				assert.deepStrictEqual(groups, ["Plan", "Checkout", "Setup"]);
+				const payload = resultPayload(outputs);
+				assert.deepStrictEqual(payload.setup, { runtimes: [] });
+				assert.deepStrictEqual(payload.checkout, { ref: REF, sha: SHA });
+				assert.deepStrictEqual(
+					payload.operations.map((entry) => `${entry.id}:${entry.conclusion}`),
+					["a:skipped", "b:skipped"],
+				);
+				assert.strictEqual(payload.conclusion, "failure");
+				// Published before the job fails, in order: the baseline, one after `plan`, one after
+				// `checkout`, and the final result. No interim result follows the failed phase.
+				assert.deepStrictEqual(names(outputs), [
+					"conclusion",
+					"result",
+					"conclusion",
+					"result",
+					"conclusion",
+					"result",
+					"conclusion",
+					"result",
+				]);
+				assert.deepStrictEqual(
+					events.map((event) => event.type),
+					["run-finished"],
+				);
+				assert.isFalse(lines.some((line) => line.message.includes("Name of a")));
+			}),
+		);
+
+		it.live("a plan with setup and no checkout fails the setup phase after the plan", () =>
+			Effect.gen(function* () {
+				const { exit, outputs, checkout } = yield* runProgram({ plan: planOf([op("a", "true")], withSetup) });
+				assert.instanceOf(failureOf(exit), SetupStepError);
+				assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "setup:failure"]);
+				assert.strictEqual(checkout.checkouts().length, 0);
+				assert.deepStrictEqual(names(outputs), [
+					"conclusion",
+					"result",
+					"conclusion",
+					"result",
+					"conclusion",
+					"result",
+				]);
+			}),
+		);
+
+		it.live("an unsupported RUNNER_ARCH fails the setup phase and names the value", () =>
+			Effect.gen(function* () {
+				const { exit, outputs, events } = yield* runProgram({
+					runner: { RUNNER_ARCH: "ARM" },
+					plan: planOf([op("a", "true")], withSetup),
+				});
+				const error = failureOf(exit);
+				assert.instanceOf(error, SetupStepError);
+				if (error instanceof SetupStepError) {
+					assert.strictEqual(error.cause.component, "host");
+					assert.include(error.message, "ARM");
+				}
+				assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "setup:failure"]);
+				assert.deepStrictEqual(resultPayload(outputs).setup, { runtimes: [] });
+				assert.deepStrictEqual(
+					events.map((event) => event.type),
+					["run-finished"],
+				);
+			}),
+		);
+
+		it.live("an unreadable RUNNER_ARCH fails the setup phase, not the operations phase", () =>
+			Effect.gen(function* () {
+				const { exit, outputs } = yield* runProgram({
+					runner: { RUNNER_ARCH: "" },
+					plan: planOf([op("a", "true")], withSetup),
+				});
+				const error = failureOf(exit);
+				assert.instanceOf(error, SetupStepError);
+				if (error instanceof SetupStepError) {
+					assert.strictEqual(error.cause.component, "host");
+				}
+				assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "setup:failure"]);
+			}),
+		);
+
+		it.live("a plan without setup needs no RUNNER_ARCH, logs the skipped line and records no setup", () =>
+			Effect.gen(function* () {
+				const { exit, outputs, lines, groups } = yield* runProgram({
+					runner: { RUNNER_ARCH: "" },
+					plan: planOf([op("a", "true")]),
+				});
+				assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+				assert.isTrue(lines.some((line) => line.message === "Step: Setup — SKIPPED: the plan has no setup section"));
+				assert.isFalse(groups.includes("Setup"));
+				assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "operations:success"]);
+				assert.isFalse("setup" in resultPayload(outputs));
+			}),
+		);
+	});
 
 	it.live("reads only the variables it uses: an unrelated broken variable does not stop the run", () =>
 		Effect.gen(function* () {

@@ -8,9 +8,11 @@
  *
  * The checks are written so the JSON Schema generator can emit them: patterns
  * carry the `u` flag (core emits a `pattern` only for a Unicode RegExp) and
- * numbers use the integer and bound checks. The one rule JSON Schema cannot
- * state, unique operation ids, is a custom check on `operations`; the generator
- * leaves it out of the document and the decoder still enforces it.
+ * numbers use the integer and bound checks. The rules JSON Schema cannot state
+ * are custom checks that the generator leaves out of the document and the
+ * decoder still enforces: unique operation ids (a check on `operations`), and
+ * the rules of the setup and cache sections (a runtime name once, what a
+ * package manager or an install needs, a cache that can do nothing).
  *
  * @module contract/plan
  */

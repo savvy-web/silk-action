@@ -14,10 +14,10 @@
  * - Fresh, empty `GITHUB_OUTPUT` / `GITHUB_STATE` / `GITHUB_STEP_SUMMARY` /
  *   `GITHUB_ENV` / `GITHUB_PATH` files per phase, in a temp directory
  *   removed afterwards (on every path, including a failing test).
- * - Its own empty `GITHUB_WORKSPACE` and `RUNNER_TEMP` under that directory
- *   and `RUNNER_OS=Linux`, the three context variables the action reads
- *   (`runnerContext`): a plan's commands run in the workspace and keep their
- *   runner files under the runner temp.
+ * - Its own empty `GITHUB_WORKSPACE` and `RUNNER_TEMP` under that directory,
+ *   `RUNNER_OS=Linux` and `RUNNER_ARCH=X64`, the context variables the action
+ *   reads (`runnerContext`): a plan's commands run in the workspace and keep
+ *   their runner files under the runner temp.
  * - The inputs exactly as the caller built them — use
  *   `action-manifest.ts`'s `runnerInputs`, so every declared input is present.
  * - The phase boundary: `main`'s `GITHUB_STATE` entries are republished to
@@ -206,15 +206,16 @@ export const interruptRunning = (signal: NodeJS.Signals): boolean => {
  * workspace and temp.
  *
  * @remarks
- * `GITHUB_ACTIONS` opens the entry guards. The action reads exactly three
- * context variables (`GITHUB_WORKSPACE`, `RUNNER_TEMP` and `RUNNER_OS`, through
- * `pickGitHub` and `pickRunner`), and a plan's command sees them in its own
- * environment. Anything else a test needs a command to see goes through
+ * `GITHUB_ACTIONS` opens the entry guards. The action reads `GITHUB_WORKSPACE`,
+ * `RUNNER_TEMP` and `RUNNER_OS` (through `pickGitHub` and `pickRunner`), and
+ * `RUNNER_ARCH` only for a plan with a `setup`. A plan's command sees them in
+ * its own environment. Anything else a test needs a command to see goes through
  * `RunBundleOptions.runner`.
  */
 const runnerContext = (workspace: string, runnerTemp: string): Record<string, string> => ({
 	GITHUB_ACTIONS: "true",
 	GITHUB_WORKSPACE: workspace,
+	RUNNER_ARCH: "X64",
 	RUNNER_OS: "Linux",
 	RUNNER_TEMP: runnerTemp,
 });

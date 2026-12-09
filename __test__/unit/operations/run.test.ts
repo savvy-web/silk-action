@@ -71,6 +71,7 @@ const run = (arrange: Arrange) =>
 			tempDirectory: arrange.tempDirectory?.(root) ?? temp,
 			environment: { ...base, PIDFILE: `${root}/pid`, ...arrange.environment },
 			os: process.platform === "darwin" ? "macOS" : "Linux",
+			pathPrepends: [],
 		};
 		const log: Array<LogLine> = [];
 		const recorder = Logger.make<unknown, void>(({ logLevel, message }) => {
@@ -495,6 +496,7 @@ describe("runOperation in an action process", () => {
 							tempDirectory: `${root}/temp`,
 							environment: { ...base, PIDFILE: `${root}/pid` },
 							os: process.platform === "darwin" ? "macOS" : "Linux",
+							pathPrepends: [],
 						},
 						resultFile: `${root}/result.json`,
 					};

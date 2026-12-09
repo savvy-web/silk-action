@@ -205,3 +205,36 @@ describe("contract purity", () => {
 		assert.deepStrictEqual(offenders, []);
 	});
 });
+
+/**
+ * Whether a specifier written in `src/setup/` reaches `src/bot/`, `src/steps/` or `src/program.ts`.
+ *
+ * @remarks
+ * Setup is meant to move to a shared package, so it may not lean on the action's own
+ * boundary services, steps or composition. A path that climbs out of `src/setup/` and names one
+ * of them is a violation, however it is spelled.
+ */
+const leavesSetup = (specifier: string): boolean => /^\.\.\/(?:bot|steps)\/|^\.\.\/program(?:\.js)?$/u.test(specifier);
+
+describe("setup confinement", () => {
+	it("recognises an import of bot, steps and program, and only those (the control)", () => {
+		for (const bad of ["../bot/reporter.js", "../steps/operations.js", "../program.js", "../program"]) {
+			assert.isTrue(leavesSetup(bad), bad);
+		}
+		for (const fine of ["./host.js", "./error.js", "effect", "../contract/setup.js", "../format.js"]) {
+			assert.isFalse(leavesSetup(fine), fine);
+		}
+	});
+
+	it("src/setup imports nothing from src/bot, src/steps or src/program.ts", () => {
+		const sources = walk(join(repoRoot, "src", "setup"), (name) => name.endsWith(".ts"));
+		assert.isAbove(sources.length, 0, "found no setup sources to check");
+		const offenders: Array<string> = [];
+		for (const file of sources) {
+			for (const specifier of specifiersOf(readFileSync(file, "utf8"))) {
+				if (leavesSetup(specifier)) offenders.push(`${file.slice(repoRoot.length)}: ${specifier}`);
+			}
+		}
+		assert.deepStrictEqual(offenders, []);
+	});
+});

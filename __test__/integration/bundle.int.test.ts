@@ -219,6 +219,33 @@ describe("dist/ run as the runner runs it", () => {
 		await resultOf(run, "all succeed");
 	}, 30_000);
 
+	it("inline plan: a setup section fails the setup phase and skips every operation", async () => {
+		const plan = {
+			...planOf([
+				{ id: "one", command: "echo one" },
+				{ id: "two", command: "true" },
+			]),
+			setup: { runtimes: [{ name: "node", version: "22.11.0" }] },
+		};
+		const run = await runBundleAsync({ distDir, inputs: runnerInputs({ plan: JSON.stringify(plan) }) });
+		assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
+		assert.strictEqual(run.main.outputs.conclusion, "failure");
+		const result = await resultOf(run, "setup stub");
+		const phases = result.phases as ReadonlyArray<{ name: string; conclusion: string }>;
+		assert.deepStrictEqual(
+			phases.map(({ name, conclusion }) => `${name}:${conclusion}`),
+			["plan:success", "setup:failure"],
+		);
+		assert.deepStrictEqual(result.setup, { runtimes: [] });
+		const operations = result.operations as ReadonlyArray<{ id: string; conclusion: string }>;
+		assert.deepStrictEqual(
+			operations.map(({ id, conclusion }) => `${id}:${conclusion}`),
+			["one:skipped", "two:skipped"],
+		);
+		assert.notInclude(run.main.stdout, "$ echo one");
+		assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+	}, 30_000);
+
 	it("inline plan: needs no OIDC environment", async () => {
 		const run = await runInline([{ id: "hello", command: "echo hello" }]);
 		// The harness builds its environment from scratch: no token variables were set.

@@ -15,6 +15,7 @@ import {
 	formatPlanPath,
 	formatPlanResolved,
 	formatRunFailed,
+	formatSetUp,
 	formatSkipped,
 	formatSummaryDegraded,
 	operationLine,
@@ -69,6 +70,21 @@ describe("run headlines", () => {
 
 	it("names what was checked out", () => {
 		assert.strictEqual(formatCheckedOut("refs/pull/1/head", "abc123"), "Checked out refs/pull/1/head at abc123");
+	});
+
+	it("names what was set up, by name and exact version", () => {
+		assert.strictEqual(formatSetUp({ runtimes: [] }), "Set up nothing");
+		assert.strictEqual(
+			formatSetUp({
+				runtimes: [
+					{ name: "node", version: "22.11.0" },
+					{ name: "bun", version: "1.1.0" },
+				],
+				packageManager: { name: "pnpm", version: "10.0.0" },
+				install: { mode: "frozen", ignoreScripts: true, cache: "off" },
+			}),
+			"Set up node 22.11.0, bun 1.1.0, pnpm 10.0.0, install (frozen)",
+		);
 	});
 
 	it("lists the failed operations in the order given", () => {

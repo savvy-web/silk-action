@@ -111,3 +111,18 @@ describe("timedPhase", () => {
 		}),
 	);
 });
+
+describe("the setup report", () => {
+	const report = { runtimes: [{ name: "node" as const, version: "22.11.0" }] };
+
+	it("is in the result when the state has one", () => {
+		const result = toResult({ ...succeeded, setup: report }, { final: true });
+		assert.deepStrictEqual(result.setup, report);
+		assert.deepStrictEqual(toResult({ ...succeeded, setup: report }, { final: false }).setup, report);
+	});
+
+	it("is left out of the result when the state has none", () => {
+		assert.isFalse("setup" in toResult(succeeded, { final: true }));
+		assert.isFalse("setup" in toResult(succeeded, { final: false }));
+	});
+});

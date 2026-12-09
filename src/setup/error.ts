@@ -1,0 +1,21 @@
+/**
+ * The failure of one component of the setup phase.
+ *
+ * @module setup/error
+ */
+
+import { Data } from "effect";
+
+/**
+ * Raised when a setup component cannot finish.
+ *
+ * @remarks
+ * `component` says which: the host (the runner's OS and architecture), the
+ * runtimes, the package manager or the install. The message is fixed text and
+ * the names and versions the plan gave. It never carries a download body or a
+ * child process's output.
+ */
+export class SetupError extends Data.TaggedError("SetupError")<{
+	readonly component: "host" | "runtimes" | "packageManager" | "install";
+	readonly message: string;
+}> {}
