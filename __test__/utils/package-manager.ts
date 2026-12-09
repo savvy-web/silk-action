@@ -30,6 +30,15 @@ export interface StagedManager {
 export const managerVersionScript = (version: string): string => `#!/bin/sh\nprintf '%s\\n' '${version}'\n`;
 
 /**
+ * A script that answers `--version` with `version` and, for anything else (an install), runs `install`.
+ *
+ * @remarks
+ * The install body runs in the child's own directory and environment, so it can record them.
+ */
+export const managerWithInstallScript = (version: string, install: string): string =>
+	`#!/bin/sh\nif [ "$1" = "--version" ]; then printf '%s\\n' '${version}'; exit 0; fi\n${install}\n`;
+
+/**
  * A staged manager: a temp directory (removed with the scope) holding
  * `<directory>/.bin/<name>`, executable, with `script` as its content.
  */

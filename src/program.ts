@@ -260,7 +260,9 @@ const runPhases = (
 						Effect.gen(function* () {
 							const host = yield* detectHost(context.os);
 							const outcome = yield* runSetup(spec, {
+								workspace: context.workspace,
 								tempDirectory: context.tempDirectory,
+								...(plan.cache === undefined ? {} : { cache: plan.cache }),
 								host,
 								environment: context.environment,
 							});

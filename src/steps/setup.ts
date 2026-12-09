@@ -16,10 +16,10 @@
  * miss, and a check that the binary reports the version asked for. The package
  * manager follows through `installPackageManager` (`setup/package-manager.ts`),
  * with the runtimes' directories on the `PATH` of its version check. The install
- * is the one placeholder left ({@link runSetup}): a plan that names one gets
- * its runtimes and package manager and then fails the phase. A plan that names
- * a cache always names an install (the contract refuses one without), so that
- * one failure covers the cache too.
+ * runs last through `installDependencies` (`setup/install.ts`), in the workspace,
+ * with the setup directories in front of its `PATH`. A plan with a cache is not
+ * supported by this build yet: the phase fails, before the install runs, with
+ * what finished in the report ({@link runSetup}).
  *
  * A failure message is fixed text and the names and versions the plan gave; a
  * host failure also carries the runner's own `RUNNER_OS` or `RUNNER_ARCH` text,
@@ -31,13 +31,16 @@
 
 import type { PackageManagerInstaller, ToolInstaller } from "@effected/github-actions";
 import { ActionEnvironment } from "@effected/github-actions";
+import type { FileSystem, Path } from "effect";
 import { Data, Effect, Option, Result } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 import type { RunResult } from "../contract/result.js";
-import type { PlanSetup } from "../contract/setup.js";
+import type { PlanCache, PlanSetup, SetupInstall } from "../contract/setup.js";
+import { formatCommandLine } from "../format.js";
 import { SetupError } from "../setup/error.js";
 import type { Host } from "../setup/host.js";
 import { hostOf } from "../setup/host.js";
+import { installCommand, installDependencies } from "../setup/install.js";
 import type { InstalledPackageManager } from "../setup/package-manager.js";
 import { installPackageManager } from "../setup/package-manager.js";
 import type { InstalledRuntime } from "../setup/runtimes.js";
@@ -74,8 +77,15 @@ export class SetupStepError extends Data.TaggedError("SetupStepError")<{
 
 /** Where and for whom the setup runs. */
 export interface SetupContext {
-	/** A directory outside the plan's repository that a version check runs in: the runner's temp directory. */
+	/** The plan's repository on the runner: where the install runs. */
+	readonly workspace: string;
+	/**
+	 * A directory outside the plan's repository that a version check runs in, and that the install's throwaway
+	 * runner files go under: the runner's temp directory.
+	 */
 	readonly tempDirectory: string;
+	/** The plan's `cache` section, when it has one. This build cannot honour it, so it fails the phase. */
+	readonly cache?: PlanCache;
 	/** The runner's machine. */
 	readonly host: Host;
 	/** The action's whole environment, read once by the caller from `ActionEnvironment`'s `all`. */
@@ -123,10 +133,17 @@ export const pathPrependsOf = (directories: {
 	...directories.runtimes,
 ];
 
-/** The report of what finished: the runtimes, and the package manager when it did (with the integrity the plan gave). */
+/** The package manager once it is installed, with the integrity the plan gave for it. */
+interface PackageManagerState {
+	readonly installed: InstalledPackageManager;
+	readonly integrity: string | undefined;
+}
+
+/** The report of what finished: the runtimes, the package manager when it did (with the integrity the plan gave) and the install when it did. */
 const reportOf = (
 	installed: ReadonlyArray<InstalledRuntime>,
-	packageManager?: { readonly installed: InstalledPackageManager; readonly integrity: string | undefined },
+	packageManager?: PackageManagerState,
+	install?: SetupInstall,
 ): SetupReport => ({
 	runtimes: installed.map(({ name, version }) => ({ name, version })),
 	...(packageManager === undefined
@@ -138,6 +155,10 @@ const reportOf = (
 					...(packageManager.integrity === undefined ? {} : { integrity: packageManager.integrity }),
 				},
 			}),
+	// The cache is off in this build: nothing is restored or saved.
+	...(install === undefined
+		? {}
+		: { install: { mode: install.mode, ignoreScripts: install.ignoreScripts, cache: "off" } }),
 });
 
 /**
@@ -151,10 +172,13 @@ const reportOf = (
  * inputs, state and credentials removed). The package manager follows, and its
  * directory (none for `bun`, which is the runtime) goes first on `PATH`.
  *
- * PLACEHOLDER: a plan that names an install is not supported by this build yet.
- * Its runtimes and package manager are installed first, then the phase fails
- * with `component: "install"` and a report that lists them. The task that adds
- * the install replaces this one failure.
+ * The install runs last, through `installDependencies`, in `context.workspace`, with the
+ * directories this phase built in front of its `PATH`; the report then carries it (`cache` is
+ * always `"off"` in this build). A failed install leaves it out of the report.
+ *
+ * PLACEHOLDER: a plan with a `cache` is not supported by this build yet. The phase fails with
+ * `component: "install"`, after the runtimes and the package manager and before the install
+ * runs, with a report that lists what finished. The task that adds the cache replaces this one failure.
  */
 export const runSetup = (
 	setup: PlanSetup,
@@ -162,12 +186,13 @@ export const runSetup = (
 ): Effect.Effect<
 	SetupOutcome,
 	SetupStepError,
-	ToolInstaller | PackageManagerInstaller | ChildProcessSpawner.ChildProcessSpawner
+	ToolInstaller | PackageManagerInstaller | ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
 > =>
 	Effect.gen(function* () {
 		const installed: Array<InstalledRuntime> = [];
 		// The report is read when the error is made, so it holds what finished by then.
-		const stopped = (cause: SetupError) => new SetupStepError({ cause, report: reportOf(installed) });
+		const stopped = (cause: SetupError, packageManager?: PackageManagerState) =>
+			new SetupStepError({ cause, report: reportOf(installed, packageManager) });
 		for (const runtime of setup.runtimes ?? []) {
 			installed.push(
 				yield* installRuntime(runtime, context.host, context.environment, context.tempDirectory).pipe(
@@ -176,7 +201,7 @@ export const runSetup = (
 			);
 		}
 		const wanted = setup.packageManager;
-		const manager =
+		const manager: PackageManagerState | undefined =
 			wanted === undefined
 				? undefined
 				: {
@@ -189,20 +214,37 @@ export const runSetup = (
 						).pipe(Effect.mapError(stopped)),
 						integrity: wanted.integrity,
 					};
-		if (setup.install !== undefined) {
+		if (context.cache !== undefined) {
 			return yield* Effect.fail(
 				new SetupStepError({
-					cause: new SetupError({ component: "install", message: "this build cannot install dependencies yet" }),
+					cause: new SetupError({ component: "install", message: "this build cannot cache dependencies yet" }),
 					report: reportOf(installed, manager),
 				}),
 			);
 		}
 		const packageManagerDirectory = manager === undefined ? undefined : Option.getOrUndefined(manager.installed.binDir);
-		return {
-			report: reportOf(installed, manager),
-			pathPrepends: pathPrependsOf({
-				...(packageManagerDirectory === undefined ? {} : { packageManager: packageManagerDirectory }),
-				runtimes: installed.map(({ binDir }) => binDir),
-			}),
-		};
+		const pathPrepends = pathPrependsOf({
+			...(packageManagerDirectory === undefined ? {} : { packageManager: packageManagerDirectory }),
+			runtimes: installed.map(({ binDir }) => binDir),
+		});
+		if (setup.install !== undefined) {
+			if (manager === undefined) {
+				// The decoder refuses an install without a package manager; this is the invariant for a caller that did not decode.
+				return yield* Effect.fail(
+					stopped(new SetupError({ component: "install", message: "an install needs a package manager" })),
+				);
+			}
+			yield* Effect.logInfo(formatCommandLine(installCommand(manager.installed.name, setup.install).join(" ")));
+			yield* installDependencies({
+				manager: manager.installed,
+				runtimes: installed,
+				install: setup.install,
+				workspace: context.workspace,
+				tempDirectory: context.tempDirectory,
+				environment: context.environment,
+				platform: context.host.platform,
+				pathPrepends,
+			}).pipe(Effect.mapError((cause) => stopped(cause, manager)));
+		}
+		return { report: reportOf(installed, manager, setup.install), pathPrepends };
 	});

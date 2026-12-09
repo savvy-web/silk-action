@@ -1,20 +1,24 @@
-import { tmpdir } from "node:os";
 import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
 import { ActionEnvironment, PackageManagerInstallerError, ToolInstallerError } from "@effected/github-actions";
-import { Cause, Effect, Exit, Layer, Option } from "effect";
-import { PlanSetup, SetupInstall, SetupPackageManager, SetupRuntime } from "../../../src/contract/setup.js";
+import { Cause, Effect, Exit, FileSystem, Layer, Option } from "effect";
+import { PlanCache, PlanSetup, SetupInstall, SetupPackageManager, SetupRuntime } from "../../../src/contract/setup.js";
 import { SetupError } from "../../../src/setup/error.js";
 import type { Host } from "../../../src/setup/host.js";
 import { SetupStepError, detectHost, pathPrependsOf, runSetup } from "../../../src/steps/setup.js";
 import type { InstallCall } from "../../utils/package-manager.js";
-import { managerVersionScript, recordingManagerInstaller, stageManager } from "../../utils/package-manager.js";
+import {
+	managerVersionScript,
+	managerWithInstallScript,
+	recordingManagerInstaller,
+	stageManager,
+} from "../../utils/package-manager.js";
 import type { ProvisionCall } from "../../utils/runtimes.js";
 import { printing, recordingInstaller, stageRuntime, versionScript } from "../../utils/runtimes.js";
 
 const host: Host = { platform: "linux", arch: "x64" };
 
-const context = { tempDirectory: tmpdir(), host, environment: {} } as const;
+const context = { host, environment: {} } as const;
 
 const node = new SetupRuntime({ name: "node", version: "22.11.0" });
 const bun = new SetupRuntime({ name: "bun", version: "1.4.5" });
@@ -52,10 +56,14 @@ const setUp = (
 		readonly script?: (runtime: SetupRuntime) => string;
 		readonly managerScript?: string;
 		readonly environment?: Record<string, string>;
+		readonly cache?: PlanCache;
 	} = {},
 ) =>
 	Effect.scoped(
 		Effect.gen(function* () {
+			const fs = yield* FileSystem.FileSystem;
+			const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "silk-setup-workspace-" });
+			const tempDirectory = yield* fs.makeTempDirectoryScoped({ prefix: "silk-setup-temp-" });
 			const staged = new Map<string, { readonly directory: string; readonly binDir: string }>();
 			for (const runtime of setup.runtimes ?? []) {
 				staged.set(
@@ -79,9 +87,21 @@ const setUp = (
 				recordingManagerInstaller(managerCalls, () => options.managerFailing ?? stagedManager),
 			);
 			const exit = yield* Effect.exit(
-				runSetup(setup, { ...context, environment: options.environment ?? {} }).pipe(Effect.provide(installer)),
+				runSetup(setup, {
+					...context,
+					workspace,
+					tempDirectory,
+					environment: options.environment ?? {},
+					...(options.cache === undefined ? {} : { cache: options.cache }),
+				}).pipe(Effect.provide(installer)),
 			);
-			return { exit, calls, managerCalls, staged, stagedManager };
+			// Read while the workspace still exists: the scope removes it when this effect ends.
+			const written: Record<string, string> = {};
+			for (const file of yield* fs.readDirectory(workspace)) {
+				written[file] = yield* fs.readFileString(`${workspace}/${file}`);
+			}
+			const where = yield* fs.realPath(workspace);
+			return { exit, calls, managerCalls, staged, stagedManager, written, where };
 		}),
 	).pipe(Effect.provide(NodeServices.layer));
 
@@ -295,27 +315,126 @@ describe("runSetup", () => {
 		}),
 	);
 
-	it.live("an install is not supported yet: the phase fails its own component with the manager in the report", () =>
-		Effect.gen(function* () {
-			const setup = new PlanSetup({
-				runtimes: [node],
-				packageManager: new SetupPackageManager({ name: "pnpm", version: "12.10.1" }),
-				install: new SetupInstall({ mode: "frozen", ignoreScripts: true }),
-			});
-			const { exit, managerCalls } = yield* setUp(setup);
-			const error = stepErrorOf(exit);
-			assert.deepStrictEqual(
-				managerCalls.map((call) => call.pin),
-				["pnpm@12.10.1"],
-			);
-			assert.strictEqual(error.cause.component, "install");
-			assert.strictEqual(error.message, "this build cannot install dependencies yet");
-			assert.deepStrictEqual(error.report, {
-				runtimes: [{ name: "node", version: "22.11.0" }],
-				packageManager: { name: "pnpm", version: "12.10.1" },
-			});
-		}),
-	);
+	describe("the install", () => {
+		/** What an install records in its own directory: where it ran, how it was called and with what environment. */
+		const recordsInstall =
+			"pwd -P > cwd\nprintf '%s\\n' \"$0\" \"$@\" > argv\n/usr/bin/env > env\nprintf 'wrote' > installed";
+		const pnpm = new SetupPackageManager({ name: "pnpm", version: "12.10.1" });
+		const withInstall = (mode: "frozen" | "update", ignoreScripts: boolean) =>
+			new PlanSetup({ runtimes: [node], packageManager: pnpm, install: new SetupInstall({ mode, ignoreScripts }) });
+
+		it.live("runs after the package manager, in the workspace, and the report carries what ran", () =>
+			Effect.gen(function* () {
+				const { exit, managerCalls, written, stagedManager, where } = yield* setUp(withInstall("frozen", true), {
+					managerScript: managerWithInstallScript("12.10.1", recordsInstall),
+				});
+				assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+				if (!Exit.isSuccess(exit)) return;
+				assert.deepStrictEqual(
+					managerCalls.map((call) => call.pin),
+					["pnpm@12.10.1"],
+				);
+				assert.deepStrictEqual(exit.value.report, {
+					runtimes: [{ name: "node", version: "22.11.0" }],
+					packageManager: { name: "pnpm", version: "12.10.1" },
+					install: { mode: "frozen", ignoreScripts: true, cache: "off" },
+				});
+				assert.strictEqual(written.cwd, `${where}\n`);
+				// The manager's own binary ran, with the table's arguments.
+				assert.strictEqual(
+					written.argv,
+					`${stagedManager.binDir}/pnpm\ninstall\n--frozen-lockfile\n--ignore-scripts\n`,
+				);
+			}),
+		);
+
+		it.live("the report says how it ran: update mode with scripts", () =>
+			Effect.gen(function* () {
+				const { exit, written, stagedManager } = yield* setUp(withInstall("update", false), {
+					managerScript: managerWithInstallScript("12.10.1", recordsInstall),
+				});
+				assert.isTrue(Exit.isSuccess(exit));
+				if (!Exit.isSuccess(exit)) return;
+				assert.deepStrictEqual(exit.value.report.install, { mode: "update", ignoreScripts: false, cache: "off" });
+				assert.strictEqual(written.argv, `${stagedManager.binDir}/pnpm\ninstall\n--no-frozen-lockfile\n`);
+			}),
+		);
+
+		it.live("the install gets the setup directories first on PATH, the manager's before the runtime's", () =>
+			Effect.gen(function* () {
+				const { exit, written, stagedManager, staged } = yield* setUp(withInstall("frozen", false), {
+					managerScript: managerWithInstallScript("12.10.1", recordsInstall),
+					environment: { PATH: "/usr/bin:/bin" },
+				});
+				assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+				const env = written.env ?? "";
+				assert.include(env.split("\n"), `PATH=${stagedManager.binDir}:${binDirOf(staged, "node")}:/usr/bin:/bin`);
+			}),
+		);
+
+		it.live("a failing install fails the install component, with the runtimes and manager and no install", () =>
+			Effect.gen(function* () {
+				const { exit } = yield* setUp(withInstall("frozen", true), {
+					managerScript: managerWithInstallScript("12.10.1", "exit 1"),
+				});
+				const error = stepErrorOf(exit);
+				assert.strictEqual(error.cause.component, "install");
+				assert.include(error.message, "pnpm install --frozen-lockfile --ignore-scripts");
+				assert.include(error.message, "exit code 1");
+				assert.deepStrictEqual(error.report, {
+					runtimes: [{ name: "node", version: "22.11.0" }],
+					packageManager: { name: "pnpm", version: "12.10.1" },
+				});
+				assert.isFalse("install" in error.report);
+			}),
+		);
+
+		it.live("a cache is not supported yet: it fails before the install runs, with what finished in the report", () =>
+			Effect.gen(function* () {
+				const { exit, written } = yield* setUp(withInstall("frozen", true), {
+					managerScript: managerWithInstallScript("12.10.1", recordsInstall),
+					cache: new PlanCache({ write: "deps", read: [] }),
+				});
+				const error = stepErrorOf(exit);
+				assert.strictEqual(error.cause.component, "install");
+				assert.strictEqual(error.message, "this build cannot cache dependencies yet");
+				assert.deepStrictEqual(error.report, {
+					runtimes: [{ name: "node", version: "22.11.0" }],
+					packageManager: { name: "pnpm", version: "12.10.1" },
+				});
+				assert.isFalse("installed" in written, "the install ran before the cache was refused");
+			}),
+		);
+
+		it.live("an install with no package manager (a plan that was not decoded) fails rather than being skipped", () =>
+			Effect.gen(function* () {
+				// The decoder refuses this plan; the invariant is for a caller that did not decode, so the checks are bypassed.
+				const undecoded = new PlanSetup(
+					{ runtimes: [node], install: new SetupInstall({ mode: "frozen", ignoreScripts: true }) },
+					{ disableChecks: true },
+				);
+				const { exit, written } = yield* setUp(undecoded);
+				const error = stepErrorOf(exit);
+				assert.strictEqual(error.cause.component, "install");
+				assert.include(error.message, "package manager");
+				assert.deepStrictEqual(error.report, { runtimes: [{ name: "node", version: "22.11.0" }] });
+				assert.deepStrictEqual(written, {});
+			}),
+		);
+
+		it.live("a plan with no install runs none", () =>
+			Effect.gen(function* () {
+				const bare = new PlanSetup({ runtimes: [node], packageManager: pnpm });
+				const { exit, written } = yield* setUp(bare, {
+					managerScript: managerWithInstallScript("12.10.1", recordsInstall),
+				});
+				assert.isTrue(Exit.isSuccess(exit));
+				if (!Exit.isSuccess(exit)) return;
+				assert.isFalse("install" in exit.value.report);
+				assert.isFalse("installed" in written);
+			}),
+		);
+	});
 });
 
 describe("detectHost", () => {

@@ -66,6 +66,12 @@ export const formatSetUp = (report: NonNullable<RunResult["setup"]>): string => 
 };
 
 /**
+ * The line logged before a command runs: `$ ` and the command as it will run, in an operation and in the
+ * setup phase's install alike.
+ */
+export const formatCommandLine = (command: string): string => `$ ${command}`;
+
+/**
  * The message of the error that fails a run whose operations did not all
  * succeed: the failed ids, in plan order.
  */

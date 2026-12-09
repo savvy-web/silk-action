@@ -98,7 +98,7 @@ A plan that does not decode fails the job. The message names where it failed, as
 
 ## Setup
 
-Status: this build installs a plan's `runtimes` and its `packageManager`. It cannot install dependencies yet, so a plan with an `install` (and so a `cache`) installs its runtimes and its package manager and then fails in the setup phase with "this build cannot install dependencies yet". The package manager's directory and then the runtimes' are put on a command's `PATH`. Setup does not write `GITHUB_PATH`, so a later step of the workflow does not see them: each version check below runs with none of the runner's command files (`GITHUB_OUTPUT`, `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_STATE`, `GITHUB_STEP_SUMMARY`) in its environment, so the binary cannot write to one.
+Status: this build installs a plan's `runtimes`, its `packageManager` and its `install`. A plan with a `cache` is not supported yet: the setup phase fails, after the runtimes and the package manager and before the install runs (see [Cache](#cache)). In this build `pnpm` must be 12 or later: the kit that installs it does not support the layout of earlier versions. The package manager's directory and then the runtimes' are put on a command's `PATH`. Setup does not write `GITHUB_PATH`, so a later step of the workflow does not see them: each version check below runs with none of the runner's command files (`GITHUB_OUTPUT`, `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_STATE`, `GITHUB_STEP_SUMMARY`) in its environment, so the binary cannot write to one.
 
 `setup` says what to set up before the operations run. A part left out of it means "do not set that up". There is no detection and no `auto`: every version comes from the plan and is exact. A range, a partial version, a build suffix, a tag such as `latest` and the word `auto` are all refused.
 
@@ -106,7 +106,7 @@ Status: this build installs a plan's `runtimes` and its `packageManager`. It can
 {
   "setup": {
     "runtimes": [{ "name": "node", "version": "24.11.0" }],
-    "packageManager": { "name": "pnpm", "version": "10.20.0" },
+    "packageManager": { "name": "pnpm", "version": "12.10.1" },
     "install": { "mode": "frozen", "ignoreScripts": true }
   }
 }
@@ -148,7 +148,8 @@ It first reads `RUNNER_ARCH`, with the `RUNNER_OS` it already read, and settles 
 | A downloaded package does not match its integrity (`integrityMismatch`) | `setup: failure` | as above | fails with one of three messages: the downloaded package does not match the integrity the plan gave; a downloaded package does not match the integrity the registry published for it, which the plan did not give (pnpm 12's native binary); or the download could not be verified. Nothing is cached |
 | A `bun` package manager and no `bun` runtime at the same version (the decoder refuses such a plan, so this is an invariant of the action) | `setup: failure` | as above | fails with a message that names the version it needed |
 | The installed package manager does not report the version asked for (the same cases as a runtime's check, with the manager's output shape: one line, an exact version and nothing else) | `setup: failure` | as above | fails with a message that says which |
-| The plan names an `install` (this build cannot install dependencies) | `setup: failure` | `setup` lists every runtime and the package manager, which finished first | fails with "this build cannot install dependencies yet" |
+| The install command exits non-zero, is ended by a signal, or cannot be started (a workspace that is not there) | `setup: failure` | `setup` lists every runtime and the package manager, which finished first, and no `install` | fails with a message that holds the command (for example `pnpm install --frozen-lockfile`) and its exit code, or the signal, never the install's output. In `frozen` mode a missing or out-of-date lockfile is the manager's refusal, and its exit code is the failure |
+| The plan names a `cache` (this build cannot cache dependencies) | `setup: failure` | as above | fails with "this build cannot cache dependencies yet", before the install runs |
 
 A setup failure is the checkout's: the result is published before the job fails, and `run-finished` is sent. A message is fixed text and the names and versions the plan gave. A host failure also carries the runner's own `RUNNER_OS` or `RUNNER_ARCH` text, or the name of the variable it could not read. A message never carries a download body, a URL, an installer's own detail or a command's output. After a successful setup the action publishes an interim result, as after every phase that is not the last.
 
@@ -176,9 +177,30 @@ The package manager is installed after the runtimes, and only when the plan name
 
 `result.setup.packageManager` carries the name, the version and the `integrity` the plan gave, echoed as given: it says what was asked for, not that anything was checked against it. It is written only when the package manager finished.
 
+### Installing the dependencies
+
+The install runs last, and only when the plan names one. The action owns the command: the plan chooses a `mode` and `ignoreScripts`, and the words come from this table.
+
+| Manager | `frozen` | `update` |
+| --- | --- | --- |
+| `npm` | `npm ci` | `npm install` |
+| `pnpm` | `pnpm install --frozen-lockfile` | `pnpm install --no-frozen-lockfile` |
+| `bun` | `bun install --frozen-lockfile` | `bun install` |
+
+`--ignore-scripts` is added when `ignoreScripts` is `true`.
+
+- The command runs in the workspace root as an argument vector, with no shell. The action logs it before it runs, in the `Setup` group, as `$ pnpm install --frozen-lockfile`.
+- The first word is resolved to the package manager the setup phase installed, by absolute path: the manager's own directory for `npm` and `pnpm`, the installed `bun` runtime's directory for `bun`. A `pnpm` that the checked-out repository or the runner puts on `PATH` is never the one that runs.
+- The action does no lockfile check of its own. In `frozen` mode the package manager refuses a missing or out-of-date lockfile, and its exit code is the failure.
+- The install is the repository's own code, trusted as a command is: its lifecycle scripts run unless the plan says `ignoreScripts`. Its output goes to the log unchanged, as a command's does, and nothing is sandboxed. The action reads none of it, and none of it goes to the bot.
+- Its environment is a command's: the action's inputs, state and credentials removed, throwaway runner command files in place of the action's own, and the setup phase's directories in front of `PATH`. That is hygiene, not a boundary. The action adds `NPM_CONFIG_UPDATE_NOTIFIER=false`, `NPM_CONFIG_FUND=false` and `HUSKY=0`.
+- It has no time limit of its own: the plan has no field for one. A cancelled run stops it: its process group is sent `SIGTERM` and, 5 seconds later, `SIGKILL`.
+
+`result.setup.install` carries `mode`, `ignoreScripts` and `cache`. It is written only when the install ran and succeeded, and `cache` is `off` in this build.
+
 ## Cache
 
-Status: this build decodes the section and does not act on it yet.
+Status: this build decodes the section and does not act on it. A plan with a `cache` fails the setup phase with "this build cannot cache dependencies yet", after the runtimes and the package manager are set up and before the install runs, so no pushed build ignores a named section.
 
 `cache` names the namespaces the dependency install's cache is saved under and restored from. It belongs to the install, so it needs `setup.install`.
 
@@ -268,7 +290,7 @@ The same document is the `result` output, the `result` field of the `run-finishe
 | `conclusion` | `success` only when every phase and every operation succeeded; otherwise `failure`. |
 | `phases` | The phases that ran, in order: `plan`, `checkout` (only when the plan has one), `setup` (only when the plan has one) and `operations`. A run that stops early lists only the phases that ran, with the failed one last. Each has a `name`, a `conclusion` (`success` or `failure`) and a `durationMs`. |
 | `checkout` | The `ref` and `sha` the checkout landed on. Absent when the plan has no checkout or the checkout did not happen. |
-| `setup` | Optional. Absent when the plan named no setup, and when the run stopped before the setup phase (a refused runner or a failed checkout). What the setup phase finished, by name and exact version only: `runtimes` (a list of `name` and `version`), `packageManager` (`name`, `version`, and `integrity` when the plan named one) and `install` (`mode`, `ignoreScripts` and `cache`, one of `exact`, `partial`, `miss` or `off`). After a failed setup it holds what finished. Every string in it is a closed set or one of the plan's own patterns, so it cannot carry free text. This build writes `runtimes` (the ones that finished, in plan order) and `packageManager` (when it finished). It does not write `install` yet. |
+| `setup` | Optional. Absent when the plan named no setup, and when the run stopped before the setup phase (a refused runner or a failed checkout). What the setup phase finished, by name and exact version only: `runtimes` (a list of `name` and `version`), `packageManager` (`name`, `version`, and `integrity` when the plan named one) and `install` (`mode`, `ignoreScripts` and `cache`, one of `exact`, `partial`, `miss` or `off`). After a failed setup it holds what finished. Every string in it is a closed set or one of the plan's own patterns, so it cannot carry free text. This build writes `runtimes` (the ones that finished, in plan order), `packageManager` (when it finished) and `install` (when it ran and succeeded, with `cache` always `off`). |
 | `operations` | One entry per operation, in plan order: `id`, `conclusion`, `exitCode` (optional) and `durationMs`. |
 
 An operation's `conclusion` is `success`, `failure`, `timed_out` or `skipped`. `exitCode` is absent when there is none: the operation was skipped, was killed by a signal or on a timeout, or could not start.

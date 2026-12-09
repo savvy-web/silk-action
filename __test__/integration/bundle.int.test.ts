@@ -306,10 +306,31 @@ describe("dist/ run as the runner runs it", () => {
 		// holding the layout the kit reads proves the whole path with no network: `package.json` naming the
 		// bin and one `@pnpm/exe.*` native package (the mark of pnpm 12's layout), and a bin that is not
 		// pnpm's placeholder (a file that begins `#!`). The kit writes the `.bin` shim on a hit.
-		const fakePnpm = (version: string) =>
-			`#!/bin/sh\nif [ "$1" = "--version" ]; then printf '${version}\\n'; else printf 'FAKE-PNPM-RAN\\n'; fi\n`;
+		//
+		// What the fake does for an install is what the tests read back: it records its arguments and a few
+		// variables it should and should not have, in `installed` in its working directory (the workspace), and
+		// answers as `install` says: `ok`, `fail` (exit 1) or `hang` (writes `$FAKE_PID_FILE`, ignores SIGTERM).
+		type InstallBehaviour = "ok" | "fail" | "hang";
 
-		const seededPnpm = (version: string) =>
+		const fakePnpm = (version: string, install: InstallBehaviour) =>
+			[
+				"#!/bin/sh",
+				'case "$1" in',
+				`--version) printf '${version}\\n';;`,
+				"install)",
+				`  printf 'FAKE-PNPM-INSTALL %s\\n' "$*"`,
+				`  printf 'args=%s husky=%s fund=%s notifier=%s inputs=%s runtime=%s oidc=%s\\n' "$*" "$HUSKY" "$NPM_CONFIG_FUND" "$NPM_CONFIG_UPDATE_NOTIFIER" "\${INPUT_PLAN:-unset}" "\${ACTIONS_RUNTIME_TOKEN:-unset}" "\${ACTIONS_ID_TOKEN_REQUEST_URL:-unset}" > installed`,
+				...(install === "fail" ? ["  exit 1"] : []),
+				...(install === "hang"
+					? ["  trap '' TERM", `  printf '%s' "$$" > "$FAKE_PID_FILE"`, "  while :; do sleep 1; done"]
+					: []),
+				"  ;;",
+				"*) printf 'FAKE-PNPM-RAN\\n';;",
+				"esac",
+				"",
+			].join("\n");
+
+		const seededPnpm = (version: string, install: InstallBehaviour = "ok") =>
 			({
 				tool: "pnpm",
 				version: "12.10.1",
@@ -320,7 +341,7 @@ describe("dist/ run as the runner runs it", () => {
 						bin: { pnpm: "bin/pnpm" },
 						optionalDependencies: { "@pnpm/exe.linux-x64": "12.10.1" },
 					}),
-					"bin/pnpm": fakePnpm(version),
+					"bin/pnpm": fakePnpm(version, install),
 				},
 			}) as const;
 
@@ -332,7 +353,7 @@ describe("dist/ run as the runner runs it", () => {
 		it("installs a package manager from the tool cache: the operations run it, first on PATH, in front of the runtime", async () => {
 			const plan = withSetup(pnpmSetup, [
 				{ id: "version", command: "pnpm --version" },
-				{ id: "other", command: "pnpm install" },
+				{ id: "other", command: "pnpm store" },
 				{
 					id: "path",
 					command: 'printf "PATH-HEAD=%s\\n" "$(printf %s "$PATH" | cut -d: -f1)"; command -v pnpm; command -v node',
@@ -377,24 +398,123 @@ describe("dist/ run as the runner runs it", () => {
 			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
 		}, 30_000);
 
-		it("an install is not supported yet: the setup phase fails after the manager, with both in the result", async () => {
-			const plan = withSetup({ ...pnpmSetup, install: { mode: "frozen", ignoreScripts: true } }, [
-				{ id: "one", command: "echo one" },
-			]);
+		const installSetup = { ...pnpmSetup, install: { mode: "frozen", ignoreScripts: true } };
+
+		it("runs the install in the workspace, after the manager and before the operations, which see its work", async () => {
+			const plan = withSetup(installSetup, [{ id: "seen", command: "cat installed" }]);
+			const run = await runBundleAsync({
+				distDir,
+				inputs: runnerInputs({ plan: JSON.stringify(plan) }),
+				toolCache: [...seeded, seededPnpm("12.10.1")],
+				// Credentials the action holds: the install must not get them.
+				runner: {
+					ACTIONS_RUNTIME_TOKEN: "runtime-token-4f2a",
+					ACTIONS_ID_TOKEN_REQUEST_URL: "https://oidc.example.test/x",
+				},
+			});
+			assert.strictEqual(run.main.status, 0, run.main.stdout + run.main.stderr);
+			const result = await resultOf(run, "setup, install");
+			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:success", "operations:success"]);
+			assert.deepStrictEqual(result.setup, {
+				runtimes: [{ name: "node", version: "22.11.0" }],
+				packageManager: { name: "pnpm", version: "12.10.1" },
+				install: { mode: "frozen", ignoreScripts: true, cache: "off" },
+			});
+			const lines = linesOf(run.main.stdout);
+			const command = lines.indexOf("$ pnpm install --frozen-lockfile --ignore-scripts");
+			const ran = lines.indexOf("FAKE-PNPM-INSTALL install --frozen-lockfile --ignore-scripts");
+			const seen = lines.findIndex((line) => line.startsWith("args="));
+			assert.isAtLeast(command, 0, "the command line was not logged");
+			// The install's output is the log's, unchanged, after its command line and before the operation's.
+			assert.isAbove(ran, command);
+			assert.isAbove(seen, ran);
+			assert.include(lines[seen], "args=install --frozen-lockfile --ignore-scripts husky=0 fund=false notifier=false");
+			assert.include(lines[seen], "inputs=unset runtime=unset oidc=unset");
+			assert.include(run.main.stdout, "Set up node 22.11.0, pnpm 12.10.1, install (frozen)");
+			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+		}, 30_000);
+
+		it("a failing install fails the setup phase with the runtimes and manager in the result, and no operation runs", async () => {
+			const plan = withSetup(installSetup, [{ id: "one", command: "echo one" }]);
+			const run = await runBundleAsync({
+				distDir,
+				inputs: runnerInputs({ plan: JSON.stringify(plan) }),
+				toolCache: [...seeded, seededPnpm("12.10.1", "fail")],
+			});
+			assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
+			const result = await resultOf(run, "setup, failing install");
+			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:failure"]);
+			assert.deepStrictEqual(result.setup, {
+				runtimes: [{ name: "node", version: "22.11.0" }],
+				packageManager: { name: "pnpm", version: "12.10.1" },
+			});
+			assert.deepStrictEqual(
+				(result.operations as ReadonlyArray<{ id: string; conclusion: string }>).map(
+					({ id, conclusion }) => `${id}:${conclusion}`,
+				),
+				["one:skipped"],
+			);
+			const output = run.main.stdout + run.main.stderr;
+			assert.include(output, "`pnpm install --frozen-lockfile --ignore-scripts` exited with exit code 1");
+			assert.notInclude(run.main.stdout, "$ echo one");
+			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+		}, 30_000);
+
+		it("a plan with a cache is not supported yet: the setup phase fails before the install runs", async () => {
+			const plan = {
+				...withSetup(installSetup, [{ id: "one", command: "echo one" }]),
+				cache: { write: "deps", read: [] },
+			};
 			const run = await runBundleAsync({
 				distDir,
 				inputs: runnerInputs({ plan: JSON.stringify(plan) }),
 				toolCache: [...seeded, seededPnpm("12.10.1")],
 			});
 			assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
-			const result = await resultOf(run, "setup, install");
+			const result = await resultOf(run, "setup, cache");
 			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:failure"]);
 			assert.deepStrictEqual(result.setup, {
 				runtimes: [{ name: "node", version: "22.11.0" }],
 				packageManager: { name: "pnpm", version: "12.10.1" },
 			});
-			assert.include(run.main.stdout + run.main.stderr, "this build cannot install dependencies yet");
+			const output = run.main.stdout + run.main.stderr;
+			assert.include(output, "this build cannot cache dependencies yet");
+			assert.notInclude(output, "FAKE-PNPM-INSTALL");
+			assert.notInclude(output, "$ pnpm install");
 		}, 30_000);
+
+		it("a cancelled run does not leave its install running, even one that ignores SIGTERM", async () => {
+			const directory = mkdtempSync(join(tmpdir(), "action-cancel-install-"));
+			const pidFile = join(directory, "pid");
+			let pid: number | undefined;
+			try {
+				const plan = withSetup(installSetup, [{ id: "one", command: "echo one" }]);
+				// The harness signals `main` once the install has written its pid, which it does after it ignores SIGTERM.
+				const running = runBundleAsync({
+					distDir,
+					inputs: runnerInputs({ plan: JSON.stringify(plan) }),
+					toolCache: [...seeded, seededPnpm("12.10.1", "hang")],
+					runner: { FAKE_PID_FILE: pidFile },
+					signalMainWhenFile: pidFile,
+				});
+				assert.isTrue(await until(() => readPid(pidFile) !== undefined, 15_000), "the install never wrote its pid");
+				pid = readPid(pidFile);
+				assert.isTrue(Number.isInteger(pid) && (pid ?? 0) > 0, "the pid file holds no pid");
+				// The kit's grace is 5 seconds before SIGKILL.
+				assert.isTrue(
+					await until(() => !alive(pid as number), 15_000),
+					"the install is still running after the action was cancelled",
+				);
+				const run = await running;
+				assert.strictEqual(run.main.status, 130, run.main.stdout + run.main.stderr);
+				const result = await resultOf(run, "cancelled install");
+				assert.deepStrictEqual(phasesOf(result), ["plan:success"]);
+				assert.notInclude(run.main.stdout, "$ echo one");
+			} finally {
+				if (pid !== undefined && alive(pid)) process.kill(pid, "SIGKILL");
+				rmSync(directory, { recursive: true, force: true });
+			}
+		}, 40_000);
 
 		it("an integrity in the registry's form is refused with the plan, before anything is installed", async () => {
 			const plan = withSetup(

@@ -420,6 +420,126 @@ jobs:
             pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
           done
 
+      # The dependency install, on a real runner with the real pnpm 12.10.1. The project is the small
+      # fixture in .github/fixtures/install-pnpm (one dependency, no lifecycle scripts, its own lockfile),
+      # copied under RUNNER_TEMP so the install writes nothing into this checkout. This repository's own
+      # lockfile is not installed here: it cannot install on a runner while the kit is linked.
+      #
+      # Both steps run the bundle directly because `uses:` runs it in the job's workspace, and the project
+      # to install is the copy. `GITHUB_WORKSPACE` is set on the command line: a step-level `env:` cannot
+      # override it. The operation fails unless the dependency resolves from the copy's `node_modules`.
+      - name: Run a plan that installs a project's dependencies
+        id: install
+        env:
+          INPUT_PLAN: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-install-pnpm",
+              "setup": {
+                "runtimes": [{ "name": "node", "version": "26.14.0" }],
+                "packageManager": {
+                  "name": "pnpm",
+                  "version": "12.10.1",
+                  "integrity": "sha512.ba40a37eb1a370d60fea8c4cf1d364c13bcccef518e98ad2bcee954f539d38da37458e58261a3fa55e06523450ea0ffff9f497b135be41f2c15c1642bacace6c"
+                },
+                "install": { "mode": "frozen", "ignoreScripts": true }
+              },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "resolves",
+                  "name": "The dependency resolves from node_modules",
+                  "command": "test \"$(node -p \"require('ms')(60000)\")\" = \"1m\" && case \"$(node -p \"require.resolve('ms')\")\" in \"$PWD\"/node_modules/*) ;; *) echo \"ms does not resolve from node_modules\"; exit 1 ;; esac"
+                }
+              ]
+            }
+        run: |
+          fixture="$RUNNER_TEMP/install-pnpm"
+          rm -rf "$fixture"
+          cp -R .github/fixtures/install-pnpm "$fixture"
+          GITHUB_WORKSPACE="$fixture" node .github/actions/local/dist/main.js
+
+      # The same plan over a project whose package.json the lockfile no longer matches: the frozen install
+      # must refuse it, the setup phase must fail with every operation skipped, and the step passes only
+      # when the log says the install is what failed, so setup failing for any other reason fails it.
+      - name: Run the same plan over a lockfile that is out of date
+        id: install-stale
+        env:
+          INPUT_PLAN: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-install-pnpm-stale",
+              "setup": {
+                "runtimes": [{ "name": "node", "version": "26.14.0" }],
+                "packageManager": {
+                  "name": "pnpm",
+                  "version": "12.10.1",
+                  "integrity": "sha512.ba40a37eb1a370d60fea8c4cf1d364c13bcccef518e98ad2bcee954f539d38da37458e58261a3fa55e06523450ea0ffff9f497b135be41f2c15c1642bacace6c"
+                },
+                "install": { "mode": "frozen", "ignoreScripts": true }
+              },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "resolves",
+                  "name": "The dependency resolves from node_modules",
+                  "command": "test \"$(node -p \"require('ms')(60000)\")\" = \"1m\" && case \"$(node -p \"require.resolve('ms')\")\" in \"$PWD\"/node_modules/*) ;; *) echo \"ms does not resolve from node_modules\"; exit 1 ;; esac"
+                }
+              ]
+            }
+        run: |
+          fixture="$RUNNER_TEMP/install-pnpm-stale"
+          rm -rf "$fixture"
+          cp -R .github/fixtures/install-pnpm "$fixture"
+          jq '.dependencies["is-number"] = "7.0.0"' "$fixture/package.json" > "$fixture/package.json.new"
+          mv "$fixture/package.json.new" "$fixture/package.json"
+          set +e
+          GITHUB_WORKSPACE="$fixture" node .github/actions/local/dist/main.js > "$RUNNER_TEMP/install-stale.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/install-stale.log"
+          test "$status" -ne 0 || { echo "the action succeeded; the frozen install should have refused the lockfile"; exit 1; }
+          grep -F "\`pnpm install --frozen-lockfile --ignore-scripts\` exited with exit code" "$RUNNER_TEMP/install-stale.log"
+
+      - name: Assert the install results
+        env:
+          INSTALL_CONCLUSION: ${{ steps.install.outputs.conclusion }}
+          INSTALL: ${{ steps.install.outputs.result }}
+          STALE_CONCLUSION: ${{ steps.install-stale.outputs.conclusion }}
+          STALE: ${{ steps.install-stale.outputs.result }}
+        run: |
+          test "$INSTALL_CONCLUSION" = "success"
+          echo "$INSTALL" | jq -e '
+            .conclusion == "success"
+            and (.phases | map(.name + ":" + .conclusion)) == ["plan:success", "setup:success", "operations:success"]
+            and (.setup.runtimes | map(.name + " " + .version)) == ["node 26.14.0"]
+            and (.setup.packageManager | .name + " " + .version) == "pnpm 12.10.1"
+            and .setup.install == { "mode": "frozen", "ignoreScripts": true, "cache": "off" }
+            and all(.operations[]; .conclusion == "success")'
+
+          test "$STALE_CONCLUSION" = "failure"
+          echo "$STALE" | jq -e '
+            .conclusion == "failure"
+            and (.phases | map(.name + ":" + .conclusion)) == ["plan:success", "setup:failure"]
+            and (.setup.runtimes | map(.name + " " + .version)) == ["node 26.14.0"]
+            and (.setup.packageManager | .name + " " + .version) == "pnpm 12.10.1"
+            and (.setup | has("install") | not)
+            and all(.operations[]; .conclusion == "skipped")'
+
+      - name: Validate the install result payloads against the committed schema
+        env:
+          INSTALL: ${{ steps.install.outputs.result }}
+          STALE: ${{ steps.install-stale.outputs.result }}
+        run: |
+          for payload in "$INSTALL" "$STALE"; do
+            url="$(echo "$payload" | jq -r '.["$schema"]')"
+            # https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path> -> <path>
+            document="$(echo "$url" | sed -E 's#^https://raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+/##')"
+            test -f "$document" || { echo "::error::\$schema names $url, but $document is not committed"; exit 1; }
+            echo "$payload" > "$RUNNER_TEMP/result.json"
+            pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
+          done
+
   # A manual probe: dispatch with `cancel-probe` on, then cancel the run to see the action stop its command.
   # It is expected to be cancelled, and never runs on push or pull_request.
   cancel-probe:

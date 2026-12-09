@@ -26,7 +26,7 @@
  *
  * The operation ends when `bash` exits. On `timeoutSeconds` expiry the process
  * group is sent `SIGTERM`, then `SIGKILL` if anything in it is still alive
- * {@link KILL_GRACE} later.
+ * `KILL_GRACE` (5 seconds, in `operations/spawn.ts`) later.
  *
  * **Stray background processes.** One still inside the command's process group
  * when `bash` exits is terminated with the group, by the same `SIGTERM` then
@@ -37,12 +37,14 @@
  * @module operations/run
  */
 
-import { Cause, Duration, Effect, FileSystem, Option, Path } from "effect";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import type { FileSystem } from "effect";
+import { Cause, Duration, Effect, Option, Path } from "effect";
+import { ChildProcessSpawner } from "effect/process";
 import type { RunOperation } from "../contract/plan.js";
 import { OperationResult } from "../contract/result.js";
-import type { RunnerFiles } from "./child-env.js";
+import { formatCommandLine } from "../format.js";
 import { buildChildEnv, platformOf } from "./child-env.js";
+import { createRunnerFiles, inheritedCommand } from "./spawn.js";
 
 /** Where and with what one operation runs. */
 export interface OperationContext {
@@ -58,30 +60,11 @@ export interface OperationContext {
 	readonly pathPrepends: ReadonlyArray<string>;
 }
 
-/** How long a group that was sent `SIGTERM` has to exit before it is sent `SIGKILL`. */
-const KILL_GRACE = Duration.seconds(5);
-
 /** How an operation ended, before its duration is known. */
 interface Outcome {
 	readonly conclusion: "success" | "failure" | "timed_out";
 	readonly exitCode?: number;
 }
-
-/** Creates `directory` holding the four runner files, each empty. */
-const createRunnerFiles = (directory: string) =>
-	Effect.gen(function* () {
-		const fs = yield* FileSystem.FileSystem;
-		const path = yield* Path.Path;
-		const files: RunnerFiles = {
-			GITHUB_OUTPUT: path.join(directory, "output"),
-			GITHUB_ENV: path.join(directory, "env"),
-			GITHUB_PATH: path.join(directory, "path"),
-			GITHUB_STATE: path.join(directory, "state"),
-		};
-		yield* fs.makeDirectory(directory, { recursive: true });
-		yield* Effect.forEach(Object.values(files), (file) => fs.writeFileString(file, ""), { discard: true });
-		return files;
-	});
 
 /** Spawns the command and waits for it to exit or time out. Fails only when it cannot start or be observed. */
 const execute = (operation: RunOperation, context: OperationContext) =>
@@ -97,15 +80,11 @@ const execute = (operation: RunOperation, context: OperationContext) =>
 				extra: operation.env ?? {},
 				pathPrepends: context.pathPrepends,
 			});
-			const command = ChildProcess.make("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", operation.command], {
-				...environment,
+			const command = inheritedCommand("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", operation.command], {
+				environment,
 				cwd: path.resolve(context.workspace, operation.cwd ?? "."),
-				stdin: "ignore",
-				stdout: "inherit",
-				stderr: "inherit",
-				forceKillAfter: KILL_GRACE,
 			});
-			yield* Effect.logInfo(`$ ${operation.command}`);
+			yield* Effect.logInfo(formatCommandLine(operation.command));
 			const handle = yield* spawner.spawn(command);
 			const status = yield* operation.timeoutSeconds === undefined
 				? Effect.map(handle.exitStatus, Option.some)

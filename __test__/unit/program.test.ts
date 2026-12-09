@@ -22,7 +22,7 @@ import type { PlanEvent } from "../../src/contract/event.js";
 import { PlanIdentity } from "../../src/contract/identity.js";
 import { Plan, PlanCheckout, RunOperation } from "../../src/contract/plan.js";
 import { RunResult, emptyResult } from "../../src/contract/result.js";
-import { PlanSetup, SetupPackageManager, SetupRuntime } from "../../src/contract/setup.js";
+import { PlanCache, PlanSetup, SetupInstall, SetupPackageManager, SetupRuntime } from "../../src/contract/setup.js";
 import { RunFailedError, makeProgram } from "../../src/program.js";
 import { CheckoutStepError } from "../../src/steps/checkout.js";
 import { UnsupportedRunnerError } from "../../src/steps/operations.js";
@@ -37,7 +37,12 @@ import {
 	reporterRecordingLayer,
 } from "../utils/doubles.js";
 import type { InstallCall } from "../utils/package-manager.js";
-import { managerVersionScript, recordingManagerInstaller, stageManager } from "../utils/package-manager.js";
+import {
+	managerVersionScript,
+	managerWithInstallScript,
+	recordingManagerInstaller,
+	stageManager,
+} from "../utils/package-manager.js";
 import type { ProvisionCall } from "../utils/runtimes.js";
 import { recordingInstaller, stageRuntime, versionScript } from "../utils/runtimes.js";
 
@@ -49,7 +54,12 @@ const op = (id: string, command: string, extra: { readonly timeoutSeconds?: numb
 
 const planOf = (
 	operations: ReadonlyArray<RunOperation>,
-	extra: { readonly checkout?: PlanCheckout; readonly failFast?: boolean; readonly setup?: PlanSetup } = {},
+	extra: {
+		readonly checkout?: PlanCheckout;
+		readonly failFast?: boolean;
+		readonly setup?: PlanSetup;
+		readonly cache?: PlanCache;
+	} = {},
 ): Plan => new Plan({ $schema: PlanIdentity.$id, id: "pln_1", operations, ...extra });
 
 const withCheckout = { checkout: new PlanCheckout({ ref: REF, sha: SHA }) };
@@ -189,7 +199,11 @@ const resultPayload = (recording: ActionOutputsRecording, index = -1) => {
 		readonly conclusion: string;
 		readonly phases: ReadonlyArray<{ readonly name: string; readonly conclusion: string; readonly durationMs: number }>;
 		readonly checkout?: { readonly ref: string; readonly sha: string };
-		readonly setup?: { readonly runtimes: ReadonlyArray<{ readonly name: string; readonly version: string }> };
+		readonly setup?: {
+			readonly runtimes: ReadonlyArray<{ readonly name: string; readonly version: string }>;
+			readonly packageManager?: { readonly name: string; readonly version: string };
+			readonly install?: { readonly mode: string; readonly ignoreScripts: boolean; readonly cache: string };
+		};
 		readonly operations: ReadonlyArray<{ readonly id: string; readonly conclusion: string }>;
 	};
 };
@@ -994,6 +1008,148 @@ describe("program", () => {
 						events.map((event) => event.type),
 						["run-finished"],
 					);
+				}),
+			);
+		});
+
+		describe("with an install", () => {
+			const SETUP_INSTALL = new PlanSetup({
+				runtimes: [new SetupRuntime({ name: "node", version: "22.11.0" })],
+				packageManager: new SetupPackageManager({ name: "pnpm", version: "12.10.1" }),
+				install: new SetupInstall({ mode: "frozen", ignoreScripts: true }),
+			});
+
+			/**
+			 * A run whose setup installs a staged `node` and a staged `pnpm` whose install runs `installBody` in the
+			 * workspace, then one operation that appends to the order file and copies what the install wrote there.
+			 */
+			const runWithInstall = (installBody: (out: string) => string, extra: { readonly cache?: PlanCache } = {}) =>
+				Effect.scoped(
+					Effect.gen(function* () {
+						const fs = yield* FileSystem.FileSystem;
+						const node = yield* stageRuntime("node", versionScript("node", "22.11.0"));
+						const out = yield* fs.makeTempDirectoryScoped({ prefix: "silk-program-out-" });
+						const pnpm = yield* stageManager("pnpm", managerWithInstallScript("12.10.1", installBody(out)));
+						const run = yield* runProgram({
+							plan: planOf(
+								[
+									op(
+										"a",
+										`printf 'operation\\n' >> '${out}/order' && cat marker > '${out}/seen' && pwd -P > '${out}/opcwd'`,
+									),
+								],
+								{
+									setup: SETUP_INSTALL,
+									...extra,
+								},
+							),
+							installer: recordingInstaller([], () => node),
+							managerInstaller: recordingManagerInstaller([], () => pnpm),
+						});
+						const read = (file: string) =>
+							fs.readFileString(`${out}/${file}`).pipe(Effect.orElseSucceed(() => undefined));
+						return {
+							...run,
+							order: yield* read("order"),
+							seen: yield* read("seen"),
+							cwd: yield* read("cwd"),
+							operationCwd: yield* read("opcwd"),
+						};
+					}),
+				).pipe(Effect.provide(NodeServices.layer));
+
+			const installing = (out: string) =>
+				`pwd -P > '${out}/cwd'\nprintf 'install\\n' >> '${out}/order'\nprintf 'from the install' > marker`;
+
+			it.live(
+				"the install runs in the workspace, after setup and before the first operation, which sees its work",
+				() =>
+					Effect.gen(function* () {
+						const { exit, order, seen, cwd, operationCwd, phases, lines } = yield* runWithInstall(installing);
+						assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+						assert.strictEqual(order, "install\noperation\n");
+						assert.strictEqual(seen, "from the install");
+						// The workspace: the directory an operation runs in by default, and the runner's `GITHUB_WORKSPACE`.
+						assert.strictEqual(cwd, operationCwd);
+						assert.match(cwd ?? "", /silk-program-[^/]+\/workspace\n$/u);
+						assert.deepStrictEqual(phases, ["Operations"]);
+						const info = lines.filter((line) => line.level === "Info").map((line) => line.message);
+						const command = info.indexOf("$ pnpm install --frozen-lockfile --ignore-scripts");
+						assert.isAtLeast(command, 0, "the install's command line was not logged");
+						assert.isAbove(info.indexOf("Set up node 22.11.0, pnpm 12.10.1, install (frozen)"), command);
+					}),
+			);
+
+			it.live("the result, the interim result after setup and the event carry the install", () =>
+				Effect.gen(function* () {
+					const { outputs, events } = yield* runWithInstall(installing);
+					const expected: NonNullable<RunResult["setup"]> = {
+						runtimes: [{ name: "node", version: "22.11.0" }],
+						packageManager: { name: "pnpm", version: "12.10.1" },
+						install: { mode: "frozen", ignoreScripts: true, cache: "off" },
+					};
+					assert.deepStrictEqual(resultPayload(outputs).setup, expected);
+					// The baseline, the interim result after plan, then after setup (the interim result never claims success), then the final.
+					assert.deepStrictEqual(resultPayload(outputs, 2).setup, expected);
+					assert.strictEqual(resultPayload(outputs, 2).conclusion, "failure");
+					const finished = events.find((event) => event.type === "run-finished");
+					assert.isTrue(finished?.type === "run-finished");
+					if (finished?.type === "run-finished") {
+						assert.deepStrictEqual(finished.result.setup, expected);
+					}
+				}),
+			);
+
+			it.live(
+				"a failing install fails the setup phase: operations skipped, the manager in the result, no install",
+				() =>
+					Effect.gen(function* () {
+						const { exit, outputs, events, order, seen } = yield* runWithInstall(
+							(out) => `printf 'install\\n' >> '${out}/order'\nexit 1`,
+						);
+						const error = failureOf(exit);
+						assert.instanceOf(error, SetupStepError);
+						if (error instanceof SetupStepError) {
+							assert.strictEqual(error.cause.component, "install");
+							assert.include(error.message, "pnpm install --frozen-lockfile --ignore-scripts");
+							assert.include(error.message, "exit code 1");
+						}
+						assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "setup:failure"]);
+						assert.deepStrictEqual(resultPayload(outputs).setup, {
+							runtimes: [{ name: "node", version: "22.11.0" }],
+							packageManager: { name: "pnpm", version: "12.10.1" },
+						});
+						assert.deepStrictEqual(
+							resultPayload(outputs).operations.map((operation) => `${operation.id}:${operation.conclusion}`),
+							["a:skipped"],
+						);
+						// The install ran, and the operation never did.
+						assert.strictEqual(order, "install\n");
+						assert.isUndefined(seen);
+						assert.deepStrictEqual(
+							events.map((event) => event.type),
+							["run-finished"],
+						);
+					}),
+			);
+
+			it.live("a plan with a cache fails the setup phase before the install runs", () =>
+				Effect.gen(function* () {
+					const { exit, outputs, order } = yield* runWithInstall(installing, {
+						cache: new PlanCache({ write: "deps", read: [] }),
+					});
+					const error = failureOf(exit);
+					assert.instanceOf(error, SetupStepError);
+					if (error instanceof SetupStepError) {
+						assert.strictEqual(error.cause.component, "install");
+						assert.strictEqual(error.message, "this build cannot cache dependencies yet");
+					}
+					assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "setup:failure"]);
+					assert.deepStrictEqual(resultPayload(outputs).setup, {
+						runtimes: [{ name: "node", version: "22.11.0" }],
+						packageManager: { name: "pnpm", version: "12.10.1" },
+					});
+					assert.isUndefined(order, "the install ran before the cache was refused");
 				}),
 			);
 		});

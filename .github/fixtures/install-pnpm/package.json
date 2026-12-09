@@ -1,0 +1,9 @@
+{
+	"name": "silk-install-pnpm-fixture",
+	"version": "0.0.0",
+	"private": true,
+	"description": "A project with one dependency, for the real-runner install check in act-test.yml.",
+	"dependencies": {
+		"ms": "2.1.3"
+	}
+}
