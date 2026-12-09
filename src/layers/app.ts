@@ -25,15 +25,21 @@
  */
 
 import type { ActionServices, Checkout } from "@effected/github-actions";
-import { OidcTokenIssuer, ToolInstaller } from "@effected/github-actions";
+import { OidcTokenIssuer, PackageManagerInstaller, ToolInstaller } from "@effected/github-actions";
 import { Layer } from "effect";
 import { PlanSource } from "../bot/plan-source.js";
 import { Reporter } from "../bot/reporter.js";
 import type { PlanInput } from "../schema/inputs.js";
 import { checkoutLayer } from "./checkout.js";
 
-/** What every plan gets, whatever its source: the checkout and the tool cache. Static, because layers memoize by reference. */
-const sharedLayer = Layer.mergeAll(checkoutLayer, ToolInstaller.layer);
+/**
+ * What every plan gets, whatever its source: the checkout, the tool cache and the package manager installer
+ * that caches through it. Static, because layers memoize by reference.
+ */
+const sharedLayer = Layer.mergeAll(
+	checkoutLayer,
+	PackageManagerInstaller.layer.pipe(Layer.provideMerge(ToolInstaller.layer)),
+);
 
 /**
  * The `main` phase's extra services, built from the decoded plan input.
@@ -43,8 +49,8 @@ const sharedLayer = Layer.mergeAll(checkoutLayer, ToolInstaller.layer);
  * reported, so no `OidcTokenIssuer` is built at all (it would fail on a runner
  * without `id-token: write`, and an inline plan has no bot to talk to). `Remote`
  * puts one `OidcTokenIssuer.layerUnmasked` under the plan source and the reporter,
- * which share it. Both get the kit's `Checkout` and `ToolInstaller` (the setup
- * phase's tool cache). `ToolInstaller.layer` reads `RUNNER_TOOL_CACHE`,
+ * which share it. Both get the kit's `Checkout`, `ToolInstaller` (the setup
+ * phase's tool cache) and `PackageManagerInstaller` (which caches through it). `ToolInstaller.layer` reads `RUNNER_TOOL_CACHE`,
  * `RUNNER_OS`, `RUNNER_ARCH` and `RUNNER_TEMP` when it is built, all optional, so
  * building it is no obstacle to a plan with no `setup`; nothing is downloaded
  * until a runtime asks.
@@ -62,7 +68,7 @@ const sharedLayer = Layer.mergeAll(checkoutLayer, ToolInstaller.layer);
  */
 export const makeAppLayer = (
 	plan: PlanInput,
-): Layer.Layer<PlanSource | Reporter | Checkout | ToolInstaller, never, ActionServices> =>
+): Layer.Layer<PlanSource | Reporter | Checkout | ToolInstaller | PackageManagerInstaller, never, ActionServices> =>
 	plan._tag === "Inline"
 		? Layer.mergeAll(PlanSource.layerInline(plan.json), Reporter.layerNoop, sharedLayer)
 		: Layer.mergeAll(

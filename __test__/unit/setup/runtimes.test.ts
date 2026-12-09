@@ -7,7 +7,7 @@ import { TestClock } from "effect/testing";
 import { SetupRuntime } from "../../../src/contract/setup.js";
 import { SetupError } from "../../../src/setup/error.js";
 import type { Host } from "../../../src/setup/host.js";
-import type { ProbeLimits } from "../../../src/setup/runtimes.js";
+import type { ProbeLimits } from "../../../src/setup/probe.js";
 import { installRuntime } from "../../../src/setup/runtimes.js";
 import type { ProvisionCall } from "../../utils/runtimes.js";
 import {

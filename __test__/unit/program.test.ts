@@ -10,6 +10,8 @@ import {
 	CheckoutAuthError,
 	CheckoutRefNotFoundError,
 	CheckoutResult,
+	PackageManagerInstaller,
+	PackageManagerInstallerError,
 	ToolInstaller,
 	ToolInstallerError,
 } from "@effected/github-actions";
@@ -20,7 +22,7 @@ import type { PlanEvent } from "../../src/contract/event.js";
 import { PlanIdentity } from "../../src/contract/identity.js";
 import { Plan, PlanCheckout, RunOperation } from "../../src/contract/plan.js";
 import { RunResult, emptyResult } from "../../src/contract/result.js";
-import { PlanSetup, SetupRuntime } from "../../src/contract/setup.js";
+import { PlanSetup, SetupPackageManager, SetupRuntime } from "../../src/contract/setup.js";
 import { RunFailedError, makeProgram } from "../../src/program.js";
 import { CheckoutStepError } from "../../src/steps/checkout.js";
 import { UnsupportedRunnerError } from "../../src/steps/operations.js";
@@ -34,6 +36,8 @@ import {
 	planSourceLayer,
 	reporterRecordingLayer,
 } from "../utils/doubles.js";
+import type { InstallCall } from "../utils/package-manager.js";
+import { managerVersionScript, recordingManagerInstaller, stageManager } from "../utils/package-manager.js";
 import type { ProvisionCall } from "../utils/runtimes.js";
 import { recordingInstaller, stageRuntime, versionScript } from "../utils/runtimes.js";
 
@@ -76,6 +80,8 @@ interface Arrangement {
 	readonly checkout?: ReturnType<typeof Checkout.recording>;
 	/** The tool installer; the kit's double, which dies on any call, unless a test stages a runtime. */
 	readonly installer?: Layer.Layer<ToolInstaller>;
+	/** The package manager installer; the kit's double, which dies on any call, unless a test stages a manager. */
+	readonly managerInstaller?: Layer.Layer<PackageManagerInstaller>;
 	/** Called inside the plan source's `resolve`, with the outputs recorded up to that moment. */
 	readonly onResolve?: (outputs: ActionOutputsRecording) => void;
 }
@@ -138,12 +144,13 @@ const runProgram = (arrangement: Arrangement) =>
 					}),
 				).pipe(Layer.provide(inner));
 			const program = makeProgram(
-				(): Layer.Layer<PlanSource | Reporter | Checkout | ToolInstaller> =>
+				(): Layer.Layer<PlanSource | Reporter | Checkout | ToolInstaller | PackageManagerInstaller> =>
 					Layer.mergeAll(
 						observed(planSourceLayer(arrangement.plan)),
 						reported(reporterRecordingLayer(events)),
 						checkout.layer,
 						arrangement.installer ?? ToolInstaller.layerTest(),
+						arrangement.managerInstaller ?? PackageManagerInstaller.layerTest(),
 					),
 			);
 			const exit = yield* Effect.exit(
@@ -225,6 +232,13 @@ const runStaged = (build: (paths: { readonly pathFile: string; readonly versionF
 			return { ...run, staged, calls, path: yield* read(paths.pathFile), version: yield* read(paths.versionFile) };
 		}),
 	).pipe(Effect.provide(NodeServices.layer));
+
+/** The kit's failure for a download that does not match the plan's integrity. */
+const failingManager = new PackageManagerInstallerError({
+	reason: "integrityMismatch",
+	name: "pnpm",
+	version: "12.10.1",
+});
 
 const SETUP_NODE = new PlanSetup({ runtimes: [new SetupRuntime({ name: "node", version: "22.11.0" })] });
 
@@ -866,6 +880,120 @@ describe("program", () => {
 					);
 					assert.strictEqual(path, process.env.PATH ?? "/usr/bin:/bin");
 					assert.isFalse("setup" in resultPayload(outputs));
+				}),
+			);
+		});
+
+		describe("with a package manager", () => {
+			const INTEGRITY = `sha512.${"c".repeat(128)}`;
+			const SETUP_PNPM = (integrity?: string) =>
+				new PlanSetup({
+					runtimes: [new SetupRuntime({ name: "node", version: "22.11.0" })],
+					packageManager: new SetupPackageManager({
+						name: "pnpm",
+						version: "12.10.1",
+						...(integrity === undefined ? {} : { integrity }),
+					}),
+				});
+
+			/** A run whose setup installs a staged `node` and a staged `pnpm` (a script that prints `12.10.1`). */
+			const runWithManager = (integrity?: string) =>
+				Effect.scoped(
+					Effect.gen(function* () {
+						const fs = yield* FileSystem.FileSystem;
+						const node = yield* stageRuntime("node", versionScript("node", "22.11.0"));
+						const pnpm = yield* stageManager("pnpm", managerVersionScript("12.10.1"));
+						const out = yield* fs.makeTempDirectoryScoped({ prefix: "silk-program-out-" });
+						const calls: Array<InstallCall> = [];
+						const run = yield* runProgram({
+							plan: planOf(
+								[
+									op(
+										"a",
+										`printf '%s' "$PATH" > '${out}/path' && pnpm --version > '${out}/pnpm' && node --version > '${out}/node'`,
+									),
+								],
+								{ setup: SETUP_PNPM(integrity) },
+							),
+							installer: recordingInstaller([], () => node),
+							managerInstaller: recordingManagerInstaller(calls, () => pnpm),
+						});
+						const read = (file: string) => fs.readFileString(file).pipe(Effect.orElseSucceed(() => undefined));
+						return {
+							...run,
+							node,
+							pnpm,
+							calls,
+							path: yield* read(`${out}/path`),
+							pnpmVersion: yield* read(`${out}/pnpm`),
+							nodeVersion: yield* read(`${out}/node`),
+						};
+					}),
+				).pipe(Effect.provide(NodeServices.layer));
+
+			it.live("the operations get the manager's directory first on PATH, then the runtime's, and both run", () =>
+				Effect.gen(function* () {
+					const { exit, node, pnpm, path, pnpmVersion, nodeVersion, lines } = yield* runWithManager();
+					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+					assert.deepStrictEqual(path?.split(":").slice(0, 2), [pnpm.binDir, node.binDir]);
+					assert.strictEqual(pnpmVersion, "12.10.1\n");
+					assert.strictEqual(nodeVersion, "v22.11.0\n");
+					assert.isTrue(
+						lines.some((line) => line.level === "Info" && line.message === "Set up node 22.11.0, pnpm 12.10.1"),
+					);
+				}),
+			);
+
+			it.live(
+				"the result, the interim result after setup and the event carry the manager, with the integrity when given",
+				() =>
+					Effect.gen(function* () {
+						for (const integrity of [undefined, INTEGRITY]) {
+							const { outputs, events, calls } = yield* runWithManager(integrity);
+							const expected: NonNullable<RunResult["setup"]> = {
+								runtimes: [{ name: "node", version: "22.11.0" }],
+								packageManager: { name: "pnpm", version: "12.10.1", ...(integrity === undefined ? {} : { integrity }) },
+							};
+							assert.deepStrictEqual(resultPayload(outputs).setup, expected);
+							// The baseline, the interim result after plan, then after setup, then the final.
+							assert.deepStrictEqual(resultPayload(outputs, 2).setup, expected);
+							const finished = events.find((event) => event.type === "run-finished");
+							assert.isTrue(finished?.type === "run-finished");
+							if (finished?.type === "run-finished") {
+								assert.deepStrictEqual(finished.result.setup, expected);
+							}
+							assert.deepStrictEqual(
+								calls.map((call) => call.pin),
+								[integrity === undefined ? "pnpm@12.10.1" : `pnpm@12.10.1+${integrity}`],
+							);
+						}
+					}),
+			);
+
+			it.live("a manager the kit cannot install fails the setup phase with the runtimes in the result", () =>
+				Effect.gen(function* () {
+					const { exit, outputs, events } = yield* Effect.scoped(
+						Effect.gen(function* () {
+							const staged = yield* stageRuntime("node", versionScript("node", "22.11.0"));
+							return yield* runProgram({
+								plan: planOf([op("a", "true")], { setup: SETUP_PNPM() }),
+								installer: recordingInstaller([], () => staged),
+								managerInstaller: recordingManagerInstaller([], () => failingManager),
+							});
+						}),
+					).pipe(Effect.provide(NodeServices.layer));
+					const error = failureOf(exit);
+					assert.instanceOf(error, SetupStepError);
+					if (error instanceof SetupStepError) {
+						assert.strictEqual(error.cause.component, "packageManager");
+						assert.include(error.message, "integrityMismatch");
+					}
+					assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "setup:failure"]);
+					assert.deepStrictEqual(resultPayload(outputs).setup, { runtimes: [{ name: "node", version: "22.11.0" }] });
+					assert.deepStrictEqual(
+						events.map((event) => event.type),
+						["run-finished"],
+					);
 				}),
 			);
 		});

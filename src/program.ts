@@ -22,6 +22,7 @@ import type {
 	ActionServices,
 	ActionStateError,
 	Checkout,
+	PackageManagerInstaller,
 	ToolInstaller,
 } from "@effected/github-actions";
 import { ActionEnvironment, ActionLogger, ActionState } from "@effected/github-actions";
@@ -134,7 +135,7 @@ const runPhases = (
 	| SetupStepError
 	| UnsupportedRunnerError
 	| RunFailedError,
-	RuntimeServices | PlanSource | Reporter | Checkout | ToolInstaller
+	RuntimeServices | PlanSource | Reporter | Checkout | ToolInstaller | PackageManagerInstaller
 > =>
 	Effect.gen(function* () {
 		const logger = yield* ActionLogger;
@@ -332,7 +333,9 @@ const runPhases = (
  * to `Debug` under `RUNNER_DEBUG=1`.
  */
 export const makeProgram = <R>(
-	layerFor: (plan: PlanInput) => Layer.Layer<PlanSource | Reporter | Checkout | ToolInstaller, never, R>,
+	layerFor: (
+		plan: PlanInput,
+	) => Layer.Layer<PlanSource | Reporter | Checkout | ToolInstaller | PackageManagerInstaller, never, R>,
 ): Effect.Effect<void, ProgramError, RuntimeServices | R> =>
 	Effect.gen(function* () {
 		yield* emitOutputs(emptyResult);

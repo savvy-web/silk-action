@@ -3,7 +3,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, describe, it } from "@effect/vitest";
 import type { Git } from "@effected/git";
 import type { ActionServices, Checkout, ToolInstaller } from "@effected/github-actions";
-import { ActionEnvironment, ActionInput, ActionLogger } from "@effected/github-actions";
+import { ActionEnvironment, ActionInput, ActionLogger, PackageManagerInstaller } from "@effected/github-actions";
 import type { Effect } from "effect";
 import { Cause, Exit, FileSystem, Effect as Fx, Layer, Option } from "effect";
 import type { HttpClient } from "effect/http";
@@ -80,14 +80,14 @@ const _programNeedsNothingBeyondActionRun: [UnsatisfiedProgramRequirements] exte
 type MutuallyAssignable<A, B> = [A] extends [B] ? ([B] extends [A] ? true : A) : B;
 
 /**
- * The layer provides exactly the four services the program resolves, and
+ * The layer provides exactly the five services the program resolves, and
  * cannot fail to build: every layer it composes has `never` in its error
  * channel (`OidcTokenIssuer.layerUnmasked` fails at use, not at construction), so a
  * layer-build failure is not a state the program has to handle.
  */
-const _layerProvidesTheFourServices: MutuallyAssignable<
+const _layerProvidesTheFiveServices: MutuallyAssignable<
 	ProvidesOfLayer<ReturnType<typeof makeAppLayer>>,
-	PlanSource | Reporter | Checkout | ToolInstaller
+	PlanSource | Reporter | Checkout | ToolInstaller | PackageManagerInstaller
 > = true;
 
 const _layerCannotFailToBuild: [ErrorOfLayer<ReturnType<typeof makeAppLayer>>] extends [never] ? true : never = true;
@@ -113,9 +113,35 @@ const _installerLayerNeedsNothingBeyondActionRun: [UnsatisfiedInstallerRequireme
 	? true
 	: UnsatisfiedInstallerRequirements = true;
 
-const _programDemandsTheInstaller = (withoutInstaller: Layer.Layer<PlanSource | Reporter | Checkout>) =>
+const _programDemandsTheInstaller = (
+	withoutInstaller: Layer.Layer<PlanSource | Reporter | Checkout | PackageManagerInstaller>,
+) =>
 	// @ts-expect-error `makeProgram` needs a layer function that provides `ToolInstaller`
 	makeProgram(() => withoutInstaller);
+
+/**
+ * `PackageManagerInstaller` is proven the same way. Layer side: the kit's live installer needs
+ * `ToolInstaller` and the rest of `ActionServices` and nothing else, and the app layer supplies the
+ * `ToolInstaller` it caches through, so what is left of its requirements is `ActionServices`
+ * (`_layerNeedsNothingBeyondActionRun`). Program side: the setup step resolves it inside a step body,
+ * so `makeProgram` must refuse a layer function that does not provide it.
+ */
+type UnsatisfiedManagerInstallerRequirements = Exclude<
+	RequirementsOfLayer<typeof PackageManagerInstaller.layer>,
+	ActionServices | ToolInstaller
+>;
+
+const _managerInstallerLayerNeedsOnlyTheToolInstallerBeyondActionRun: [
+	UnsatisfiedManagerInstallerRequirements,
+] extends [never]
+	? true
+	: UnsatisfiedManagerInstallerRequirements = true;
+
+const _programDemandsTheManagerInstaller = (
+	withoutManagerInstaller: Layer.Layer<PlanSource | Reporter | Checkout | ToolInstaller>,
+) =>
+	// @ts-expect-error `makeProgram` needs a layer function that provides `PackageManagerInstaller`
+	makeProgram(() => withoutManagerInstaller);
 
 /**
  * `checkoutLayer` is `Checkout.layer` over `Git.layer`, so its requirements are
@@ -154,9 +180,9 @@ describe("checkoutLayer", () => {
 });
 
 describe("makeAppLayer", () => {
-	it("requires nothing beyond ActionServices, provides the four services and cannot fail to build", () => {
+	it("requires nothing beyond ActionServices, provides the five services and cannot fail to build", () => {
 		assert.isTrue(_layerNeedsNothingBeyondActionRun);
-		assert.isTrue(_layerProvidesTheFourServices);
+		assert.isTrue(_layerProvidesTheFiveServices);
 		assert.isTrue(_layerCannotFailToBuild);
 		assert.isDefined(makeAppLayer({ _tag: "Inline", json: "{}" }));
 	});
@@ -166,6 +192,14 @@ describe("ToolInstaller", () => {
 	it("needs nothing beyond ActionServices, and the program demands it from its layer function", () => {
 		assert.isTrue(_installerLayerNeedsNothingBeyondActionRun);
 		assert.isDefined(_programDemandsTheInstaller);
+	});
+});
+
+describe("PackageManagerInstaller", () => {
+	it("needs only the ToolInstaller beyond ActionServices, and the program demands it from its layer function", () => {
+		assert.isTrue(_managerInstallerLayerNeedsOnlyTheToolInstallerBeyondActionRun);
+		assert.isDefined(_programDemandsTheManagerInstaller);
+		assert.isDefined(PackageManagerInstaller.layer);
 	});
 });
 

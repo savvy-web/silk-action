@@ -302,24 +302,118 @@ describe("dist/ run as the runner runs it", () => {
 			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
 		}, 30_000);
 
-		it("a package manager installs the runtimes, then fails the setup phase with them in the result", async () => {
+		// A package manager the kit finds in the tool cache is used as it is (nothing is downloaded), so a seed
+		// holding the layout the kit reads proves the whole path with no network: `package.json` naming the
+		// bin and one `@pnpm/exe.*` native package (the mark of pnpm 12's layout), and a bin that is not
+		// pnpm's placeholder (a file that begins `#!`). The kit writes the `.bin` shim on a hit.
+		const fakePnpm = (version: string) =>
+			`#!/bin/sh\nif [ "$1" = "--version" ]; then printf '${version}\\n'; else printf 'FAKE-PNPM-RAN\\n'; fi\n`;
+
+		const seededPnpm = (version: string) =>
+			({
+				tool: "pnpm",
+				version: "12.10.1",
+				files: {
+					"package.json": JSON.stringify({
+						name: "pnpm",
+						version: "12.10.1",
+						bin: { pnpm: "bin/pnpm" },
+						optionalDependencies: { "@pnpm/exe.linux-x64": "12.10.1" },
+					}),
+					"bin/pnpm": fakePnpm(version),
+				},
+			}) as const;
+
+		const pnpmSetup = {
+			runtimes: [{ name: "node", version: "22.11.0" }],
+			packageManager: { name: "pnpm", version: "12.10.1" },
+		};
+
+		it("installs a package manager from the tool cache: the operations run it, first on PATH, in front of the runtime", async () => {
+			const plan = withSetup(pnpmSetup, [
+				{ id: "version", command: "pnpm --version" },
+				{ id: "other", command: "pnpm install" },
+				{
+					id: "path",
+					command: 'printf "PATH-HEAD=%s\\n" "$(printf %s "$PATH" | cut -d: -f1)"; command -v pnpm; command -v node',
+				},
+			]);
+			const run = await runBundleAsync({
+				distDir,
+				inputs: runnerInputs({ plan: JSON.stringify(plan) }),
+				toolCache: [...seeded, seededPnpm("12.10.1")],
+			});
+			assert.strictEqual(run.main.status, 0, run.main.stdout + run.main.stderr);
+			const result = await resultOf(run, "setup, package manager from the cache");
+			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:success", "operations:success"]);
+			assert.deepStrictEqual(result.setup, {
+				runtimes: [{ name: "node", version: "22.11.0" }],
+				packageManager: { name: "pnpm", version: "12.10.1" },
+			});
+			// The seeded manager ran, not a downloaded one, and its directory is the head of PATH.
+			const lines = linesOf(run.main.stdout);
+			assert.include(lines, "12.10.1");
+			assert.include(lines, "FAKE-PNPM-RAN");
+			const head = lines.find((line) => line.startsWith("PATH-HEAD="))?.slice("PATH-HEAD=".length) ?? "";
+			assert.match(head, /[\\/]pnpm[\\/]12\.10\.1[\\/][^\\/]+[\\/]\.bin$/u);
+			assert.include(lines, `${head}/pnpm`);
+			assert.include(run.main.stdout, "Set up node 22.11.0, pnpm 12.10.1");
+			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+		}, 30_000);
+
+		it("a package manager that reports another version fails the setup phase with the runtimes in the result", async () => {
+			const plan = withSetup(pnpmSetup, [{ id: "one", command: "echo one" }]);
+			const run = await runBundleAsync({
+				distDir,
+				inputs: runnerInputs({ plan: JSON.stringify(plan) }),
+				toolCache: [...seeded, seededPnpm("12.10.0")],
+			});
+			assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
+			const result = await resultOf(run, "setup, package manager reports another version");
+			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:failure"]);
+			assert.deepStrictEqual(result.setup, { runtimes: [{ name: "node", version: "22.11.0" }] });
+			assert.include(run.main.stdout + run.main.stderr, "12.10.0");
+			assert.notInclude(run.main.stdout, "$ echo one");
+			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+		}, 30_000);
+
+		it("an install is not supported yet: the setup phase fails after the manager, with both in the result", async () => {
+			const plan = withSetup({ ...pnpmSetup, install: { mode: "frozen", ignoreScripts: true } }, [
+				{ id: "one", command: "echo one" },
+			]);
+			const run = await runBundleAsync({
+				distDir,
+				inputs: runnerInputs({ plan: JSON.stringify(plan) }),
+				toolCache: [...seeded, seededPnpm("12.10.1")],
+			});
+			assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
+			const result = await resultOf(run, "setup, install");
+			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:failure"]);
+			assert.deepStrictEqual(result.setup, {
+				runtimes: [{ name: "node", version: "22.11.0" }],
+				packageManager: { name: "pnpm", version: "12.10.1" },
+			});
+			assert.include(run.main.stdout + run.main.stderr, "this build cannot install dependencies yet");
+		}, 30_000);
+
+		it("an integrity in the registry's form is refused with the plan, before anything is installed", async () => {
 			const plan = withSetup(
 				{
-					runtimes: [{ name: "node", version: "22.11.0" }],
-					packageManager: { name: "npm", version: "11.0.0" },
+					...pnpmSetup,
+					packageManager: { name: "pnpm", version: "12.10.1", integrity: `sha512-${"A".repeat(86)}==` },
 				},
 				[{ id: "one", command: "echo one" }],
 			);
 			const run = await runBundleAsync({
 				distDir,
 				inputs: runnerInputs({ plan: JSON.stringify(plan) }),
-				toolCache: seeded,
+				toolCache: [...seeded, seededPnpm("12.10.1")],
 			});
 			assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
-			const result = await resultOf(run, "setup, package manager");
-			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:failure"]);
-			assert.deepStrictEqual(result.setup, { runtimes: [{ name: "node", version: "22.11.0" }] });
-			assert.include(run.main.stdout + run.main.stderr, "this build cannot install a package manager yet");
+			const result = await resultOf(run, "setup, integrity in the wrong form");
+			assert.deepStrictEqual(phasesOf(result), ["plan:failure"]);
+			assert.notInclude(run.main.stdout, "Set up");
+			assert.notInclude(run.main.stdout, "$ echo one");
 		}, 30_000);
 	});
 
@@ -1032,6 +1126,20 @@ describe("dist/ carries no heavy engine", () => {
 			assert.notInclude(post?.source, needle, `${needle} reached dist/post.js`);
 		});
 	}
+
+	// `@effected/npm` resolves to two versions in this tree (0.38.0 and 0.38.1, an upstream issue a release
+	// fixes), and only one of them may reach the bundle. `InvalidPackageManagerPinError` is the class tag of
+	// the package's pin parser: it survives minification as one string per copy, and the control is that the
+	// installed source of each copy holds it, so a second copy in `main.js` would make the count two.
+	it("carries one copy of @effected/npm: its pin parser's tag appears once in main.js and never in post.js", () => {
+		const needle = "InvalidPackageManagerPinError";
+		const [main, post] = bundles;
+		const count = (text: string | undefined) => (text ?? "").split(needle).length - 1;
+		assert.strictEqual(count(main?.source), 1, "the needle is absent (no pin parser) or present twice (two copies)");
+		assert.strictEqual(count(post?.source), 0, `${needle} reached dist/post.js`);
+		const installed = readFileSync(`${repoRoot}node_modules/@effected/npm/PackageManagerPin.js`, "utf8");
+		assert.include(installed, needle, "the installed package no longer spells the needle, so its count proves nothing");
+	});
 
 	// `YamlDiagnostic` is the engine's own diagnostic class tag: it survives
 	// minification as a string and no other package this action bundles spells it.

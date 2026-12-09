@@ -227,6 +227,105 @@ jobs:
           echo "$RUNTIMES" > "$RUNNER_TEMP/result.json"
           pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
 
+      # The package manager, the kit's registry path: the tarball for pnpm and the native binary it
+      # overlays, then a check that the installed pnpm reports the planned version. The wrong-integrity
+      # plan runs FIRST on purpose: the kit answers a tool-cache hit without verifying it again, so once
+      # the next plan has put pnpm 12.10.1 in the cache this one would pass on the cache's word, and the
+      # refusal it exists to show would never be reached. Nothing is cached when the integrity does not
+      # match. 128 zeros after `sha512.` is the right form (so the plan decodes) and the wrong digest.
+      - name: Run a plan whose package manager integrity does not match
+        id: pnpm-bad
+        continue-on-error: true
+        uses: ./.github/actions/local
+        with:
+          plan: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-pnpm-bad-integrity",
+              "setup": {
+                "runtimes": [{ "name": "node", "version": "26.14.0" }],
+                "packageManager": {
+                  "name": "pnpm",
+                  "version": "12.10.1",
+                  "integrity": "sha512.00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                }
+              },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "never-runs",
+                  "name": "Skipped: setup failed",
+                  "command": "true"
+                }
+              ]
+            }
+
+      # No integrity: the version alone pins the download (the kit logs a warning). The command fails
+      # unless `pnpm` is the one installed into the tool cache and prints exactly the planned version, so
+      # a pnpm already on the runner's PATH cannot pass.
+      - name: Run a plan that sets up node and pnpm
+        id: pnpm
+        uses: ./.github/actions/local
+        with:
+          plan: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-pnpm",
+              "setup": {
+                "runtimes": [{ "name": "node", "version": "26.14.0" }],
+                "packageManager": { "name": "pnpm", "version": "12.10.1" }
+              },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "pnpm",
+                  "name": "pnpm is the planned version, from the tool cache",
+                  "command": "test \"$(pnpm --version)\" = \"12.10.1\" && case \"$(command -v pnpm)\" in \"$RUNNER_TOOL_CACHE\"/*) ;; *) echo \"pnpm is not from the tool cache: $(command -v pnpm)\"; exit 1 ;; esac"
+                }
+              ]
+            }
+
+      - name: Assert the package manager results
+        env:
+          PNPM_CONCLUSION: ${{ steps.pnpm.outputs.conclusion }}
+          PNPM: ${{ steps.pnpm.outputs.result }}
+          BAD_OUTCOME: ${{ steps.pnpm-bad.outcome }}
+          BAD_CONCLUSION: ${{ steps.pnpm-bad.outputs.conclusion }}
+          BAD: ${{ steps.pnpm-bad.outputs.result }}
+        run: |
+          test "$PNPM_CONCLUSION" = "success"
+          echo "$PNPM" | jq -e '
+            .conclusion == "success"
+            and (.phases | map(.name + ":" + .conclusion)) == ["plan:success", "setup:success", "operations:success"]
+            and .setup.packageManager == { "name": "pnpm", "version": "12.10.1" }
+            and (.setup.runtimes | map(.name + " " + .version)) == ["node 26.14.0"]
+            and all(.operations[]; .conclusion == "success")'
+
+          # continue-on-error hides the failure from the job, not from the step: the setup phase failed,
+          # the runtime finished before it, and no operation ran.
+          test "$BAD_OUTCOME" = "failure"
+          test "$BAD_CONCLUSION" = "failure"
+          echo "$BAD" | jq -e '
+            .conclusion == "failure"
+            and (.phases | map(.name + ":" + .conclusion)) == ["plan:success", "setup:failure"]
+            and (.setup.runtimes | map(.name + " " + .version)) == ["node 26.14.0"]
+            and (.setup | has("packageManager") | not)
+            and all(.operations[]; .conclusion == "skipped")'
+
+      - name: Validate the package manager result payloads against the committed schema
+        env:
+          PNPM: ${{ steps.pnpm.outputs.result }}
+          BAD: ${{ steps.pnpm-bad.outputs.result }}
+        run: |
+          for payload in "$PNPM" "$BAD"; do
+            url="$(echo "$payload" | jq -r '.["$schema"]')"
+            # https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path> -> <path>
+            document="$(echo "$url" | sed -E 's#^https://raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+/##')"
+            test -f "$document" || { echo "::error::\$schema names $url, but $document is not committed"; exit 1; }
+            echo "$payload" > "$RUNNER_TEMP/result.json"
+            pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
+          done
+
   # A manual probe: dispatch with `cancel-probe` on, then cancel the run to see the action stop its command.
   # It is expected to be cancelled, and never runs on push or pull_request.
   cancel-probe:

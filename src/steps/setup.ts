@@ -14,10 +14,12 @@
  * The runtimes component installs each runtime in plan order through
  * `installRuntime` (`setup/runtimes.ts`): the tool cache first, a download on a
  * miss, and a check that the binary reports the version asked for. The package
- * manager is the one placeholder left ({@link runSetup}): a plan that names one
- * installs its runtimes and then fails the phase. A plan that names an install
- * always names a package manager (the contract refuses one without), so that
- * one failure covers the install too.
+ * manager follows through `installPackageManager` (`setup/package-manager.ts`),
+ * with the runtimes' directories on the `PATH` of its version check. The install
+ * is the one placeholder left ({@link runSetup}): a plan that names one gets
+ * its runtimes and package manager and then fails the phase. A plan that names
+ * a cache always names an install (the contract refuses one without), so that
+ * one failure covers the cache too.
  *
  * A failure message is fixed text and the names and versions the plan gave; a
  * host failure also carries the runner's own `RUNNER_OS` or `RUNNER_ARCH` text,
@@ -27,15 +29,17 @@
  * @module steps/setup
  */
 
-import type { ToolInstaller } from "@effected/github-actions";
+import type { PackageManagerInstaller, ToolInstaller } from "@effected/github-actions";
 import { ActionEnvironment } from "@effected/github-actions";
-import { Data, Effect, Result } from "effect";
+import { Data, Effect, Option, Result } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 import type { RunResult } from "../contract/result.js";
 import type { PlanSetup } from "../contract/setup.js";
 import { SetupError } from "../setup/error.js";
 import type { Host } from "../setup/host.js";
 import { hostOf } from "../setup/host.js";
+import type { InstalledPackageManager } from "../setup/package-manager.js";
+import { installPackageManager } from "../setup/package-manager.js";
 import type { InstalledRuntime } from "../setup/runtimes.js";
 import { installRuntime } from "../setup/runtimes.js";
 
@@ -117,9 +121,21 @@ export const pathPrependsOf = (directories: {
 	...directories.runtimes,
 ];
 
-/** The report of the runtimes that finished. */
-const reportOf = (installed: ReadonlyArray<InstalledRuntime>): SetupReport => ({
+/** The report of what finished: the runtimes, and the package manager when it did (with the integrity the plan gave). */
+const reportOf = (
+	installed: ReadonlyArray<InstalledRuntime>,
+	packageManager?: { readonly installed: InstalledPackageManager; readonly integrity: string | undefined },
+): SetupReport => ({
 	runtimes: installed.map(({ name, version }) => ({ name, version })),
+	...(packageManager === undefined
+		? {}
+		: {
+				packageManager: {
+					name: packageManager.installed.name,
+					version: packageManager.installed.version,
+					...(packageManager.integrity === undefined ? {} : { integrity: packageManager.integrity }),
+				},
+			}),
 });
 
 /**
@@ -130,39 +146,53 @@ const reportOf = (installed: ReadonlyArray<InstalledRuntime>): SetupReport => ({
  * A component that fails ends the phase with a {@link SetupStepError} whose
  * `report` is what finished before it. The runtimes install one at a time, in
  * plan order, each probed with `context.environment` (the action's, with its
- * inputs, state and credentials removed).
+ * inputs, state and credentials removed). The package manager follows, and its
+ * directory (none for `bun`, which is the runtime) goes first on `PATH`.
  *
- * PLACEHOLDER: a plan that names a package manager is not supported by this
- * build yet. Its runtimes are installed first, then the phase fails with
- * `component: "packageManager"` and a report that lists them. The task that
- * adds the package manager replaces this one failure.
+ * PLACEHOLDER: a plan that names an install is not supported by this build yet.
+ * Its runtimes and package manager are installed first, then the phase fails
+ * with `component: "install"` and a report that lists them. The task that adds
+ * the install replaces this one failure.
  */
 export const runSetup = (
 	setup: PlanSetup,
 	context: SetupContext,
-): Effect.Effect<SetupOutcome, SetupStepError, ToolInstaller | ChildProcessSpawner.ChildProcessSpawner> =>
+): Effect.Effect<
+	SetupOutcome,
+	SetupStepError,
+	ToolInstaller | PackageManagerInstaller | ChildProcessSpawner.ChildProcessSpawner
+> =>
 	Effect.gen(function* () {
 		const installed: Array<InstalledRuntime> = [];
+		// The report is read when the error is made, so it holds what finished by then.
+		const stopped = (cause: SetupError) => new SetupStepError({ cause, report: reportOf(installed) });
 		for (const runtime of setup.runtimes ?? []) {
-			installed.push(
-				yield* installRuntime(runtime, context.host, context.environment).pipe(
-					Effect.mapError((cause) => new SetupStepError({ cause, report: reportOf(installed) })),
-				),
-			);
+			installed.push(yield* installRuntime(runtime, context.host, context.environment).pipe(Effect.mapError(stopped)));
 		}
-		if (setup.packageManager !== undefined) {
+		const wanted = setup.packageManager;
+		const manager =
+			wanted === undefined
+				? undefined
+				: {
+						installed: yield* installPackageManager(wanted, installed, context.host, context.environment).pipe(
+							Effect.mapError(stopped),
+						),
+						integrity: wanted.integrity,
+					};
+		if (setup.install !== undefined) {
 			return yield* Effect.fail(
 				new SetupStepError({
-					cause: new SetupError({
-						component: "packageManager",
-						message: "this build cannot install a package manager yet",
-					}),
-					report: reportOf(installed),
+					cause: new SetupError({ component: "install", message: "this build cannot install dependencies yet" }),
+					report: reportOf(installed, manager),
 				}),
 			);
 		}
+		const packageManagerDirectory = manager === undefined ? undefined : Option.getOrUndefined(manager.installed.binDir);
 		return {
-			report: reportOf(installed),
-			pathPrepends: pathPrependsOf({ runtimes: installed.map(({ binDir }) => binDir) }),
+			report: reportOf(installed, manager),
+			pathPrepends: pathPrependsOf({
+				...(packageManagerDirectory === undefined ? {} : { packageManager: packageManagerDirectory }),
+				runtimes: installed.map(({ binDir }) => binDir),
+			}),
 		};
 	});
