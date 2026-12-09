@@ -6,6 +6,7 @@ import type { ActionServices, Checkout } from "@effected/github-actions";
 import { ActionEnvironment, ActionInput, ActionLogger } from "@effected/github-actions";
 import type { Effect } from "effect";
 import { Cause, Exit, FileSystem, Effect as Fx, Layer, Option } from "effect";
+import type { HttpClient } from "effect/http";
 import type { PlanSource } from "../../../src/bot/plan-source.js";
 import { PlanSourceError } from "../../../src/bot/plan-source.js";
 import type { Reporter } from "../../../src/bot/reporter.js";
@@ -106,9 +107,24 @@ const _checkoutLayerRequiresCheckoutLayerMinusGit: MutuallyAssignable<
 	ExpectedCheckoutRequirements
 > = true;
 
+/**
+ * The kit's `Checkout` is git-only since round 3: it needs no `HttpClient`.
+ * The two-way assertion above cannot see that on its own (it follows whatever
+ * the kit requires), and an `HttpClient` that came back would be the first
+ * sign of the REST client, and octokit with it, returning to the bundle. The
+ * layer's requirements must not name it.
+ */
+const _checkoutLayerNeedsNoHttpClient: [Extract<CheckoutLayerRequirements, HttpClient.HttpClient>] extends [never]
+	? true
+	: never = true;
+
 describe("checkoutLayer", () => {
 	it("requires Checkout.layer's requirements without Git", () => {
 		assert.isTrue(_checkoutLayerRequiresCheckoutLayerMinusGit);
+	});
+
+	it("needs no HttpClient", () => {
+		assert.isTrue(_checkoutLayerNeedsNoHttpClient);
 	});
 });
 

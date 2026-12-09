@@ -22,7 +22,7 @@
  * @module steps/checkout
  */
 
-import type { CheckoutOptions } from "@effected/github-actions";
+import type { CheckoutFailure, CheckoutFailureKind, CheckoutOptions } from "@effected/github-actions";
 import { Checkout, CheckoutAuth, CheckoutRef } from "@effected/github-actions";
 import type { Redacted } from "effect";
 import { Data, Effect, Option } from "effect";
@@ -33,7 +33,7 @@ import { DEFAULT_CHECKOUT_DEPTH } from "../contract/plan.js";
  * Raised when the checkout cannot land on the plan's commit.
  */
 export class CheckoutStepError extends Data.TaggedError("CheckoutStepError")<{
-	readonly reason: "no-token" | "ref-not-found" | "commit-mismatch" | "auth" | "git";
+	readonly reason: "no-token" | "ref-not-found" | "commit-mismatch" | "auth" | "options" | "runner" | "git";
 	readonly message: string;
 }> {}
 
@@ -55,40 +55,43 @@ export const toCheckoutOptions = (spec: PlanCheckout, token: Redacted.Redacted<s
 	};
 };
 
-const tagOf = (error: unknown): string | undefined =>
-	typeof error === "object" && error !== null && "_tag" in error && typeof error._tag === "string"
-		? error._tag
-		: undefined;
-
-const reasonOf = (tag: string | undefined): CheckoutStepError["reason"] => {
-	switch (tag) {
-		case "CheckoutRefNotFoundError":
-			return "ref-not-found";
-		case "CheckoutCommitMismatchError":
-			return "commit-mismatch";
-		case "CheckoutAuthError":
-			return "auth";
-		default:
-			return "git";
-	}
+/**
+ * The reason each of the kit's {@link CheckoutFailureKind}s becomes.
+ *
+ * @remarks
+ * `options` and `runner` are their own reasons, not `git`: neither is a
+ * failure of the remote or of the plan's commit. `options` is the kit refusing
+ * the request before any git ran, and a plan can reach it (a pull request head
+ * under a privileged event is `CheckoutUnsafePullRequestError`), so its fix is
+ * in the plan or the workflow. `runner` is the machine: its git is too old, or
+ * a runner variable, the action's state or the filesystem failed; nothing the
+ * plan's author wrote could change it.
+ */
+const REASONS: Record<CheckoutFailureKind, Exclude<CheckoutStepError["reason"], "no-token">> = {
+	notFound: "ref-not-found",
+	commitMismatch: "commit-mismatch",
+	auth: "auth",
+	options: "options",
+	runner: "runner",
+	git: "git",
 };
-
-const messageOf = (error: unknown): string =>
-	typeof error === "object" && error !== null && "message" in error && typeof error.message === "string"
-		? error.message
-		: "The checkout failed.";
 
 /**
  * Shapes any failure of the kit's `checkout` as a {@link CheckoutStepError}.
  *
  * @remarks
- * Pure and keyed on `_tag`, so it accepts every member of the kit's error
- * union without naming it: the three the plan can act on map to their own
- * reason and everything else (git failures, a path, a server URL, a state key)
- * is `git`. The message is the error's own.
+ * The kit's own {@link Checkout.classify} sorts the failure; this only names
+ * the sort in this action's reasons. The message is the error's own.
+ *
+ * `classify` answers `notFound` for a default branch it could not list when git
+ * said nothing about why (a TLS error, a timeout). That cannot happen here: a
+ * plan's `sha` is a full commit and its `ref` is fully qualified, so the kit
+ * settles the object format from the commit's length and lists nothing, and
+ * the default branch is never asked for. The pin is kept honest by
+ * `toCheckoutOptions`, which always builds a `Ref` carrying the plan's `sha`.
  */
-export const toCheckoutStepError = (error: unknown): CheckoutStepError =>
-	new CheckoutStepError({ reason: reasonOf(tagOf(error)), message: messageOf(error) });
+const toCheckoutStepError = (error: CheckoutFailure): CheckoutStepError =>
+	new CheckoutStepError({ reason: REASONS[Checkout.classify(error)], message: error.message });
 
 /**
  * Checks out the plan's ref at its sha and answers the ref and commit the kit
