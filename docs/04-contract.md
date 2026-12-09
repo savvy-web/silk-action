@@ -82,6 +82,12 @@ The only operation kind in version 1 is `run`:
 | `env` | no | A string map added to the command's environment. It wins over everything else in it. |
 | `timeoutSeconds` | no | An integer of 1 or more. On expiry the process group is stopped and the operation concludes `timed_out`. |
 
+A command runs much as a `run:` step with `shell: bash` does, with these differences:
+
+- Each operation has its own empty `GITHUB_OUTPUT`, `GITHUB_ENV`, `GITHUB_PATH` and `GITHUB_STATE` files. The action reads none of them, so nothing written there reaches a later operation. `GITHUB_STEP_SUMMARY` is the job's own, so a command can add to the job summary.
+- When `bash` exits, any process still in its process group is sent `SIGTERM`, then `SIGKILL` 5 seconds later. A process that left the group, such as a daemon, is left running.
+- The action's inputs, saved state, Actions runtime token and OIDC request variables are removed from the command's environment.
+
 Decoding is strict: an unknown key anywhere in a plan is an error. A plan carrying a section this build does not know would otherwise run without it, which is worse than failing.
 
 A plan that does not decode fails the job. The message names where it failed, as paths such as `operations.0.timeoutSeconds`, up to five of them. It never quotes a value from the plan, and a key the contract does not define shows as `(other key)`.
@@ -125,6 +131,7 @@ Not every ending sends every event:
 
 - If the plan cannot be resolved, nothing is sent: there is no plan to report on. The bot sees the run fail through `workflow_run`.
 - If the checkout fails, or the operations phase cannot start (a Windows runner), no per-operation events are sent. `run-finished` is sent, and its result lists every operation as `skipped`.
+- If the run is cancelled, nothing further is sent, `run-finished` included. An `operation-started` can then stand with no `operation-finished`. The bot sees the cancellation through `workflow_run`.
 
 ## The run result
 
@@ -163,7 +170,7 @@ Before any work happens, the action publishes `emptyResult` as the `result` outp
 
 ## What the bot must serve
 
-Both routes live under `api-url`, which must be `https` (plain `http` only for `localhost`, `127.0.0.1` or `[::1]`). Both carry `Authorization: Bearer <token>`, a GitHub Actions OIDC token minted for the audience `api-url`. A token is minted fresh for every request, including each retry, and is never cached.
+Both routes live under `api-url`, which must be `https` (plain `http` only for `localhost`, `127.0.0.1` or `[::1]`). Both carry `Authorization: Bearer <token>`, a GitHub Actions OIDC token minted for the audience `api-url`. A token is minted fresh for every request, including each retry, and is never cached. The audience is `api-url` as the action normalizes it: the host lower-cased, a default port and any trailing slash dropped, and the base path kept. `https://Bot.Example:443/api/` is the audience `https://bot.example/api`.
 
 | Request | Headers the action sends | Answer |
 | --- | --- | --- |
@@ -175,7 +182,7 @@ How the action treats the answers:
 - **The plan id** is URL-encoded in the path. The action never requests a plan id of `.` or `..`.
 - **Redirects** are never followed. A 3xx is a refusal, so the token does not travel to a host the action was not pointed at.
 - **Retries.** A transport failure, a `429` and any `5xx` are retried. For the plan request that is three attempts, one second then two seconds apart, inside a 30 second limit for the whole request. For an event it is three attempts, one second apart, inside 10 seconds.
-- **A plan answer** must be JSON that decodes strictly as a plan, with a `$schema` equal to the plan document the action was built with, and an `id` equal to the id requested. A `$schema` naming any other document is treated like a `409`: the job fails with a message to update the action.
+- **A plan answer** must be JSON that decodes strictly as a plan, with a `$schema` naming a plan document this build reads (see [Versioning](#versioning)), and an `id` equal to the id requested. A `$schema` naming any other document is treated like a `409`: the job fails with a message to update the action.
 - **A refused plan request fails the job.** A failed event never does: the action logs one warning with the status (or `oidc`, `timeout`, `transport`) and goes on. The outputs and the job summary carry the same data, and the conclusion reaches the bot through `workflow_run`.
 - **A bot that stops answering** costs a bounded amount of time. When an event ends with no answer after its full budget (`timeout`, or `transport` from the request itself), the action logs one warning saying events are not reaching the bot. After that, each `operation-started` and `operation-finished` event gets one attempt inside 2 seconds, and a failure is logged at `Info`. The first event the bot accepts ends this. Any answer, including a refusal or a `5xx` after three attempts, does not start it. `run-finished` always gets the full three attempts inside 10 seconds.
 
@@ -193,7 +200,8 @@ The bot reads the run id and the attempt from the token, not from a body. Every 
 The bot and the action deploy independently, and a client's `silk.yml` pins the action by tag. So:
 
 - The action sends the highest plan version it understands with every plan request, in `silk-plan-version` (`major.minor`, currently `1.0`). The version is `PLAN_VERSION` in `src/contract/identity.ts`. It is the two-part version the two sides negotiate over HTTP; the document labels (`1.0.0`) are separate.
-- The bot answers with a plan at or below that version, or refuses with `409` when the work cannot be expressed for it. The action then fails with a message that says to update the action.
+- The bot answers with a plan at or below that version, or refuses with `409` when the work cannot be expressed for it. The action then fails with a message that says to update the action. This is the one rule for every version.
+- Today one plan document exists, `1.0.0`, so this build accepts a plan whose `$schema` names that document and nothing else. A build that sends a newer version must also accept every earlier label of the same major before it ships. `__test__/unit/contract/identity.test.ts` fails as soon as `PlanIdentity` lists a second version, as a reminder.
 - Adding an optional section (for example `setup` or `cache`) is a minor version. Removing or changing a field is a major version and a new hosted document.
 
 ## The commands

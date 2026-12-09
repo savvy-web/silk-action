@@ -1,6 +1,6 @@
 # Contributing
 
-Thank you for considering contributing to `@savvy-web/github-action-template`. This document explains how to set up your environment and submit changes.
+Thank you for considering contributing to `@savvy-web/silk-action`. This document explains how to set up your environment and submit changes.
 
 ## Prerequisites
 
@@ -11,8 +11,8 @@ Thank you for considering contributing to `@savvy-web/github-action-template`. T
 ## Setup
 
 ```bash
-git clone https://github.com/savvy-web/github-action-template.git
-cd github-action-template
+git clone https://github.com/savvy-web/silk-action.git
+cd silk-action
 pnpm install
 pnpm exec savvy repos sync
 ```

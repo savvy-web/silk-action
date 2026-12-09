@@ -18,7 +18,7 @@ export default defineConfig({
 			{
 				extends: true,
 				test: {
-					name: "@savvy-web/github-action-template",
+					name: "@savvy-web/silk-action",
 					environment: "node",
 					// Placement (`unit/` or `integration/*.int.test.ts`) is asserted by
 					// `__test__/unit/structure.test.ts`; a file outside this glob is

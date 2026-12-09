@@ -13,6 +13,12 @@ A GitHub Action that carries out a plan on a runner. The Savvy Web bot dispatche
 
 The action also posts an `operation-started` and an `operation-finished` event around each operation, so the bot can update a check while the run is still going. Events and results carry ids, conclusions, exit codes and durations. No command output is sent to the bot.
 
+An operation is close to a `run:` step, but not the same:
+
+- Each operation gets its own empty `GITHUB_OUTPUT`, `GITHUB_ENV`, `GITHUB_PATH` and `GITHUB_STATE` files, and nothing written to them reaches the next operation. An operation that sets `PATH` or a variable for a later one has no effect: put commands that depend on each other in one operation.
+- When the command exits, anything it left running in its process group is stopped with `SIGTERM`, then `SIGKILL` 5 seconds later if it ignores that.
+- A cancelled run sends the bot nothing further, so an `operation-started` can stand with no `operation-finished`.
+
 ## The caller workflow
 
 A client repository dispatches this from `silk.yml`:
@@ -99,7 +105,7 @@ pnpm local --plan-file ./my-plan.json
 
 A command's environment has the action's own inputs, state and credentials removed. This is hygiene, not a sandbox: a process on the same runner, as the same user, can read the action's environment by other means.
 
-A command's output goes to the runner unchanged. Workflow commands it prints, such as annotations, masks and outputs, take effect, as they do in a `run:` step.
+A command's output goes to the runner unchanged. Workflow commands it prints, such as annotations and masks, take effect, as they do in a `run:` step.
 
 Running a plan means trusting the plan and the repository it runs in.
 
