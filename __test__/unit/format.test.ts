@@ -188,4 +188,16 @@ describe("buildRunSummary", () => {
 		// Markup sits inside an inline code span, where GitHub shows it literally.
 		assert.include(rows[3] ?? "", "`<img src=x onerror=1>`");
 	});
+
+	it("renders a name with line endings as one code span on one row, with no <br>", () => {
+		const summary = buildRunSummary(
+			result("success", [new OperationResult({ id: "a", conclusion: "success", exitCode: 0, durationMs: 1 })]),
+			{ a: "build\ntest\r\nall" },
+		);
+		const rows = rowsOf(summary);
+		// A line ending is a space, as Markdown renders it inside a code span: the row stays one line.
+		assert.strictEqual(rows.length, 3);
+		assert.include(rows[2] ?? "", "`build test all`");
+		assert.notInclude(summary, "<br>");
+	});
 });
