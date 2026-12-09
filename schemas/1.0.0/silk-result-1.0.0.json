@@ -143,8 +143,8 @@
 								},
 								"integrity": {
 									"type": "string",
-									"pattern": "^sha512-[A-Za-z0-9+/]{86}==$",
-									"description": "A sha512 subresource integrity string (sha512- and 86 base64 characters followed by ==).",
+									"pattern": "^sha512\\.[0-9a-f]{128}$",
+									"description": "A sha512 integrity in corepack's form: sha512. and 128 lower-case hex characters, the text after the + in a packageManager field.",
 									"allOf": [
 										{
 											"description": "The integrity the package manager was verified against. Absent when the plan named none."

@@ -30,8 +30,11 @@ import { Schema } from "effect";
  */
 export const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
 
-/** A sha512 subresource integrity string: `sha512-` and the 64-byte digest in padded base64. */
-export const INTEGRITY = /^sha512-[A-Za-z0-9+/]{86}==$/u;
+/**
+ * A package manager's integrity in corepack's form: `sha512.` and the 64-byte digest as 128 lower-case hex
+ * characters. It is the text after the `+` in a `packageManager` field (`pnpm@12.10.1+sha512.<hex>`).
+ */
+export const INTEGRITY = /^sha512\.[0-9a-f]{128}$/u;
 
 /** A cache namespace: lower-case letters, digits, dots and underscores, from 1 to 63 characters, not starting with a dot or underscore. */
 export const NAMESPACE = /^[a-z0-9][a-z0-9._]{0,62}$/u;
@@ -60,9 +63,10 @@ export const ExactVersion = Schema.String.check(Schema.isPattern(EXACT_VERSION))
 	description: "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused.",
 });
 
-/** A sha512 integrity, as a schema. */
+/** A sha512 integrity in corepack's form, as a schema. */
 export const Integrity = Schema.String.check(Schema.isPattern(INTEGRITY)).annotate({
-	description: "A sha512 subresource integrity string (sha512- and 86 base64 characters followed by ==).",
+	description:
+		"A sha512 integrity in corepack's form: sha512. and 128 lower-case hex characters, the text after the + in a packageManager field.",
 });
 
 /** A cache namespace, as a schema. */

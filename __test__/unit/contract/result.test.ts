@@ -119,7 +119,7 @@ describe("RunResult", () => {
 /** What a run that set up node, pnpm and an install carries. */
 const setupExample: Json = {
 	runtimes: [{ name: "node", version: "24.11.0" }],
-	packageManager: { name: "pnpm", version: "10.20.0", integrity: `sha512-${"A".repeat(86)}==` },
+	packageManager: { name: "pnpm", version: "10.20.0", integrity: `sha512.${"a".repeat(128)}` },
 	install: { mode: "frozen", ignoreScripts: true, cache: "exact" },
 };
 
@@ -183,6 +183,10 @@ describe("RunResult setup", () => {
 			yield* refuse({ ...setupExample, runtimes: [{ name: "go", version: "1.25.0" }] });
 			yield* refuse({ ...setupExample, packageManager: { name: "pnpm", version: "latest" } });
 			yield* refuse({ ...setupExample, packageManager: { name: "pnpm", version: "10.20.0", integrity: "see log" } });
+			yield* refuse({
+				...setupExample,
+				packageManager: { name: "pnpm", version: "10.20.0", integrity: `sha512-${"A".repeat(86)}==` },
+			});
 			yield* refuse({ ...setupExample, install: { ...setupExample.install, mode: "anything" } });
 		}),
 	);

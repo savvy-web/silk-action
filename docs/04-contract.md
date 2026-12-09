@@ -122,7 +122,7 @@ The order is fixed: runtimes, then the package manager, then the install. The ac
 | `setup.packageManager` | no | The package manager to set up. |
 | `setup.packageManager.name` | yes | `npm`, `pnpm` or `bun`. |
 | `setup.packageManager.version` | yes | An exact version, as above. |
-| `setup.packageManager.integrity` | no | A `sha512` subresource integrity: `sha512-`, 86 base64 characters and `==`. |
+| `setup.packageManager.integrity` | no | A `sha512` integrity in corepack's form: `sha512.` and 128 lower-case hex characters. It is the text after the `+` in a `packageManager` field (`pnpm@12.10.1+sha512.<hex>`), so pass through what the repository declares. When given, the downloaded package manager must match it. |
 | `setup.install` | no | How to install the dependencies. |
 | `setup.install.mode` | yes | `frozen` installs what the lockfile says and fails when it is out of date. `update` may change the lockfile. |
 | `setup.install.ignoreScripts` | yes | `true` skips the dependencies' lifecycle scripts. Both install fields are required: the plan states each choice. |

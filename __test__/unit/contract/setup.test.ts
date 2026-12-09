@@ -24,8 +24,8 @@ import {
 // biome-ignore lint/suspicious/noExplicitAny: fixtures are deliberately loose JSON
 type Json = any;
 
-/** A well-formed integrity: 64 bytes of base64 is 86 characters and `==`. */
-const INTEGRITY_VALUE = `sha512-${"A".repeat(86)}==`;
+/** A well-formed integrity: corepack's form, 64 bytes as 128 hex characters. */
+const INTEGRITY_VALUE = `sha512.${"a".repeat(128)}`;
 
 const decodeStrict = (schema: Schema.Top, input: unknown) =>
 	Schema.decodeUnknownEffect(schema as Schema.Decoder<unknown>, { onExcessProperty: "error" })(input);
@@ -71,18 +71,20 @@ describe("EXACT_VERSION", () => {
 });
 
 describe("INTEGRITY", () => {
-	it("accepts a sha512 SRI of 86 base64 characters and ==", () => {
+	it("accepts corepack's form: sha512. and 128 lower-case hex characters", () => {
 		assert.isTrue(INTEGRITY.test(INTEGRITY_VALUE));
-		assert.isTrue(INTEGRITY.test(`sha512-${"aZ09+/".repeat(14)}aZ==`));
+		assert.isTrue(INTEGRITY.test(`sha512.${"0123456789abcdef".repeat(8)}`));
 	});
 	for (const [label, value] of [
-		["a sha256 digest", `sha256-${"A".repeat(43)}=`],
-		["a sha1 digest", `sha1-${"A".repeat(27)}=`],
-		["85 characters", `sha512-${"A".repeat(85)}==`],
-		["87 characters", `sha512-${"A".repeat(87)}==`],
-		["no padding", `sha512-${"A".repeat(88)}`],
-		["one padding character", `sha512-${"A".repeat(87)}=`],
-		["a url-safe alphabet", `sha512-${"-".repeat(86)}==`],
+		["the registry's SRI form", `sha512-${"A".repeat(86)}==`],
+		["a sha256 digest", `sha256.${"a".repeat(64)}`],
+		["a sha1 digest", `sha1.${"a".repeat(40)}`],
+		["127 characters", `sha512.${"a".repeat(127)}`],
+		["129 characters", `sha512.${"a".repeat(129)}`],
+		["upper-case hex", `sha512.${"A".repeat(128)}`],
+		["a character that is not hex", `sha512.${"g".repeat(128)}`],
+		["no algorithm", "a".repeat(128)],
+		["a dash for the dot", `sha512-${"a".repeat(128)}`],
 		["a trailing newline", `${INTEGRITY_VALUE}\n`],
 		["a leading space", ` ${INTEGRITY_VALUE}`],
 		["a second digest", `${INTEGRITY_VALUE} ${INTEGRITY_VALUE}`],
@@ -177,8 +179,9 @@ describe("SetupPackageManager", () => {
 		}),
 	);
 	for (const [label, input] of [
-		["a sha256 integrity", { name: "pnpm", version: "10.20.0", integrity: `sha256-${"A".repeat(43)}=` }],
-		["an integrity of the wrong length", { name: "pnpm", version: "10.20.0", integrity: `sha512-${"A".repeat(85)}==` }],
+		["a sha256 integrity", { name: "pnpm", version: "10.20.0", integrity: `sha256.${"a".repeat(64)}` }],
+		["an integrity of the wrong length", { name: "pnpm", version: "10.20.0", integrity: `sha512.${"a".repeat(127)}` }],
+		["the registry's SRI form", { name: "pnpm", version: "10.20.0", integrity: `sha512-${"A".repeat(86)}==` }],
 		["a version range", { name: "pnpm", version: "^10.20.0" }],
 		["a name that is not a package manager", { name: "yarn", version: "4.0.0" }],
 		["deno as a package manager", { name: "deno", version: "2.0.0" }],

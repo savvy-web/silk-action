@@ -128,7 +128,7 @@ describe("decodePlan", () => {
 /** A setup that names everything: both the runtime and the package manager it needs, and an install. */
 const setupFull: Json = {
 	runtimes: [{ name: "node", version: "24.11.0" }],
-	packageManager: { name: "pnpm", version: "10.20.0", integrity: `sha512-${"A".repeat(86)}==` },
+	packageManager: { name: "pnpm", version: "10.20.0", integrity: `sha512.${"a".repeat(128)}` },
 	install: { mode: "frozen", ignoreScripts: true },
 };
 
@@ -248,6 +248,14 @@ describe("setup and cache", () => {
 		[
 			"a wrong integrity",
 			withSetup({ ...setupFull, packageManager: { name: "pnpm", version: "10.20.0", integrity: "sha256-x" } }),
+			[[key("setup"), key("packageManager"), key("integrity")]],
+		],
+		[
+			"an integrity in the registry's SRI form",
+			withSetup({
+				...setupFull,
+				packageManager: { name: "pnpm", version: "10.20.0", integrity: `sha512-${"A".repeat(86)}==` },
+			}),
 			[[key("setup"), key("packageManager"), key("integrity")]],
 		],
 		[
