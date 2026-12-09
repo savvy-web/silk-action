@@ -133,13 +133,24 @@ describe("readInputs", () => {
 		}),
 	);
 
-	it.effect("a whitespace-only token is still a token: the kit has no trimmed redacted read", () =>
+	it.effect("a whitespace-only token is unset", () =>
 		Effect.gen(function* () {
-			// A gap, pinned so it is noticed when the kit closes it: `ActionInput.redacted`
-			// treats only "" as absent. Delete this case, and read the token through the
-			// kit's trimmed secret read, when `ActionInput` offers one.
-			const inputs = yield* readAsRunner({ plan: "{}", token: "   " });
+			for (const blank of ["   ", "\t", "\n  \n"]) {
+				const inputs = yield* readAsRunner({ plan: "{}", token: blank });
+				assert.isTrue(Option.isNone(inputs.token), `a token of ${JSON.stringify(blank)} was read as set`);
+			}
+		}),
+	);
+
+	it.effect("a token with surrounding whitespace is used trimmed, and stays redacted", () =>
+		Effect.gen(function* () {
+			const secret = "ghs_distinctive-token-value";
+			const inputs = yield* readAsRunner({ plan: "{}", token: `\n  ${secret}  \n` });
 			assert.isTrue(Option.isSome(inputs.token));
+			if (Option.isSome(inputs.token)) {
+				assert.strictEqual(Redacted.value(inputs.token.value), secret);
+			}
+			assert.notInclude(String(inputs.token), secret);
 		}),
 	);
 

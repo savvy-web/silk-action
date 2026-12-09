@@ -10,7 +10,7 @@ import {
 	CheckoutRefNotFoundError,
 	CheckoutResult,
 } from "@effected/github-actions";
-import { Cause, Effect, Exit, FileSystem, Layer, Option, Schema } from "effect";
+import { Cause, Effect, Exit, FileSystem, Layer, Option, Redacted, Schema } from "effect";
 import { PlanSource, PlanSourceError } from "../../src/bot/plan-source.js";
 import { Reporter } from "../../src/bot/reporter.js";
 import type { PlanEvent } from "../../src/contract/event.js";
@@ -478,22 +478,44 @@ describe("program", () => {
 			}),
 	);
 
-	it.live("an empty token fails the checkout no-token and skips every operation", () =>
+	// An empty token, and one that is only whitespace (a workflow expression that came out blank on
+	// a line of its own), are the same absence.
+	for (const [label, token] of [
+		["empty", ""],
+		["whitespace-only", "  \n  "],
+	] as const) {
+		it.live(`${label} token fails the checkout no-token and skips every operation`, () =>
+			Effect.gen(function* () {
+				const { exit, outputs, checkout } = yield* runProgram({
+					supplied: { ...INLINE, token },
+					plan: planOf([op("a", "true")], withCheckout),
+				});
+				const error = failureOf(exit);
+				assert.instanceOf(error, CheckoutStepError);
+				if (error instanceof CheckoutStepError) {
+					assert.strictEqual(error.reason, "no-token");
+				}
+				assert.strictEqual(checkout.checkouts().length, 0);
+				assert.deepStrictEqual(
+					resultPayload(outputs).operations.map((entry) => entry.conclusion),
+					["skipped"],
+				);
+			}),
+		);
+	}
+
+	it.live("a token with whitespace around it reaches the checkout trimmed", () =>
 		Effect.gen(function* () {
-			const { exit, outputs, checkout } = yield* runProgram({
-				supplied: { ...INLINE, token: "" },
+			const { exit, checkout } = yield* runProgram({
+				supplied: { ...INLINE, token: "  ghs_padded-token \n" },
 				plan: planOf([op("a", "true")], withCheckout),
 			});
-			const error = failureOf(exit);
-			assert.instanceOf(error, CheckoutStepError);
-			if (error instanceof CheckoutStepError) {
-				assert.strictEqual(error.reason, "no-token");
+			assert.strictEqual(exit._tag, "Success");
+			const [call] = checkout.checkouts();
+			assert.strictEqual(call?.auth._tag, "Token");
+			if (call?.auth._tag === "Token") {
+				assert.strictEqual(Redacted.value(call.auth.token), "ghs_padded-token");
 			}
-			assert.strictEqual(checkout.checkouts().length, 0);
-			assert.deepStrictEqual(
-				resultPayload(outputs).operations.map((entry) => entry.conclusion),
-				["skipped"],
-			);
 		}),
 	);
 

@@ -69,16 +69,17 @@ export class InputError extends Data.TaggedError("InputError")<{
  * or as a plan the decoder then refuses.
  *
  * `token` defaults to a workflow expression the runner resolves, so the code
- * has nothing to mirror; an empty one is `None` as well. It is read
- * `redacted`, which treats only `""` as absent: the kit offers no trimmed
- * secret read, and trimming a secret by hand is not done here, so a
- * whitespace-only token is still a token.
+ * has nothing to mirror. It is read `trimmedRedacted`: trimmed before it is
+ * wrapped, so no code here unwraps a secret to trim it, and a blank value is
+ * unset like an empty one (`None`, so a plan with a `checkout` fails with the
+ * no-token reason). A token with whitespace around it, as a multi-line
+ * workflow expression leaves, is used trimmed.
  */
 const loadInputs = Config.all({
 	planId: ActionInput.trimmed("plan-id").pipe(Config.option),
 	plan: ActionInput.trimmed("plan").pipe(Config.option),
 	apiUrl: ActionInput.trimmed("api-url").pipe(Config.option),
-	token: ActionInput.redacted("token").pipe(Config.option),
+	token: ActionInput.trimmedRedacted("token").pipe(Config.option),
 });
 
 const fail = (reason: InputError["reason"], message: string) => Effect.fail(new InputError({ reason, message }));
