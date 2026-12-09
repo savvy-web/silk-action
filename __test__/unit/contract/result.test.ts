@@ -116,6 +116,121 @@ describe("RunResult", () => {
 	);
 });
 
+/** What a run that set up node, pnpm and an install carries. */
+const setupExample: Json = {
+	runtimes: [{ name: "node", version: "24.11.0" }],
+	packageManager: { name: "pnpm", version: "10.20.0", integrity: `sha512-${"A".repeat(86)}==` },
+	install: { mode: "frozen", ignoreScripts: true, cache: "exact" },
+};
+
+describe("RunResult setup", () => {
+	const decodeStrict = Schema.decodeUnknownEffect(RunResult, { onExcessProperty: "error" });
+	const refuse = (setup: Json) =>
+		Effect.gen(function* () {
+			const exit = yield* Effect.exit(decodeStrict({ ...example, setup }));
+			assert.strictEqual(exit._tag, "Failure");
+		});
+
+	it.effect("round-trips through JSON", () =>
+		Effect.gen(function* () {
+			const withSetup = { ...example, setup: setupExample };
+			const decoded = yield* decodeStrict(withSetup);
+			const encoded = yield* Schema.encodeUnknownEffect(RunResult)(decoded);
+			assert.deepStrictEqual(JSON.parse(JSON.stringify(encoded)), withSetup);
+		}),
+	);
+
+	it.effect("is absent when the plan named no setup, and the baseline has none", () =>
+		Effect.gen(function* () {
+			assert.isUndefined((yield* decodeStrict(example)).setup);
+			assert.isUndefined(emptyResult.setup);
+		}),
+	);
+
+	it.effect("holds what finished: no runtimes yet, and no package manager or install", () =>
+		Effect.gen(function* () {
+			const partial = (yield* decodeStrict({ ...example, setup: { runtimes: [] } })).setup;
+			assert.deepStrictEqual(partial?.runtimes, []);
+			assert.isUndefined(partial?.packageManager);
+			assert.isUndefined(partial?.install);
+		}),
+	);
+
+	it.effect("takes a package manager without an integrity", () =>
+		Effect.gen(function* () {
+			const decoded = yield* decodeStrict({
+				...example,
+				setup: { runtimes: [], packageManager: { name: "npm", version: "11.0.0" } },
+			});
+			assert.isUndefined(decoded.setup?.packageManager?.integrity);
+		}),
+	);
+
+	it.effect("takes each cache outcome and no other", () =>
+		Effect.gen(function* () {
+			for (const cache of ["exact", "partial", "miss", "off"]) {
+				yield* decodeStrict({ ...example, setup: { ...setupExample, install: { ...setupExample.install, cache } } });
+			}
+			yield* refuse({ ...setupExample, install: { ...setupExample.install, cache: "hit" } });
+			yield* refuse({ ...setupExample, install: { mode: "frozen", ignoreScripts: true } });
+		}),
+	);
+
+	it.effect("has no free-text field: a version or integrity that is not a pinned one is refused", () =>
+		Effect.gen(function* () {
+			yield* refuse({ ...setupExample, runtimes: [{ name: "node", version: "24.11.0\n::error::x" }] });
+			yield* refuse({ ...setupExample, runtimes: [{ name: "node", version: "^24.11.0" }] });
+			yield* refuse({ ...setupExample, runtimes: [{ name: "go", version: "1.25.0" }] });
+			yield* refuse({ ...setupExample, packageManager: { name: "pnpm", version: "latest" } });
+			yield* refuse({ ...setupExample, packageManager: { name: "pnpm", version: "10.20.0", integrity: "see log" } });
+			yield* refuse({ ...setupExample, install: { ...setupExample.install, mode: "anything" } });
+		}),
+	);
+
+	it.effect("refuses an output field smuggled in under any name, at every depth", () =>
+		Effect.gen(function* () {
+			yield* refuse({ ...setupExample, stdout: "x" });
+			yield* refuse({ ...setupExample, runtimes: [{ name: "node", version: "24.11.0", log: "x" }] });
+			yield* refuse({ ...setupExample, packageManager: { name: "pnpm", version: "10.20.0", output: "x" } });
+			yield* refuse({ ...setupExample, install: { ...setupExample.install, stderr: "x" } });
+		}),
+	);
+
+	it("every string in the setup part of the document is a closed set or a pattern", () => {
+		// JSON Schema keys by definition name here, so find the setup property and follow its references.
+		const document: Json = Schema.toJsonSchemaDocument(RunResult);
+		const defs: Json = document.definitions;
+		const resolve = (node: Json): Json => {
+			const ref = node.$ref as string | undefined;
+			return ref === undefined ? node : resolve(defs[ref.slice(ref.lastIndexOf("/") + 1)]);
+		};
+		const root = resolve(document.schema);
+		const strings: Array<string> = [];
+		const walk = (node: Json, at: string): void => {
+			const schema = resolve(node);
+			if (schema.type === "string") {
+				strings.push(at);
+				assert.isTrue(schema.enum !== undefined || schema.const !== undefined || schema.pattern !== undefined, at);
+			}
+			for (const [name, child] of Object.entries<Json>(schema.properties ?? {})) walk(child, `${at}.${name}`);
+			if (schema.items !== undefined) walk(schema.items, `${at}[]`);
+			for (const part of schema.allOf ?? []) walk(part, at);
+		};
+		walk(root.properties.setup, "setup");
+		// A control: the walk reached the strings it should have, so it cannot pass by finding none.
+		assert.deepStrictEqual(strings.sort(), [
+			"setup.install.cache",
+			"setup.install.mode",
+			"setup.packageManager.integrity",
+			"setup.packageManager.name",
+			"setup.packageManager.version",
+			"setup.runtimes[].name",
+			"setup.runtimes[].version",
+		]);
+		assert.notInclude(root.required, "setup");
+	});
+});
+
 describe("durations", () => {
 	// The published description of a duration must say what the code measures: elapsed time on a
 	// monotonic clock, never the wall clock (`runOperation` and `timedPhase` use `Effect.timed`).

@@ -1,0 +1,214 @@
+/**
+ * The `setup` and `cache` sections of a plan: the runtimes, package manager
+ * and dependency install an operation runs against, and the cache namespaces
+ * the install reads and writes.
+ *
+ * @remarks
+ * A field left out of `setup` means "do not set this up". There is no
+ * detection and no `auto`: every version comes from the plan, exact. The
+ * action owns the order (runtimes, then the package manager, then the
+ * install); the plan never states it.
+ *
+ * The patterns carry the `u` flag so the JSON Schema generator emits them. The
+ * rules between fields (what a package manager needs, what an install needs,
+ * a cache that can do nothing) are custom checks: the generator leaves them
+ * out of the document and the decoder enforces them. Uniqueness of runtime
+ * names is one of them too, because it is by name and not by value.
+ *
+ * `src/contract/` imports only `effect`, `@effected/schemastore` and relative
+ * files; the run result ({@link ./result.ts}) reuses these patterns so no field
+ * the action publishes can carry free text.
+ *
+ * @module contract/setup
+ */
+
+import { Schema } from "effect";
+
+/**
+ * An exact version: `major.minor.patch`, with an optional pre-release. A range,
+ * a partial version, a build suffix and a tag (`latest`) are all refused.
+ */
+export const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
+
+/** A sha512 subresource integrity string: `sha512-` and the 64-byte digest in padded base64. */
+export const INTEGRITY = /^sha512-[A-Za-z0-9+/]{86}==$/u;
+
+/** A cache namespace: lower-case letters, digits, dots and underscores, from 1 to 63 characters, not starting with a dot or underscore. */
+export const NAMESPACE = /^[a-z0-9][a-z0-9._]{0,62}$/u;
+
+/** The most namespaces a plan's cache may read. */
+export const MAX_READ_NAMESPACES = 8;
+
+/** The runtimes a plan may set up. */
+export const RuntimeName = Schema.Literals(["node", "bun", "deno"]).annotate({
+	description: "A runtime to set up: node, bun or deno.",
+});
+
+/** The runtimes a plan may set up. */
+export type RuntimeName = typeof RuntimeName.Type;
+
+/** The package managers a plan may set up. */
+export const PackageManagerName = Schema.Literals(["npm", "pnpm", "bun"]).annotate({
+	description: "A package manager to set up: npm, pnpm or bun.",
+});
+
+/** The package managers a plan may set up. */
+export type PackageManagerName = typeof PackageManagerName.Type;
+
+/** An exact version, as a schema: the one the plan, the result and the document share. */
+export const ExactVersion = Schema.String.check(Schema.isPattern(EXACT_VERSION)).annotate({
+	description: "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused.",
+});
+
+/** A sha512 integrity, as a schema. */
+export const Integrity = Schema.String.check(Schema.isPattern(INTEGRITY)).annotate({
+	description: "A sha512 subresource integrity string (sha512- and 86 base64 characters followed by ==).",
+});
+
+/** A cache namespace, as a schema. */
+const Namespace = Schema.String.check(Schema.isPattern(NAMESPACE)).annotate({
+	description:
+		"A cache namespace: lower-case letters, digits, dots and underscores, 1 to 63 characters, starting with a letter or digit.",
+});
+
+/** A runtime to set up, at an exact version. */
+export class SetupRuntime extends Schema.Class<SetupRuntime>("SetupRuntime")(
+	Schema.Struct({
+		name: RuntimeName,
+		version: ExactVersion,
+	}).annotate({
+		title: "Setup runtime",
+		description: "A runtime to install at an exact version.",
+	}),
+) {}
+
+/** The package manager to set up, at an exact version. */
+export class SetupPackageManager extends Schema.Class<SetupPackageManager>("SetupPackageManager")(
+	Schema.Struct({
+		name: PackageManagerName,
+		version: ExactVersion,
+		integrity: Schema.optionalKey(Integrity).annotateKey({
+			description: "The integrity the downloaded package manager must have. Absent means the version alone pins it.",
+		}),
+	}).annotate({
+		title: "Setup package manager",
+		description: "The package manager to install at an exact version.",
+	}),
+) {}
+
+/** How the dependency install runs. */
+export class SetupInstall extends Schema.Class<SetupInstall>("SetupInstall")(
+	Schema.Struct({
+		mode: Schema.Literals(["frozen", "update"]).annotate({
+			description:
+				"frozen installs exactly what the lockfile says and fails when it is out of date. update may change the lockfile.",
+		}),
+		ignoreScripts: Schema.Boolean.annotate({
+			description: "True skips the dependencies' lifecycle scripts.",
+		}),
+	}).annotate({
+		title: "Setup install",
+		description: "Install the project's dependencies with the package manager. Both fields are required.",
+	}),
+) {}
+
+/** What the install needs from the runtimes: node for npm and pnpm, the same bun for bun. */
+const packageManagerNeed = (setup: {
+	readonly runtimes?: ReadonlyArray<SetupRuntime> | undefined;
+	readonly packageManager?: SetupPackageManager | undefined;
+}): string | undefined => {
+	const { runtimes, packageManager } = setup;
+	if (packageManager === undefined) return undefined;
+	if (packageManager.name === "bun") {
+		const bun = runtimes?.find((runtime) => runtime.name === "bun");
+		return bun?.version === packageManager.version
+			? undefined
+			: "a bun package manager needs the bun runtime at the same version";
+	}
+	return runtimes?.some((runtime) => runtime.name === "node")
+		? undefined
+		: `a ${packageManager.name} package manager needs the node runtime`;
+};
+
+/** What to set up before the operations run. */
+export class PlanSetup extends Schema.Class<PlanSetup>("PlanSetup")(
+	Schema.Struct({
+		runtimes: Schema.optionalKey(
+			Schema.Array(SetupRuntime)
+				.annotate({ description: "The runtimes to install. At least one, and a name appears once." })
+				.check(
+					Schema.isMinLength(1),
+					Schema.makeFilter(
+						(runtimes: ReadonlyArray<SetupRuntime>) => {
+							const seen = new Set<string>();
+							for (const runtime of runtimes) {
+								if (seen.has(runtime.name)) {
+									return `runtime "${runtime.name}" appears more than once`;
+								}
+								seen.add(runtime.name);
+							}
+							return undefined;
+						},
+						{ description: "A runtime name appears once." },
+					),
+				),
+		).annotateKey({ description: "Left out means no runtime is set up." }),
+		packageManager: Schema.optionalKey(SetupPackageManager).annotateKey({
+			description: "The package manager to install. Left out means none is set up.",
+		}),
+		install: Schema.optionalKey(SetupInstall).annotateKey({
+			description: "Install the dependencies. Needs packageManager. Left out means no install runs.",
+		}),
+	})
+		.annotate({
+			title: "Plan setup",
+			description:
+				"What to set up before the operations run, always in this order: runtimes, package manager, install. A part left out is not set up. Every version is exact.",
+		})
+		.check(
+			Schema.makeFilter(
+				(setup) => {
+					if (setup.runtimes === undefined && setup.packageManager === undefined && setup.install === undefined) {
+						return "setup names nothing to set up";
+					}
+					if (setup.install !== undefined && setup.packageManager === undefined) {
+						return "install needs a packageManager";
+					}
+					return packageManagerNeed(setup);
+				},
+				{
+					description:
+						"Setup names something. An install needs a package manager. An npm or pnpm package manager needs the node runtime. A bun package manager needs the bun runtime at the same version.",
+				},
+			),
+		),
+) {}
+
+/** The dependency cache a plan reads and writes. */
+export class PlanCache extends Schema.Class<PlanCache>("PlanCache")(
+	Schema.Struct({
+		write: Schema.optionalKey(Namespace).annotateKey({
+			description:
+				"The namespace to save the install's cache under after a successful install. Left out means none is saved.",
+		}),
+		read: Schema.Array(Namespace)
+			.annotate({
+				description: `The namespaces to restore from, in order, when the cache is not found under write. At most ${MAX_READ_NAMESPACES}, each once.`,
+			})
+			.check(Schema.isMaxLength(MAX_READ_NAMESPACES), Schema.isUnique()),
+	})
+		.annotate({
+			title: "Plan cache",
+			description:
+				"The namespaces the dependency install's cache is written to and read from. Needs setup.install, and write or at least one read.",
+		})
+		.check(
+			Schema.makeFilter(
+				(cache) =>
+					cache.write === undefined && cache.read.length === 0
+						? "a cache with no write and no read does nothing"
+						: undefined,
+				{ description: "A cache names a namespace to write or at least one to read." },
+			),
+		),
+) {}

@@ -14,6 +14,7 @@ Each is an Effect Schema in `src/contract/`, published as a JSON Schema document
 | --- | --- |
 | `src/contract/identity.ts` | `PlanIdentity`, `EventIdentity` and `ResultIdentity` (each a `HostedSchema`: where the document lives and which version is current), and `PLAN_VERSION`. |
 | `src/contract/plan.ts` | `Plan`, and `decodePlan`, the strict decoder. |
+| `src/contract/setup.ts` | The `setup` and `cache` sections of a plan, and the patterns the result reuses. |
 | `src/contract/event.ts` | `EventEnvelope`. |
 | `src/contract/result.ts` | `RunResult`, and `emptyResult`, the baseline that says nothing ran. |
 | `schemastore.config.ts` | The config `effected schema` reads: one entry per document, each `hosted` by its identity. |
@@ -33,7 +34,7 @@ Each identity is declared once and read twice. The payload asserts the identity'
 
 The documents are hosted from this repository for now. The stable home and URL are chosen before the first release, when the contract may move to its own package.
 
-Documents are closed: `additionalProperties` is `false` on every object, so a payload is exactly what its class encodes. A document cannot state that operation ids are unique; the decoder enforces that rule.
+Documents are closed: `additionalProperties` is `false` on every object, so a payload is exactly what its class encodes. A document cannot state that operation ids are unique, that a runtime name appears once, or any rule between two fields of the setup and cache sections; the decoder enforces those rules.
 
 ## The plan
 
@@ -67,6 +68,8 @@ Documents are closed: `additionalProperties` is `false` on every object, so a pa
 | `checkout.ref` | yes | Matches `^refs/.+`: `refs/heads/...`, `refs/tags/...` or `refs/pull/<n>/head`. |
 | `checkout.sha` | yes | Forty lowercase hex characters. The ref must resolve to it, or the checkout fails: the head moved and the run is stale. |
 | `checkout.depth` | no | An integer of 0 or more. `0` is full history. Default `1`. |
+| `setup` | no | What to set up before the operations run. See [Setup](#setup). Absent means nothing is set up. |
+| `cache` | no | The dependency cache. See [Cache](#cache). Needs `setup.install`. |
 | `failFast` | no | Default `false`: every operation runs even after an earlier one failed. `true`: the rest are reported `skipped`. |
 | `operations` | yes | An ordered list, possibly empty. Ids are unique within the plan. |
 
@@ -91,6 +94,68 @@ A command runs much as a `run:` step with `shell: bash` does, with these differe
 Decoding is strict: an unknown key anywhere in a plan is an error. A plan carrying a section this build does not know would otherwise run without it, which is worse than failing.
 
 A plan that does not decode fails the job. The message names where it failed, as paths such as `operations.0.timeoutSeconds`, up to five of them. It never quotes a value from the plan. A key the contract does not define is shown, so the author can find the typo (a name the contract defines at some other depth, such as a top-level `command` or an `env` variable called `id`, counts as defined and is shown unquoted): as a JSON string in the log and the failure line (`operations.0.env."FOO"`), cut at 64 characters with `…` after them, and in one inline code span in the job summary. The failure line escapes line endings and `%`, so a key cannot start a workflow command, and no line holds `##[` from a plan. Characters a reader cannot see or that reorder text (DEL and the C1 controls, line and paragraph separators, bidirectional and zero-width characters) are spelled as `\uXXXX` escapes. No path, key or message from a plan goes to the bot or into `result`.
+
+## Setup
+
+Status: this build decodes the section and does not act on it yet.
+
+`setup` says what to set up before the operations run. A part left out of it means "do not set that up". There is no detection and no `auto`: every version comes from the plan and is exact. A range, a partial version, a build suffix, a tag such as `latest` and the word `auto` are all refused.
+
+```json
+{
+  "setup": {
+    "runtimes": [{ "name": "node", "version": "24.11.0" }],
+    "packageManager": { "name": "pnpm", "version": "10.20.0" },
+    "install": { "mode": "frozen", "ignoreScripts": true }
+  }
+}
+```
+
+The order is fixed: runtimes, then the package manager, then the install. The action owns it and the plan cannot change it.
+
+| Field | Required | Rule |
+| --- | --- | --- |
+| `setup.runtimes` | no | A non-empty list. A runtime name appears once. |
+| `setup.runtimes[].name` | yes | `node`, `bun` or `deno`. |
+| `setup.runtimes[].version` | yes | An exact version: `major.minor.patch` with an optional pre-release, matching `^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`. |
+| `setup.packageManager` | no | The package manager to set up. |
+| `setup.packageManager.name` | yes | `npm`, `pnpm` or `bun`. |
+| `setup.packageManager.version` | yes | An exact version, as above. |
+| `setup.packageManager.integrity` | no | A `sha512` subresource integrity: `sha512-`, 86 base64 characters and `==`. |
+| `setup.install` | no | How to install the dependencies. |
+| `setup.install.mode` | yes | `frozen` installs what the lockfile says and fails when it is out of date. `update` may change the lockfile. |
+| `setup.install.ignoreScripts` | yes | `true` skips the dependencies' lifecycle scripts. Both install fields are required: the plan states each choice. |
+
+Rules between the fields. The decoder refuses a plan that breaks one, before anything runs, and the decode failure names the path `setup`:
+
+- An empty `setup` object is refused: it names nothing to set up.
+- `install` needs `packageManager`.
+- A `packageManager` named `npm` or `pnpm` needs `runtimes` to include `node`.
+- A `packageManager` named `bun` needs `runtimes` to include `bun` at the same version.
+
+## Cache
+
+Status: this build decodes the section and does not act on it yet.
+
+`cache` names the namespaces the dependency install's cache is saved under and restored from. It belongs to the install, so it needs `setup.install`.
+
+```json
+{
+  "cache": { "write": "deps", "read": ["deps", "main"] }
+}
+```
+
+| Field | Required | Rule |
+| --- | --- | --- |
+| `cache.write` | no | The namespace to save under. Absent means nothing is saved. |
+| `cache.read` | yes | The namespaces to restore from, in order. Possibly empty, at most 8, each once. |
+
+A namespace matches `^[a-z0-9][a-z0-9._]{0,62}$`: lower-case letters, digits, dots and underscores, from 1 to 63 characters, starting with a letter or digit.
+
+Rules between the fields. The decoder refuses a plan that breaks one:
+
+- A `cache` needs `setup.install`. The decode failure names the path `cache`.
+- A `cache` that can do nothing is refused: no `write` and an empty `read`. The decode failure names the path `cache`.
 
 ## The events
 
@@ -160,6 +225,7 @@ The same document is the `result` output, the `result` field of the `run-finishe
 | `conclusion` | `success` only when every phase and every operation succeeded; otherwise `failure`. |
 | `phases` | The phases that ran, in order: `plan`, `checkout` (only when the plan has one) and `operations`. A run that stops early lists only the phases that ran, with the failed one last. Each has a `name`, a `conclusion` (`success` or `failure`) and a `durationMs`. The schema also allows a `setup` phase, which version 1 never emits. |
 | `checkout` | The `ref` and `sha` the checkout landed on. Absent when the plan has no checkout or the checkout did not happen. |
+| `setup` | Optional, and absent when the plan named no setup. What the setup phase finished, by name and exact version only: `runtimes` (a list of `name` and `version`), `packageManager` (`name`, `version`, and `integrity` when the plan named one) and `install` (`mode`, `ignoreScripts` and `cache`, one of `exact`, `partial`, `miss` or `off`). After a failed setup it holds what finished. Every string in it is a closed set or one of the plan's own patterns, so it cannot carry free text. This build does not write it yet. |
 | `operations` | One entry per operation, in plan order: `id`, `conclusion`, `exitCode` (optional) and `durationMs`. |
 
 An operation's `conclusion` is `success`, `failure`, `timed_out` or `skipped`. `exitCode` is absent when there is none: the operation was skipped, was killed by a signal or on a timeout, or could not start.

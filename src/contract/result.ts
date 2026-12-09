@@ -13,6 +13,7 @@
 
 import { Schema } from "effect";
 import { ResultIdentity } from "./identity.js";
+import { ExactVersion, Integrity, PackageManagerName, RuntimeName } from "./setup.js";
 
 /** How one operation ended. */
 export const OperationConclusion = Schema.Literals(["success", "failure", "timed_out", "skipped"]).annotate({
@@ -58,6 +59,42 @@ export class PhaseResult extends Schema.Class<PhaseResult>("PhaseResult")(
 	}),
 ) {}
 
+/**
+ * What the setup phase did: names, exact versions, an integrity and closed
+ * words only. Every string is a closed set or a pattern of the plan's own, so
+ * no field can carry install output or any other free text.
+ */
+const SetupResult = Schema.Struct({
+	runtimes: Schema.Array(
+		Schema.Struct({
+			name: RuntimeName,
+			version: ExactVersion,
+		}).annotate({ description: "A runtime that was set up." }),
+	).annotate({ description: "The runtimes that were set up, in the order they finished. Empty when none had." }),
+	packageManager: Schema.optionalKey(
+		Schema.Struct({
+			name: PackageManagerName,
+			version: ExactVersion,
+			integrity: Schema.optionalKey(Integrity).annotateKey({
+				description: "The integrity the package manager was verified against. Absent when the plan named none.",
+			}),
+		}).annotate({ description: "The package manager that was set up." }),
+	).annotateKey({ description: "Absent when none was named or it did not finish." }),
+	install: Schema.optionalKey(
+		Schema.Struct({
+			mode: Schema.Literals(["frozen", "update"]).annotate({ description: "How the install ran." }),
+			ignoreScripts: Schema.Boolean.annotate({ description: "Whether lifecycle scripts were skipped." }),
+			cache: Schema.Literals(["exact", "partial", "miss", "off"]).annotate({
+				description:
+					"How the cache served the install: exact, a partial restore from another namespace, a miss, or off when the plan named no cache.",
+			}),
+		}).annotate({ description: "The dependency install that finished." }),
+	).annotateKey({ description: "Absent when none was named or it did not finish." }),
+}).annotate({
+	description:
+		"What the setup phase finished: runtimes, a package manager and an install, by name and exact version. After a failed setup it holds what finished.",
+});
+
 /** The run result. */
 export class RunResult extends Schema.Class<RunResult>("RunResult")(
 	Schema.Struct({
@@ -75,6 +112,9 @@ export class RunResult extends Schema.Class<RunResult>("RunResult")(
 				sha: Schema.String.annotate({ description: "The commit the ref resolved to." }),
 			}).annotate({ description: "What was checked out." }),
 		).annotateKey({ description: "Absent when the plan named no checkout or the checkout did not happen." }),
+		setup: Schema.optionalKey(SetupResult).annotateKey({
+			description: "Absent when the plan named no setup.",
+		}),
 		operations: Schema.Array(OperationResult).annotate({ description: "One entry per operation, in plan order." }),
 	}).annotate({
 		title: "Silk run result",

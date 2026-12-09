@@ -3,6 +3,7 @@ import { Effect, Schema } from "effect";
 import { PlanIdentity } from "../../../src/contract/identity.js";
 import type { IssuePath } from "../../../src/contract/plan.js";
 import { KEY_ELLIPSIS, MAX_KEY_LENGTH, Plan, boundKey, decodePlan, issuePaths } from "../../../src/contract/plan.js";
+import { EXACT_VERSION, INTEGRITY, NAMESPACE } from "../../../src/contract/setup.js";
 
 /**
  * The plan contract, spec section 7.1: every rule has a refusal below that
@@ -46,7 +47,7 @@ const withCheckout = (plan: Json, fields: Json): Json => ({
 });
 
 const refusals: ReadonlyArray<readonly [string, (plan: Json) => Json]> = [
-	["an unknown top-level key", (p) => ({ ...p, setup: {} })],
+	["an unknown top-level key", (p) => ({ ...p, tools: {} })],
 	["an unknown key inside an operation", (p) => withOp(p, { output: "tail" })],
 	["an unknown key inside checkout", (p) => ({ ...p, checkout: { ...p.checkout, token: "x" } })],
 	["a $schema that is not PlanIdentity.$id", (p) => ({ ...p, $schema: "https://example.com/plan.json" })],
@@ -120,6 +121,194 @@ describe("decodePlan", () => {
 			assert.strictEqual(plan.checkout?.depth, 0);
 			assert.strictEqual(plan.operations[0]?.cwd, "packages/a");
 			assert.deepStrictEqual(plan.operations[0]?.env, { CI: "true" });
+		}),
+	);
+});
+
+/** A setup that names everything: both the runtime and the package manager it needs, and an install. */
+const setupFull: Json = {
+	runtimes: [{ name: "node", version: "24.11.0" }],
+	packageManager: { name: "pnpm", version: "10.20.0", integrity: `sha512-${"A".repeat(86)}==` },
+	install: { mode: "frozen", ignoreScripts: true },
+};
+
+/** The paths a plan refused for `plan` decodes to. */
+const refusedAt = (plan: Json) =>
+	Effect.map(Effect.flip(decodePlan(plan)), (error) => {
+		assert.isTrue(Schema.isSchemaError(error), `expected a SchemaError, got ${String(error)}`);
+		return issuePaths(error);
+	});
+
+describe("setup and cache", () => {
+	const withSetup = (setup: Json): Json => ({ ...valid, setup });
+	const withCache = (cache: Json, setup: Json = setupFull): Json => ({ ...valid, setup, cache });
+	const key = (name: string) => ({ _tag: "Key", name }) as const;
+	const index = (at: number) => ({ _tag: "Index", index: at }) as const;
+	const other = (name: string) => ({ _tag: "Other", name }) as const;
+
+	it.effect("decodes a plan with a full setup and a cache", () =>
+		Effect.gen(function* () {
+			const plan = yield* decodePlan(withCache({ write: "deps", read: ["deps", "main"] }));
+			assert.strictEqual(plan.setup?.runtimes?.[0]?.version, "24.11.0");
+			assert.strictEqual(plan.setup?.packageManager?.name, "pnpm");
+			assert.strictEqual(plan.setup?.install?.ignoreScripts, true);
+			assert.strictEqual(plan.cache?.write, "deps");
+			assert.deepStrictEqual([...(plan.cache?.read ?? [])], ["deps", "main"]);
+		}),
+	);
+
+	it.effect("leaves both absent when the plan names neither: left out means not set up", () =>
+		Effect.gen(function* () {
+			const plan = yield* decodePlan(valid);
+			assert.isUndefined(plan.setup);
+			assert.isUndefined(plan.cache);
+		}),
+	);
+
+	it.effect("decodes a setup of runtimes alone", () =>
+		Effect.gen(function* () {
+			const plan = yield* decodePlan(withSetup({ runtimes: [{ name: "deno", version: "2.5.0" }] }));
+			assert.isUndefined(plan.setup?.packageManager);
+			assert.isUndefined(plan.setup?.install);
+		}),
+	);
+
+	it("shares the version, integrity and namespace patterns with the plan document", () => {
+		const document = JSON.stringify(Schema.toJsonSchemaDocument(Plan));
+		// The pattern text as JSON writes it, so a drifted pattern in the document is a failure here.
+		for (const pattern of [EXACT_VERSION, INTEGRITY, NAMESPACE]) {
+			assert.include(document, JSON.stringify(pattern.source).slice(1, -1));
+		}
+		assert.include(document, '"setup"');
+		assert.include(document, '"cache"');
+		assert.notMatch(document, /wall[- ]clock/i);
+	});
+
+	const refusalsAt: ReadonlyArray<readonly [string, Json, ReadonlyArray<ReadonlyArray<unknown>>]> = [
+		// The rules about setup's own fields report at `setup`.
+		["an empty setup", withSetup({}), [[key("setup")]]],
+		[
+			"an install without a package manager",
+			withSetup({ runtimes: setupFull.runtimes, install: setupFull.install }),
+			[[key("setup")]],
+		],
+		[
+			"a pnpm package manager without a node runtime",
+			withSetup({ ...setupFull, runtimes: [{ name: "bun", version: "1.3.0" }] }),
+			[[key("setup")]],
+		],
+		[
+			"an npm package manager with no runtimes",
+			withSetup({ packageManager: { name: "npm", version: "11.0.0" } }),
+			[[key("setup")]],
+		],
+		[
+			"a bun package manager without the bun runtime",
+			withSetup({ ...setupFull, packageManager: { name: "bun", version: "1.3.0" } }),
+			[[key("setup")]],
+		],
+		[
+			"a bun package manager at another version than the bun runtime",
+			withSetup({
+				runtimes: [{ name: "bun", version: "1.3.1" }],
+				packageManager: { name: "bun", version: "1.3.0" },
+			}),
+			[[key("setup")]],
+		],
+		[
+			"two runtimes of one name",
+			withSetup({
+				runtimes: [
+					{ name: "node", version: "24.11.0" },
+					{ name: "node", version: "22.0.0" },
+				],
+			}),
+			[[key("setup"), key("runtimes")]],
+		],
+		["an empty runtimes list", withSetup({ runtimes: [] }), [[key("setup"), key("runtimes")]]],
+		// The rules about the cache report at `cache`.
+		[
+			"a cache with no install to cache",
+			withCache({ write: "deps", read: [] }, { runtimes: setupFull.runtimes }),
+			[[key("cache")]],
+		],
+		["a cache and no setup at all", { ...valid, cache: { write: "deps", read: [] } }, [[key("cache")]]],
+		["a cache that can do nothing", withCache({ read: [] }), [[key("cache")]]],
+		// Field-level refusals carry their own path, down to the field.
+		[
+			"a version range in a runtime",
+			withSetup({ runtimes: [{ name: "node", version: "^24.11.0" }] }),
+			[[key("setup"), key("runtimes"), index(0), key("version")]],
+		],
+		[
+			"auto as the package manager",
+			withSetup({ ...setupFull, packageManager: "auto" }),
+			[[key("setup"), key("packageManager")]],
+		],
+		[
+			"a wrong integrity",
+			withSetup({ ...setupFull, packageManager: { name: "pnpm", version: "10.20.0", integrity: "sha256-x" } }),
+			[[key("setup"), key("packageManager"), key("integrity")]],
+		],
+		[
+			"an install mode that is not one",
+			withSetup({ ...setupFull, install: { mode: "clean", ignoreScripts: true } }),
+			[[key("setup"), key("install"), key("mode")]],
+		],
+		[
+			"an install that leaves ignoreScripts out",
+			withSetup({ ...setupFull, install: { mode: "frozen" } }),
+			[[key("setup"), key("install"), key("ignoreScripts")]],
+		],
+		["a write namespace in upper case", withCache({ write: "Main", read: [] }), [[key("cache"), key("write")]]],
+		["a namespace read twice", withCache({ read: ["a", "a"] }), [[key("cache"), key("read")]]],
+		// An unknown key is data: carried as Other, at the depth it was written.
+		["an unknown key in setup", withSetup({ ...setupFull, tools: [] }), [[key("setup"), other("tools")]]],
+		[
+			"an unknown key in a runtime",
+			withSetup({ runtimes: [{ name: "node", version: "24.11.0", arch: "arm64" }] }),
+			[[key("setup"), key("runtimes"), index(0), other("arch")]],
+		],
+		[
+			"an unknown key in the package manager",
+			withSetup({ ...setupFull, packageManager: { name: "pnpm", version: "10.20.0", registry: "x" } }),
+			[[key("setup"), key("packageManager"), other("registry")]],
+		],
+		[
+			"an unknown key in install",
+			withSetup({ ...setupFull, install: { mode: "frozen", ignoreScripts: true, args: [] } }),
+			[[key("setup"), key("install"), other("args")]],
+		],
+		["an unknown key in cache", withCache({ write: "deps", read: [], ttl: 1 }), [[key("cache"), other("ttl")]]],
+	];
+
+	for (const [label, plan, expected] of refusalsAt) {
+		it.effect(`refuses ${label}, at the path it names`, () =>
+			Effect.gen(function* () {
+				assert.deepStrictEqual(yield* refusedAt(plan), expected);
+			}),
+		);
+	}
+
+	it.effect("names the fields of the new sections as contract keys, not as plan text", () =>
+		Effect.gen(function* () {
+			// `ignoreScripts`, `integrity`, `mode`, `read` and `write` are Key at any depth, like every other field.
+			for (const name of ["setup", "cache", "runtimes", "packageManager", "install", "version", "integrity"]) {
+				assert.deepStrictEqual(
+					issuePaths(yield* Effect.flip(decodePlan({ ...valid, [name]: 1 })))[0]?.at(-1),
+					key(name),
+					name,
+				);
+			}
+		}),
+	);
+
+	it.effect("refuses auto in runtimes and in packageManager: there is no auto", () =>
+		Effect.gen(function* () {
+			assert.deepStrictEqual(yield* refusedAt(withSetup({ runtimes: "auto" })), [[key("setup"), key("runtimes")]]);
+			assert.deepStrictEqual(yield* refusedAt(withSetup({ runtimes: ["auto"] })), [
+				[key("setup"), key("runtimes"), index(0)],
+			]);
 		}),
 	);
 });

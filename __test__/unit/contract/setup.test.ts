@@ -1,0 +1,340 @@
+import { assert, describe, it } from "@effect/vitest";
+import { Effect, Schema } from "effect";
+import {
+	EXACT_VERSION,
+	INTEGRITY,
+	MAX_READ_NAMESPACES,
+	NAMESPACE,
+	PackageManagerName,
+	PlanCache,
+	PlanSetup,
+	RuntimeName,
+	SetupInstall,
+	SetupPackageManager,
+	SetupRuntime,
+} from "../../../src/contract/setup.js";
+
+/**
+ * The `setup` and `cache` sections of a plan, as the contract states them:
+ * every pattern, every closed set and every field rule has a refusal below that
+ * fails without it. The cross-field rules are tested through the whole plan in
+ * `plan.test.ts`, where the decode-failure path is part of what they promise.
+ */
+
+// biome-ignore lint/suspicious/noExplicitAny: fixtures are deliberately loose JSON
+type Json = any;
+
+/** A well-formed integrity: 64 bytes of base64 is 86 characters and `==`. */
+const INTEGRITY_VALUE = `sha512-${"A".repeat(86)}==`;
+
+const decodeStrict = (schema: Schema.Top, input: unknown) =>
+	Schema.decodeUnknownEffect(schema as Schema.Decoder<unknown>, { onExcessProperty: "error" })(input);
+
+/** Asserts a decode refuses, flipping so a defect fails the test rather than passing as a refusal. */
+const refuses = (schema: Schema.Top, input: unknown) =>
+	Effect.gen(function* () {
+		const error = yield* Effect.flip(decodeStrict(schema, input));
+		assert.isTrue(Schema.isSchemaError(error), `expected a SchemaError, got ${String(error)}`);
+	});
+
+describe("EXACT_VERSION", () => {
+	for (const version of ["24.11.0", "0.0.0", "10.20.1", "1.2.3-rc.1", "1.2.3-beta", "1.0.0-0.3.7"]) {
+		it(`accepts ${JSON.stringify(version)}`, () => {
+			assert.isTrue(EXACT_VERSION.test(version));
+		});
+	}
+	for (const version of [
+		"24",
+		"24.11",
+		"^24.11.0",
+		"~24.11.0",
+		">=24.11.0",
+		"24.11.0+build",
+		"v24.11.0",
+		"24.11.0 ",
+		" 24.11.0",
+		"24.11.0\n",
+		"24.x.0",
+		"latest",
+		"auto",
+		"",
+		"1.2.3-",
+		"1.2.3-a..b",
+	]) {
+		it(`refuses ${JSON.stringify(version)}`, () => {
+			assert.isFalse(EXACT_VERSION.test(version));
+		});
+	}
+	it("carries the u flag, so the JSON Schema generator emits it", () => {
+		assert.strictEqual(EXACT_VERSION.flags, "u");
+	});
+});
+
+describe("INTEGRITY", () => {
+	it("accepts a sha512 SRI of 86 base64 characters and ==", () => {
+		assert.isTrue(INTEGRITY.test(INTEGRITY_VALUE));
+		assert.isTrue(INTEGRITY.test(`sha512-${"aZ09+/".repeat(14)}aZ==`));
+	});
+	for (const [label, value] of [
+		["a sha256 digest", `sha256-${"A".repeat(43)}=`],
+		["a sha1 digest", `sha1-${"A".repeat(27)}=`],
+		["85 characters", `sha512-${"A".repeat(85)}==`],
+		["87 characters", `sha512-${"A".repeat(87)}==`],
+		["no padding", `sha512-${"A".repeat(88)}`],
+		["one padding character", `sha512-${"A".repeat(87)}=`],
+		["a url-safe alphabet", `sha512-${"-".repeat(86)}==`],
+		["a trailing newline", `${INTEGRITY_VALUE}\n`],
+		["a leading space", ` ${INTEGRITY_VALUE}`],
+		["a second digest", `${INTEGRITY_VALUE} ${INTEGRITY_VALUE}`],
+		["an empty string", ""],
+	] as const) {
+		it(`refuses ${label}`, () => {
+			assert.isFalse(INTEGRITY.test(value));
+		});
+	}
+});
+
+describe("NAMESPACE", () => {
+	for (const name of ["main", "deps", "a", "0", "node_modules", "pnpm.store", "a1.b2_c3", "a".repeat(63)]) {
+		it(`accepts ${JSON.stringify(name)}`, () => {
+			assert.isTrue(NAMESPACE.test(name));
+		});
+	}
+	for (const name of [
+		"Main",
+		"a-b",
+		"a/b",
+		"a b",
+		".a",
+		"_a",
+		"",
+		"a".repeat(64),
+		"a\nb",
+		"a\n",
+		"::set-output",
+		"a%0Ab",
+	]) {
+		it(`refuses ${JSON.stringify(name)}`, () => {
+			assert.isFalse(NAMESPACE.test(name));
+		});
+	}
+	it("allows at most 8 namespaces to be read", () => {
+		assert.strictEqual(MAX_READ_NAMESPACES, 8);
+	});
+});
+
+describe("RuntimeName and PackageManagerName", () => {
+	it.effect("are closed sets, and neither has an auto", () =>
+		Effect.gen(function* () {
+			for (const name of ["node", "bun", "deno"]) {
+				yield* decodeStrict(RuntimeName, name);
+			}
+			for (const name of ["npm", "pnpm", "bun"]) {
+				yield* decodeStrict(PackageManagerName, name);
+			}
+			for (const name of ["auto", "yarn", "python", "Node", ""]) {
+				yield* refuses(RuntimeName, name);
+			}
+			for (const name of ["auto", "yarn", "deno", "PNPM", ""]) {
+				yield* refuses(PackageManagerName, name);
+			}
+		}),
+	);
+});
+
+describe("SetupRuntime", () => {
+	it.effect("decodes a name and an exact version", () =>
+		Effect.gen(function* () {
+			const runtime = yield* decodeStrict(SetupRuntime, { name: "node", version: "24.11.0" });
+			assert.deepStrictEqual({ ...(runtime as SetupRuntime) }, { name: "node", version: "24.11.0" });
+		}),
+	);
+	for (const [label, input] of [
+		["a version range", { name: "node", version: "^24.11.0" }],
+		["a major-only version", { name: "node", version: "24" }],
+		["a version with build metadata", { name: "node", version: "24.11.0+build" }],
+		["a missing version", { name: "node" }],
+		["a missing name", { version: "24.11.0" }],
+		["auto as a version", { name: "node", version: "auto" }],
+		["a name that is not a runtime", { name: "python", version: "3.13.0" }],
+		["an unknown key", { name: "node", version: "24.11.0", arch: "arm64" }],
+	] as const) {
+		it.effect(`refuses ${label}`, () => refuses(SetupRuntime, input));
+	}
+});
+
+describe("SetupPackageManager", () => {
+	it.effect("decodes a name and a version, with or without an integrity", () =>
+		Effect.gen(function* () {
+			const bare = yield* decodeStrict(SetupPackageManager, { name: "pnpm", version: "10.20.0" });
+			assert.isUndefined((bare as SetupPackageManager).integrity);
+			const pinned = yield* decodeStrict(SetupPackageManager, {
+				name: "pnpm",
+				version: "10.20.0",
+				integrity: INTEGRITY_VALUE,
+			});
+			assert.strictEqual((pinned as SetupPackageManager).integrity, INTEGRITY_VALUE);
+		}),
+	);
+	for (const [label, input] of [
+		["a sha256 integrity", { name: "pnpm", version: "10.20.0", integrity: `sha256-${"A".repeat(43)}=` }],
+		["an integrity of the wrong length", { name: "pnpm", version: "10.20.0", integrity: `sha512-${"A".repeat(85)}==` }],
+		["a version range", { name: "pnpm", version: "^10.20.0" }],
+		["a name that is not a package manager", { name: "yarn", version: "4.0.0" }],
+		["deno as a package manager", { name: "deno", version: "2.0.0" }],
+		["an unknown key", { name: "pnpm", version: "10.20.0", registry: "https://example.com" }],
+	] as const) {
+		it.effect(`refuses ${label}`, () => refuses(SetupPackageManager, input));
+	}
+});
+
+describe("SetupInstall", () => {
+	it.effect("decodes both modes, with both fields", () =>
+		Effect.gen(function* () {
+			for (const mode of ["frozen", "update"]) {
+				const install = yield* decodeStrict(SetupInstall, { mode, ignoreScripts: false });
+				assert.strictEqual((install as SetupInstall).mode, mode);
+			}
+		}),
+	);
+	for (const [label, input] of [
+		["a missing mode", { ignoreScripts: true }],
+		["a missing ignoreScripts", { mode: "frozen" }],
+		["a mode that is not frozen or update", { mode: "clean", ignoreScripts: true }],
+		["a non-boolean ignoreScripts", { mode: "frozen", ignoreScripts: "true" }],
+		["an unknown key", { mode: "frozen", ignoreScripts: true, args: ["--force"] }],
+	] as const) {
+		it.effect(`refuses ${label}`, () => refuses(SetupInstall, input));
+	}
+});
+
+describe("PlanSetup", () => {
+	const node = { name: "node", version: "24.11.0" };
+	const pnpm = { name: "pnpm", version: "10.20.0" };
+	const install = { mode: "frozen", ignoreScripts: true };
+	const full: Json = { runtimes: [node], packageManager: pnpm, install };
+
+	it.effect("decodes every part, and each part alone where it needs nothing else", () =>
+		Effect.gen(function* () {
+			const setup = (yield* decodeStrict(PlanSetup, full)) as PlanSetup;
+			assert.strictEqual(setup.runtimes?.[0]?.name, "node");
+			assert.strictEqual(setup.packageManager?.name, "pnpm");
+			assert.strictEqual(setup.install?.mode, "frozen");
+			yield* decodeStrict(PlanSetup, { runtimes: [node] });
+			yield* decodeStrict(PlanSetup, { runtimes: [node], packageManager: pnpm });
+			yield* decodeStrict(PlanSetup, { runtimes: [node, { name: "bun", version: "1.3.0" }] });
+		}),
+	);
+
+	for (const [label, input] of [
+		["an empty setup", {}],
+		["an empty runtimes list", { runtimes: [] }],
+		["two runtimes of the same name", { runtimes: [node, { name: "node", version: "22.0.0" }] }],
+		["the same runtime twice", { runtimes: [node, node] }],
+		["auto as runtimes", { runtimes: "auto" }],
+		["auto as the package manager", { runtimes: [node], packageManager: "auto" }],
+		["a version range in a runtime", { runtimes: [{ name: "node", version: "^24.11.0" }] }],
+		["an unknown key in setup", { runtimes: [node], tools: [] }],
+		["an unknown key in a runtime", { runtimes: [{ ...node, arch: "arm64" }] }],
+		["an unknown key in the package manager", { runtimes: [node], packageManager: { ...pnpm, registry: "x" } }],
+		["an unknown key in install", { runtimes: [node], packageManager: pnpm, install: { ...install, args: [] } }],
+		["install without a package manager", { runtimes: [node], install }],
+		["a pnpm package manager with no runtimes", { packageManager: pnpm }],
+		[
+			"a pnpm package manager and no node runtime",
+			{ runtimes: [{ name: "bun", version: "1.3.0" }], packageManager: pnpm },
+		],
+		[
+			"an npm package manager and no node runtime",
+			{ runtimes: [{ name: "deno", version: "2.0.0" }], packageManager: { name: "npm", version: "11.0.0" } },
+		],
+		["a bun package manager with no runtimes", { packageManager: { name: "bun", version: "1.3.0" } }],
+		[
+			"a bun package manager and no bun runtime",
+			{ runtimes: [node], packageManager: { name: "bun", version: "1.3.0" } },
+		],
+		[
+			"a bun package manager at another version than the bun runtime",
+			{ runtimes: [{ name: "bun", version: "1.3.1" }], packageManager: { name: "bun", version: "1.3.0" } },
+		],
+	] as const) {
+		it.effect(`refuses ${label}`, () => refuses(PlanSetup, input));
+	}
+
+	it.effect("accepts a bun package manager at the bun runtime's version", () =>
+		Effect.gen(function* () {
+			const bun = { name: "bun", version: "1.3.0" };
+			yield* decodeStrict(PlanSetup, { runtimes: [bun], packageManager: bun, install });
+			yield* decodeStrict(PlanSetup, { runtimes: [node, bun], packageManager: bun });
+		}),
+	);
+
+	it.effect("accepts an npm or a pnpm package manager whenever node is among the runtimes", () =>
+		Effect.gen(function* () {
+			const bun = { name: "bun", version: "1.3.0" };
+			yield* decodeStrict(PlanSetup, { runtimes: [bun, node], packageManager: { name: "npm", version: "11.0.0" } });
+			yield* decodeStrict(PlanSetup, { runtimes: [bun, node], packageManager: pnpm });
+		}),
+	);
+});
+
+describe("PlanCache", () => {
+	it.effect("decodes a write namespace with reads, either alone, and reads only", () =>
+		Effect.gen(function* () {
+			const both = (yield* decodeStrict(PlanCache, { write: "deps", read: ["deps", "main"] })) as PlanCache;
+			assert.strictEqual(both.write, "deps");
+			assert.deepStrictEqual([...both.read], ["deps", "main"]);
+			const writeOnly = (yield* decodeStrict(PlanCache, { write: "deps", read: [] })) as PlanCache;
+			assert.strictEqual(writeOnly.read.length, 0);
+			const readOnly = (yield* decodeStrict(PlanCache, { read: ["main"] })) as PlanCache;
+			assert.isUndefined(readOnly.write);
+		}),
+	);
+
+	it.effect("accepts exactly the most namespaces a cache may read", () =>
+		Effect.gen(function* () {
+			const names = Array.from({ length: MAX_READ_NAMESPACES }, (_, at) => `ns${at}`);
+			yield* decodeStrict(PlanCache, { read: names });
+		}),
+	);
+
+	for (const [label, input] of [
+		["a cache that can do nothing: no write and no read", { read: [] }],
+		["a missing read", { write: "deps" }],
+		[
+			"more namespaces to read than the limit",
+			{ read: Array.from({ length: MAX_READ_NAMESPACES + 1 }, (_, at) => `ns${at}`) },
+		],
+		["a namespace read twice", { read: ["main", "main"] }],
+		["a write namespace in upper case", { write: "Main", read: [] }],
+		["a write namespace with a dash", { write: "a-b", read: [] }],
+		["a read namespace with a slash", { read: ["a/b"] }],
+		["a write namespace of 64 characters", { write: "a".repeat(64), read: [] }],
+		["an unknown key", { write: "deps", read: [], ttl: 7 }],
+	] as const) {
+		it.effect(`refuses ${label}`, () => refuses(PlanCache, input));
+	}
+});
+
+describe("the generated document", () => {
+	const document = JSON.stringify(Schema.toJsonSchemaDocument(PlanSetup));
+	const cacheDocument = JSON.stringify(Schema.toJsonSchemaDocument(PlanCache));
+
+	it("carries the version, integrity and namespace patterns, so a consumer can check them without this code", () => {
+		for (const pattern of [EXACT_VERSION, INTEGRITY]) {
+			assert.include(document, JSON.stringify(pattern.source).slice(1, -1));
+		}
+		assert.include(cacheDocument, JSON.stringify(NAMESPACE.source).slice(1, -1));
+	});
+
+	it("states what JSON Schema can state: a non-empty runtimes list, and the read limit and uniqueness", () => {
+		assert.include(document, '"minItems":1');
+		assert.include(cacheDocument, `"maxItems":${MAX_READ_NAMESPACES}`);
+		assert.include(cacheDocument, '"uniqueItems":true');
+	});
+
+	it("says no wall clock and no auto", () => {
+		assert.notMatch(`${document}${cacheDocument}`, /wall[- ]clock/i);
+		assert.notInclude(`${document}${cacheDocument}`, '"auto"');
+	});
+});

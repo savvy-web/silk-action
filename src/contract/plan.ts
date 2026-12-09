@@ -18,6 +18,7 @@
 import type { Effect } from "effect";
 import { Schema, SchemaIssue } from "effect";
 import { PlanIdentity } from "./identity.js";
+import { PlanCache, PlanSetup, SetupInstall, SetupPackageManager, SetupRuntime } from "./setup.js";
 
 /** The checkout depth used when a plan's `checkout` omits `depth`. */
 export const DEFAULT_CHECKOUT_DEPTH = 1;
@@ -94,6 +95,13 @@ export class Plan extends Schema.Class<Plan>("Plan")(
 		checkout: Schema.optionalKey(PlanCheckout).annotateKey({
 			description: "What to check out. Absent means no checkout and an empty workspace.",
 		}),
+		setup: Schema.optionalKey(PlanSetup).annotateKey({
+			description:
+				"What to set up after the checkout and before the operations: runtimes, a package manager, an install. Absent means nothing is set up.",
+		}),
+		cache: Schema.optionalKey(PlanCache).annotateKey({
+			description: "The dependency cache the install reads and writes. Needs setup.install. Absent means no cache.",
+		}),
 		failFast: Schema.optionalKey(Schema.Boolean).annotateKey({
 			description:
 				"Default false: every operation runs even after an earlier one failed. True: the rest are reported skipped.",
@@ -117,10 +125,21 @@ export class Plan extends Schema.Class<Plan>("Plan")(
 					{ description: "Operation ids are unique within the plan." },
 				),
 			),
-	}).annotate({
-		title: "Silk plan",
-		description: "A plan for the silk-action executor: what to check out and the operations to run, in order.",
-	}),
+	})
+		.annotate({
+			title: "Silk plan",
+			description:
+				"A plan for the silk-action executor: what to check out, what to set up, and the operations to run, in order.",
+		})
+		.check(
+			Schema.makeFilter(
+				(plan) =>
+					plan.cache !== undefined && plan.setup?.install === undefined
+						? { path: ["cache"], issue: "cache needs setup.install" }
+						: undefined,
+				{ description: "A cache needs setup.install: the cache is the install's." },
+			),
+		),
 ) {}
 
 /**
@@ -150,7 +169,7 @@ export const KEY_ELLIPSIS = "\u2026";
  * inert, bounded here by {@link boundKey}.
  *
  * **The test for `Key` is by name, not by position.** The set of names is every
- * field of {@link Plan}, {@link PlanCheckout} and {@link RunOperation}, read from
+ * field of {@link Plan}, {@link PlanCheckout}, {@link RunOperation} and the setup and cache classes, read from
  * their schemas, whatever the depth. So a misplaced contract name (a top-level
  * `command`) or an `env` variable that is called like a field (`id`) is a `Key`
  * and is shown unquoted, like a field; any other name is `Other` and is shown
@@ -171,6 +190,11 @@ const KNOWN_KEYS: ReadonlySet<string> = new Set([
 	...Object.keys(Plan.fields),
 	...Object.keys(PlanCheckout.fields),
 	...Object.keys(RunOperation.fields),
+	...Object.keys(PlanSetup.fields),
+	...Object.keys(SetupRuntime.fields),
+	...Object.keys(SetupPackageManager.fields),
+	...Object.keys(SetupInstall.fields),
+	...Object.keys(PlanCache.fields),
 ]);
 
 /**

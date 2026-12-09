@@ -32,6 +32,129 @@
 			"title": "Plan checkout",
 			"description": "The ref and commit to check out before the operations run."
 		},
+		"SetupRuntimeEncoded": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string",
+					"enum": ["node", "bun", "deno"],
+					"description": "A runtime to set up: node, bun or deno."
+				},
+				"version": {
+					"type": "string",
+					"pattern": "^\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+					"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
+				}
+			},
+			"required": ["name", "version"],
+			"additionalProperties": false,
+			"title": "Setup runtime",
+			"description": "A runtime to install at an exact version."
+		},
+		"SetupPackageManagerEncoded": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string",
+					"enum": ["npm", "pnpm", "bun"],
+					"description": "A package manager to set up: npm, pnpm or bun."
+				},
+				"version": {
+					"type": "string",
+					"pattern": "^\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+					"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
+				},
+				"integrity": {
+					"type": "string",
+					"pattern": "^sha512-[A-Za-z0-9+/]{86}==$",
+					"description": "A sha512 subresource integrity string (sha512- and 86 base64 characters followed by ==).",
+					"allOf": [
+						{
+							"description": "The integrity the downloaded package manager must have. Absent means the version alone pins it."
+						}
+					]
+				}
+			},
+			"required": ["name", "version"],
+			"additionalProperties": false,
+			"title": "Setup package manager",
+			"description": "The package manager to install at an exact version."
+		},
+		"SetupInstallEncoded": {
+			"type": "object",
+			"properties": {
+				"mode": {
+					"type": "string",
+					"enum": ["frozen", "update"],
+					"description": "frozen installs exactly what the lockfile says and fails when it is out of date. update may change the lockfile."
+				},
+				"ignoreScripts": {
+					"type": "boolean",
+					"description": "True skips the dependencies' lifecycle scripts."
+				}
+			},
+			"required": ["mode", "ignoreScripts"],
+			"additionalProperties": false,
+			"title": "Setup install",
+			"description": "Install the project's dependencies with the package manager. Both fields are required."
+		},
+		"PlanSetupEncoded": {
+			"type": "object",
+			"properties": {
+				"runtimes": {
+					"type": "array",
+					"description": "The runtimes to install. At least one, and a name appears once.",
+					"minItems": 1,
+					"allOf": [
+						{
+							"description": "Left out means no runtime is set up."
+						}
+					],
+					"items": {
+						"$ref": "#/$defs/SetupRuntimeEncoded"
+					}
+				},
+				"packageManager": {
+					"$ref": "#/$defs/SetupPackageManagerEncoded"
+				},
+				"install": {
+					"$ref": "#/$defs/SetupInstallEncoded"
+				}
+			},
+			"additionalProperties": false,
+			"title": "Plan setup",
+			"description": "What to set up before the operations run, always in this order: runtimes, package manager, install. A part left out is not set up. Every version is exact."
+		},
+		"PlanCacheEncoded": {
+			"type": "object",
+			"properties": {
+				"write": {
+					"type": "string",
+					"pattern": "^[a-z0-9][a-z0-9._]{0,62}$",
+					"description": "A cache namespace: lower-case letters, digits, dots and underscores, 1 to 63 characters, starting with a letter or digit.",
+					"allOf": [
+						{
+							"description": "The namespace to save the install's cache under after a successful install. Left out means none is saved."
+						}
+					]
+				},
+				"read": {
+					"type": "array",
+					"description": "The namespaces to restore from, in order, when the cache is not found under write. At most 8, each once.",
+					"maxItems": 8,
+					"uniqueItems": true,
+					"items": {
+						"type": "string",
+						"pattern": "^[a-z0-9][a-z0-9._]{0,62}$",
+						"description": "A cache namespace: lower-case letters, digits, dots and underscores, 1 to 63 characters, starting with a letter or digit."
+					}
+				}
+			},
+			"required": ["read"],
+			"additionalProperties": false,
+			"title": "Plan cache",
+			"description": "The namespaces the dependency install's cache is written to and read from. Needs setup.install, and write or at least one read."
+		},
 		"RunOperationEncoded": {
 			"type": "object",
 			"properties": {
@@ -107,6 +230,12 @@
 				"checkout": {
 					"$ref": "#/$defs/PlanCheckoutEncoded"
 				},
+				"setup": {
+					"$ref": "#/$defs/PlanSetupEncoded"
+				},
+				"cache": {
+					"$ref": "#/$defs/PlanCacheEncoded"
+				},
 				"failFast": {
 					"type": "boolean",
 					"allOf": [
@@ -126,7 +255,7 @@
 			"required": ["$schema", "id", "operations"],
 			"additionalProperties": false,
 			"title": "Silk plan",
-			"description": "A plan for the silk-action executor: what to check out and the operations to run, in order."
+			"description": "A plan for the silk-action executor: what to check out, what to set up, and the operations to run, in order."
 		}
 	}
 }
