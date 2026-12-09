@@ -578,8 +578,13 @@ describe("DependencyCache deadlines (on the test clock)", () => {
 		Effect.scoped(
 			Effect.gen(function* () {
 				const entered = yield* Deferred.make<void>();
+				const interrupted = yield* Deferred.make<void>();
 				const cache = recordingCache({
-					save: () => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never)),
+					save: () =>
+						Deferred.succeed(entered, undefined).pipe(
+							Effect.andThen(Effect.never),
+							Effect.onInterrupt(() => Deferred.succeed(interrupted, undefined)),
+						),
 				});
 				const fs = yield* FileSystem.FileSystem;
 				const store = yield* fs.makeTempDirectoryScoped({ prefix: "silk-cache-store-" });
@@ -599,6 +604,8 @@ describe("DependencyCache deadlines (on the test clock)", () => {
 					_tag: "Failed",
 					problem: { operation: "save", reason: "timeout" },
 				});
+				// The work was interrupted, not left running behind the answer.
+				yield* Deferred.await(interrupted);
 			}),
 		).pipe(Effect.provide(NodeServices.layer)),
 	);

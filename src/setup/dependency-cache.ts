@@ -37,7 +37,9 @@
  * a restore that went wrong reads as a miss. A restore that did not complete leaves **no state**, so `post` never
  * saves a store that may be half extracted. Each member is abandoned at its deadline ({@link RESTORE_DEADLINE},
  * {@link SAVE_DEADLINE}): the kit sets no timeout of its own on a request, so without one a hung service could
- * hold the job past its own limit. A problem is a closed set (an operation and a reason, and the
+ * hold the job past its own limit. The deadline interrupts the work and the kit's `tar` is sent `SIGTERM`, which
+ * ends a real `tar`; a child of the cache step that ignores `SIGTERM` is not force-killed by this build (the kit
+ * spawns it with no kill grace), so the deadline cannot end it. A problem is a closed set (an operation and a reason, and the
  * HTTP status when the backend gave one): nothing the backend said is carried.
  *
  * Imports only from `src/setup/` and `src/contract/`.
@@ -228,8 +230,8 @@ interface DependencyCacheShape {
  * The kit's Twirp call retries a transport fault four times (about 24 seconds of backoff) and sets no timeout
  * of its own on a request, so a connection that is accepted and never answered holds one attempt for five minutes
  * (Node's `fetch`). Without a deadline a hung service could hold the job past its `timeout-minutes`, and a cache
- * failure would fail the run. Ten minutes follows the stock cache action's limit on a download. A kit-side
- * per-request timeout is the real fix; this is the net under it.
+ * failure would fail the run. Ten minutes is this action's own figure. A kit-side per-request timeout is the
+ * real fix; this is the net under it.
  */
 export const RESTORE_DEADLINE = Duration.minutes(10);
 
