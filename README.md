@@ -80,7 +80,8 @@ With `plan`, nothing is fetched from the bot and nothing is posted to it, so the
 - name: List the operations
   env:
     RESULT: ${{ steps.silk.outputs.result }}
-  run: echo "$RESULT" | jq -r '.operations[] | "\(.id): \(.conclusion)"'
+  run: |
+    echo "$RESULT" | jq -r '.operations[] | "\(.id): \(.conclusion)"'
 ```
 
 The `conclusion` output is `success` or `failure`. The `result` output is the whole run result as JSON, including each operation's id, conclusion and exit code. Pass `result` to a script through `env:`, as above, never by writing `${{ steps.silk.outputs.result }}` into the script text: the payload holds values the plan chose, and a quote in one would break the script.
