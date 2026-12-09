@@ -160,6 +160,9 @@ describe("installDependencies", () => {
 						ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-secret",
 						ORDINARY: "kept",
 						GITHUB_OUTPUT: "/the/actions/own/output",
+						// A workflow's own `env:` reaches the action, so the install must overrule it in every spelling.
+						PNPM_CONFIG_PM_ON_FAIL: "download",
+						pnpm_config_pm_on_fail: "download",
 					},
 				});
 				const env = new Map(
@@ -182,9 +185,12 @@ describe("installDependencies", () => {
 				assert.strictEqual(env.get("NPM_CONFIG_UPDATE_NOTIFIER"), "false");
 				assert.strictEqual(env.get("NPM_CONFIG_FUND"), "false");
 				assert.strictEqual(env.get("HUSKY"), "0");
-				// pnpm 12 switches itself to the version a project's `packageManager` or `devEngines.packageManager`
+				// pnpm 12 may switch itself to the version a project's `packageManager` or `devEngines.packageManager`
 				// names. `error` makes it refuse a mismatch instead (probed against pnpm 12.10.1 for all three forms).
+				// pnpm reads the lowercase and the uppercase spelling, and the uppercase one wins when both are set,
+				// so both are `error` even though the action's own environment held `download` in both.
 				assert.strictEqual(env.get("pnpm_config_pm_on_fail"), "error");
+				assert.strictEqual(env.get("PNPM_CONFIG_PM_ON_FAIL"), "error");
 				assert.strictEqual(env.get("PATH"), "/prepended/a:/prepended/b:/usr/bin:/bin");
 				// The runner files are throwaway ones, not the action's own, and no operation's: an operation id
 				// matches ^[a-z0-9][a-z0-9-]*$, so a directory that starts with an underscore is none of theirs.
@@ -201,7 +207,7 @@ describe("installDependencies", () => {
 				const npmEnv = yield* npm.fs.readFileString(`${npm.out}/env`);
 				// The control: the install's other variables are there, so an empty file is not what passed.
 				assert.include(npmEnv, "HUSKY=0");
-				assert.notInclude(npmEnv, "pnpm_config_pm_on_fail");
+				assert.notInclude(npmEnv.toLowerCase(), "pnpm_config_pm_on_fail");
 
 				const bun = yield* arrange();
 				const runtime = yield* stageRuntime("bun", recording(bun.out));
@@ -211,7 +217,7 @@ describe("installDependencies", () => {
 				});
 				const bunEnv = yield* bun.fs.readFileString(`${bun.out}/env`);
 				assert.include(bunEnv, "HUSKY=0");
-				assert.notInclude(bunEnv, "pnpm_config_pm_on_fail");
+				assert.notInclude(bunEnv.toLowerCase(), "pnpm_config_pm_on_fail");
 			}),
 		),
 	);

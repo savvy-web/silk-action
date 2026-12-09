@@ -1,5 +1,5 @@
 import { readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assert, describe, it } from "@effect/vitest";
 
@@ -256,19 +256,22 @@ describe("contract purity", () => {
 });
 
 /**
- * What `src/setup/` may import from the rest of `src/`: its own directory, `src/contract/`, and exactly the
- * two modules it shares with the operations, `operations/child-env.ts` and `operations/spawn.ts`.
+ * Whether a specifier written in `src/setup/` reaches somewhere outside what setup may import.
  *
  * @remarks
  * Setup is meant to move to a shared package, and what it imports from the action goes with it. So the rule is
- * an allowlist: any other relative specifier (`bot/`, `steps/`, `program.ts`, `format.ts`, `operations/run.ts`, a
- * sibling directory added later) is a violation, however it is spelled. A specifier that is not relative is a
- * package, which the dependency-honesty test covers.
+ * an allowlist over the RESOLVED path, not the spelling: the specifier is resolved against `src/setup/` and the
+ * result must be inside `src/setup/` or `src/contract/`, or be exactly `operations/child-env` or
+ * `operations/spawn` (the two modules setup shares with the operations). `./../bot/reporter.js` and
+ * `../contract/../steps/setup.js` resolve to `src/bot/` and `src/steps/` and are refused. A specifier that is
+ * not relative is a package, which the dependency-honesty test covers.
  */
-const SETUP_MAY_IMPORT = /^\.\/|^\.\.\/contract\/|^\.\.\/operations\/(?:child-env|spawn)(?:\.js)?$/u;
-
-/** Whether a specifier written in `src/setup/` reaches somewhere outside the allowlist. */
-const leavesSetup = (specifier: string): boolean => specifier.startsWith(".") && !SETUP_MAY_IMPORT.test(specifier);
+const leavesSetup = (specifier: string): boolean => {
+	if (!specifier.startsWith(".")) return false;
+	const resolved = posix.normalize(posix.join("src/setup", specifier)).replace(/\.(?:js|ts)$/u, "");
+	const inside = resolved.startsWith("src/setup/") || resolved.startsWith("src/contract/");
+	return !(inside || resolved === "src/operations/child-env" || resolved === "src/operations/spawn");
+};
 
 describe("setup confinement", () => {
 	it("refuses every relative import outside the allowlist, and allows the allowlist (the control)", () => {
@@ -280,6 +283,9 @@ describe("setup confinement", () => {
 			"../format.js",
 			"../operations/run.js",
 			"../operations/child-env-extra.js",
+			"./../bot/reporter.js",
+			"../contract/../steps/setup.js",
+			"./../../src/steps/setup.js",
 			"../state.js",
 			"../schema/inputs.js",
 			"../../__test__/utils/runner.js",

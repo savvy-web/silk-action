@@ -10,8 +10,8 @@
  *
  * **The installed pnpm stays in charge.** The path does not stop pnpm 12 handing the command to another
  * version: it reads the project's `packageManager` or `devEngines.packageManager` and, when they name a
- * different version, downloads that pnpm and runs it. So a pnpm install also gets
- * `pnpm_config_pm_on_fail=error` ({@link PNPM_STAYS_IN_CHARGE}): a mismatch fails the install with
+ * different version, may download that pnpm and run it. So a pnpm install also gets
+ * `pnpm_config_pm_on_fail=error` and its uppercase spelling ({@link PNPM_STAYS_IN_CHARGE}): a mismatch fails the install with
  * `ERR_PNPM_BAD_PM_VERSION` and nothing is downloaded, and a repository whose pin agrees with the plan, or has
  * none, installs as before. `npm` and `bun` do not switch versions (`npm` only checks `devEngines` and warns
  * or fails). This covers the install only: a plan's own commands run `pnpm` in the repository's context.
@@ -56,19 +56,24 @@ const INSTALL_ENVIRONMENT = {
 } as const;
 
 /**
- * What keeps the installed pnpm in charge of the install: `pmOnFail` is `error`.
+ * What keeps the installed pnpm in charge of the install: `pmOnFail` is `error`, in both spellings pnpm reads.
  *
  * @remarks
  * pnpm 12 reads the project's `packageManager` field and `devEngines.packageManager` and, when they name
- * another version, downloads that version and hands the command to it (`onFail: "download"`, the default for a
- * `packageManager` field). That pnpm is not the one the plan named and the action installed and checked, yet
- * the result would still say it was. With `pmOnFail` set to `error` pnpm refuses instead
- * (`ERR_PNPM_BAD_PM_VERSION`, exit 1, nothing downloaded), whichever of those forms the project uses. A pin that
- * agrees with the plan, or a project with none, installs as before. Probed against pnpm 12.10.1; `ignore` and
- * `warn` would carry on as the plan's pnpm and say nothing or little, and `npm_config_pm_on_fail` is not read.
- * `npm` and `bun` do not hand a command to another version, so only pnpm gets it.
+ * another version, may download that version and hand the command to it (it does for a `packageManager` field
+ * and for `devEngines` with `onFail: "download"`). That pnpm is not the one the plan named and the action
+ * installed and checked, yet the result would still say it was. With `pmOnFail` set to `error` pnpm refuses
+ * instead (`ERR_PNPM_BAD_PM_VERSION`, exit 1, nothing downloaded), whichever of those forms the project uses. A pin
+ * that agrees with the plan, or a project with none, installs as before.
+ *
+ * Probed against pnpm 12.10.1: it reads `pnpm_config_pm_on_fail` and `PNPM_CONFIG_PM_ON_FAIL`, and the
+ * uppercase one wins when both are set, so a workflow's own `env:` could undo the lowercase one alone. Both are
+ * set here and overrule whatever the action's environment held. No other spelling is read (`npm_config_`,
+ * `NPM_CONFIG_`, mixed case), and neither a project `.npmrc` nor `pnpm-workspace.yaml` overrides the variable.
+ * `ignore` and `warn` would carry on as the plan's pnpm and say nothing or little. `npm` and `bun` do not hand
+ * a command to another version, so only pnpm gets it.
  */
-const PNPM_STAYS_IN_CHARGE = { pnpm_config_pm_on_fail: "error" } as const;
+const PNPM_STAYS_IN_CHARGE = { pnpm_config_pm_on_fail: "error", PNPM_CONFIG_PM_ON_FAIL: "error" } as const;
 
 /** The install's runner files go here under the temp directory, a name no operation id (`^[a-z0-9]`) can have. */
 const RUNNER_FILES_DIRECTORY = "_install";
