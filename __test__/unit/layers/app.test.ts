@@ -82,7 +82,7 @@ type MutuallyAssignable<A, B> = [A] extends [B] ? ([B] extends [A] ? true : A) :
 /**
  * The layer provides exactly the three services the program resolves, and
  * cannot fail to build: every layer it composes has `never` in its error
- * channel (`OidcTokenIssuer.layer` fails at use, not at construction), so a
+ * channel (`OidcTokenIssuer.layerUnmasked` fails at use, not at construction), so a
  * layer-build failure is not a state the program has to handle.
  */
 const _layerProvidesTheThreeServices: MutuallyAssignable<

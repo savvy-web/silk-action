@@ -39,8 +39,16 @@ import { checkoutLayer } from "./checkout.js";
  * `Inline` is a plan handed in as JSON: it is decoded in place and nothing is
  * reported, so no `OidcTokenIssuer` is built at all (it would fail on a runner
  * without `id-token: write`, and an inline plan has no bot to talk to). `Remote`
- * puts one `OidcTokenIssuer.layer` under the plan source and the reporter, which
- * share it. Both get the kit's `Checkout`.
+ * puts one `OidcTokenIssuer.layerUnmasked` under the plan source and the reporter,
+ * which share it. Both get the kit's `Checkout`.
+ *
+ * **The tokens are not registered as log masks, by design.** `layer` writes a
+ * `::add-mask::<token>` line to stdout for every token it mints, and a plan's
+ * commands share that stdout: one that prints `::stop-commands::<x>` stops the
+ * runner reading workflow commands, and every later mask line, one per request
+ * to the bot, is then printed as plain log text with the token in it. The
+ * tokens are short-lived and bound to the bot's audience, and they stay
+ * `Redacted` in this process; nothing here declassifies one.
  *
  * Every layer composed here has `never` in its error channel (the issuer fails
  * at use, not at construction), so the layer cannot fail to build.
@@ -51,4 +59,4 @@ export const makeAppLayer = (plan: PlanInput): Layer.Layer<PlanSource | Reporter
 		: Layer.mergeAll(
 				PlanSource.layerRemote({ apiUrl: plan.apiUrl, planId: plan.planId }),
 				Reporter.layerRemote({ apiUrl: plan.apiUrl, planId: plan.planId }),
-			).pipe(Layer.provide(OidcTokenIssuer.layer), Layer.merge(checkoutLayer));
+			).pipe(Layer.provide(OidcTokenIssuer.layerUnmasked), Layer.merge(checkoutLayer));

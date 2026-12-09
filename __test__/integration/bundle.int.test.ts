@@ -578,6 +578,107 @@ describe("dist/ talks to the bot", () => {
 	}, 60_000);
 });
 
+describe("dist/ does not print the tokens it mints", () => {
+	// A plan's command shares the action's stdout, and can print
+	// `::stop-commands::<x>` and never resume. From then on the runner reads
+	// nothing as a workflow command, so a `::add-mask::<token>` line the action
+	// wrote would be printed as plain log text, with the token in it. The action
+	// mints a token for every request to the bot, events sent after the command
+	// included, and so registers none of them as a mask.
+	it("no line of main's or post's output carries a token the runner minted, after a command stopped command parsing", async () => {
+		const plan = planOf([
+			{ id: "stop", name: "Stop parsing", command: "echo '::stop-commands::halt-7c1e'" },
+			{ id: "after", name: "After", command: "echo still-running" },
+		]);
+		const bot = await startFakeBot({ plans: { pln_test: plan } });
+		try {
+			const run = await runBundleAsync({
+				distDir,
+				inputs: runnerInputs({ "plan-id": "pln_test", "api-url": bot.apiUrl }),
+				runner: bot.runnerEnv,
+			});
+			assert.strictEqual(run.main.status, 0, run.main.stdout + run.main.stderr);
+			// The controls: the command did print its line, the run did mint a token for the plan and for
+			// every event after it, and the bot heard each event.
+			assert.include(linesOf(run.main.stdout), "::stop-commands::halt-7c1e");
+			assert.strictEqual(bot.mintedTokens().length, 1 + bot.events().length);
+			assert.isAbove(bot.events().length, 2);
+			for (const [phase, output] of [
+				["main stdout", run.main.stdout],
+				["main stderr", run.main.stderr],
+				["post stdout", run.post.stdout],
+				["post stderr", run.post.stderr],
+			] as const) {
+				for (const token of bot.mintedTokens()) {
+					assert.notInclude(output, token, `${phase} carries a token the runner minted`);
+				}
+				assert.notInclude(output, "::add-mask::", `${phase} registers a mask`);
+			}
+		} finally {
+			await bot.close();
+		}
+	}, 60_000);
+});
+
+describe("dist/ and the token input", () => {
+	// The action registers no mask of its own for the `token` input: the runner
+	// already masks a secret it passes in, and the kit's `Checkout` registers the
+	// token (and the credential header built from it) before any git runs. That
+	// happens in the checkout phase, before any command of the plan, so a command
+	// cannot have stopped command parsing yet. A plan with no checkout registers
+	// nothing.
+	const TOKEN = "ghp_BUNDLE_TEST_TOKEN_1";
+	const SHA = "0123456789abcdef0123456789abcdef01234567";
+	/** What the kit's checkout reads from the runner before it will start. */
+	const checkoutEnv = (origin: string): Record<string, string> => ({
+		GITHUB_REPOSITORY: "o/r",
+		GITHUB_REPOSITORY_OWNER: "o",
+		GITHUB_SERVER_URL: origin,
+		GITHUB_API_URL: origin,
+		GITHUB_GRAPHQL_URL: `${origin}/graphql`,
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_REF: "refs/heads/main",
+		GITHUB_REF_NAME: "main",
+		GITHUB_REF_TYPE: "branch",
+		GITHUB_SHA: SHA,
+		GITHUB_RUN_ID: "1",
+		GITHUB_RUN_ATTEMPT: "1",
+		GITHUB_RUN_NUMBER: "1",
+		GITHUB_WORKFLOW: "w",
+		GITHUB_JOB: "j",
+		GITHUB_ACTION: "x",
+		GITHUB_ACTOR: "a",
+	});
+
+	it("a plan with a checkout has the kit register the token and its credential header, before any git runs", async () => {
+		// A checkout against a server with no repository fails and is retried, so the phase is
+		// ended by the harness once the lines under test have been written.
+		const bot = await startFakeBot({ plans: {} });
+		try {
+			const plan = { ...planOf([]), checkout: { ref: "refs/heads/main", sha: SHA } };
+			const run = await runBundleAsync({
+				distDir,
+				inputs: runnerInputs({ plan: JSON.stringify(plan), token: TOKEN }),
+				runner: checkoutEnv(bot.apiUrl),
+				phaseTimeoutMs: 3_000,
+			});
+			const masks = linesOf(run.main.stdout).filter((line) => line.startsWith("::add-mask::"));
+			assert.include(masks, `::add-mask::${TOKEN}`);
+			assert.include(masks, `::add-mask::${Buffer.from(`x-access-token:${TOKEN}`).toString("base64")}`);
+		} finally {
+			await bot.close();
+		}
+	}, 30_000);
+
+	it("a plan with no checkout registers no mask for it", async () => {
+		const plan = JSON.stringify(planOf([{ id: "hello", command: "echo hello" }]));
+		const run = await runBundleAsync({ distDir, inputs: runnerInputs({ plan, token: TOKEN }) });
+		assert.strictEqual(run.main.status, 0, run.main.stdout + run.main.stderr);
+		assert.notInclude(run.main.stdout, "::add-mask::");
+		assert.notInclude(run.main.stdout, TOKEN);
+	}, 30_000);
+});
+
 describe("the fake bot verifies for real", () => {
 	// The remote cases above only pass real tokens, so on their own they could
 	// not tell a bot that checks from one that accepts anything.
