@@ -79,7 +79,7 @@ jobs:
                   "kind": "run",
                   "id": "credentials",
                   "name": "The action's credentials are withheld",
-                  "command": "if env | grep -q -E '^(INPUT_|STATE_|ACTIONS_RUNTIME_TOKEN=|ACTIONS_ID_TOKEN_REQUEST_)'; then exit 1; fi"
+                  "command": "if [ -n \"$(env | grep -E '^(INPUT_|STATE_|ACTIONS_RUNTIME_TOKEN=|ACTIONS_ID_TOKEN_REQUEST_)' || true)\" ]; then exit 1; fi"
                 }
               ]
             }

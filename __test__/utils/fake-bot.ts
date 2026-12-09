@@ -19,6 +19,11 @@
  *   wrong audience or a missing token is a 401. Nothing about the verification
  *   is stubbed; only the network under it is.
  *
+ * With `planRedirect` or `eventRedirect`, a second loopback listener stands
+ * for another host: the route answers `307` with a `Location` on it, and the
+ * listener counts every request it receives (`elsewhereRequests`), so a test
+ * can prove the token never travelled there.
+ *
  * The issuer is `https://token.actions.githubusercontent.com`, the one
  * `ActionsOidc.verify` accepts, served in memory (the `TestIssuer` never opens
  * a socket), so nothing here reaches the real GitHub.
@@ -47,6 +52,8 @@ export interface FakeBot {
 	readonly planRequests: () => ReadonlyArray<{ readonly planId: string; readonly planVersion: string | undefined }>;
 	/** Every authenticated event request body, parsed, in arrival order. */
 	readonly events: () => ReadonlyArray<unknown>;
+	/** How many requests the second listener (the redirect target) received. */
+	readonly elsewhereRequests: () => number;
 	/** Stops the server and releases the issuer's runtime. */
 	readonly close: () => Promise<void>;
 }
@@ -57,8 +64,12 @@ export interface FakeBotOptions {
 	readonly plans: Readonly<Record<string, unknown>>;
 	/** Answer the plan route with this status instead (after authenticating). */
 	readonly planStatus?: number;
-	/** Answer the events route with this status instead (after authenticating). */
+	/** Answer the events route with this status instead of 204 (after authenticating). */
 	readonly eventStatus?: number;
+	/** Answer the plan route with a 307 to the same path on a second loopback listener (after authenticating). */
+	readonly planRedirect?: boolean;
+	/** Answer the events route with a 307 to the same path on a second loopback listener (after authenticating). */
+	readonly eventRedirect?: boolean;
 }
 
 const CryptoLive = Signature.layerWebCrypto.pipe(Layer.provide(SecureRandom.layerWebCrypto));
@@ -69,6 +80,23 @@ const send = (response: ServerResponse, status: number, body?: unknown): void =>
 		return;
 	}
 	response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+};
+
+/** Starts a server on a free loopback port and answers its origin. */
+const listen = async (server: Server): Promise<string> => {
+	await new Promise<void>((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(0, "127.0.0.1", resolve);
+	});
+	const address = server.address();
+	if (address === null || typeof address === "string") throw new Error("the fake bot has no TCP address");
+	return `http://127.0.0.1:${address.port}`;
+};
+
+/** Closes a server, dropping its open connections first. */
+const shut = async (server: Server): Promise<void> => {
+	server.closeAllConnections();
+	await new Promise<void>((resolve) => server.close(() => resolve()));
 };
 
 /** The token of an `Authorization: Bearer <token>` header, if it is one. */
@@ -96,6 +124,13 @@ export const startFakeBot = async (options: FakeBotOptions): Promise<FakeBot> =>
 	let apiUrl = "";
 	const planRequests: Array<{ readonly planId: string; readonly planVersion: string | undefined }> = [];
 	const events: Array<unknown> = [];
+	let elsewhere = 0;
+	// The redirect target: another host as far as the action can tell. It answers nothing useful.
+	const other: Server = createServer((_request, response) => {
+		elsewhere += 1;
+		send(response, 204);
+	});
+	const otherUrl = await listen(other);
 
 	/** Whether the request carries a bearer JWT that verifies for this bot's audience. */
 	const authenticated = async (request: IncomingMessage): Promise<boolean> => {
@@ -107,6 +142,10 @@ export const startFakeBot = async (options: FakeBotOptions): Promise<FakeBot> =>
 				Effect.catch(() => Effect.succeed(false)),
 			),
 		);
+	};
+
+	const redirect = (response: ServerResponse, pathname: string): void => {
+		response.writeHead(307, { location: `${otherUrl}${pathname}` }).end();
 	};
 
 	const handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
@@ -134,13 +173,15 @@ export const startFakeBot = async (options: FakeBotOptions): Promise<FakeBot> =>
 		if (!isEvents && method === "GET") {
 			const version = request.headers["silk-plan-version"];
 			planRequests.push({ planId, planVersion: Array.isArray(version) ? version.join(",") : version });
+			if (options.planRedirect === true) return redirect(response, url.pathname);
 			if (options.planStatus !== undefined) return send(response, options.planStatus);
 			const plan = options.plans[planId];
 			return plan === undefined ? send(response, 404) : send(response, 200, plan);
 		}
 		if (isEvents && method === "POST") {
 			events.push(JSON.parse(await text(request)));
-			return send(response, options.eventStatus ?? 202);
+			if (options.eventRedirect === true) return redirect(response, url.pathname);
+			return send(response, options.eventStatus ?? 204);
 		}
 		return send(response, 405);
 	};
@@ -151,13 +192,7 @@ export const startFakeBot = async (options: FakeBotOptions): Promise<FakeBot> =>
 			else response.destroy();
 		});
 	});
-	await new Promise<void>((resolve, reject) => {
-		server.once("error", reject);
-		server.listen(0, "127.0.0.1", resolve);
-	});
-	const address = server.address();
-	if (address === null || typeof address === "string") throw new Error("the fake bot has no TCP address");
-	apiUrl = `http://127.0.0.1:${address.port}`;
+	apiUrl = await listen(server);
 
 	return {
 		apiUrl,
@@ -169,9 +204,9 @@ export const startFakeBot = async (options: FakeBotOptions): Promise<FakeBot> =>
 		tokensMinted: () => minted,
 		planRequests: () => [...planRequests],
 		events: () => [...events],
+		elsewhereRequests: () => elsewhere,
 		close: async () => {
-			server.closeAllConnections();
-			await new Promise<void>((resolve) => server.close(() => resolve()));
+			await Promise.all([shut(server), shut(other)]);
 			await runtime.dispose();
 		},
 	};

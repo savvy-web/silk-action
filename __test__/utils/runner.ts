@@ -30,7 +30,8 @@
  * The processes are spawned asynchronously, so the calling process stays free
  * to serve HTTP (the fake bot) while the action runs. A phase's stdout is kept
  * as chunks, with no size limit, or only counted (`discardStdout`) for a
- * command that writes more than a test should hold.
+ * command that writes more than a test should hold, and can also be echoed
+ * as it arrives (`echo`, for `pnpm local`).
  *
  * A phase that outlives `phaseTimeoutMs` is killed together with everything it started (a plan's
  * command runs in a process group of its own, so killing the phase alone would orphan it), and a
@@ -43,7 +44,7 @@
 
 import type { ChildProcess } from "node:child_process";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -80,6 +81,15 @@ export interface RunBundleOptions {
 	readonly runner?: Readonly<Record<string, string>>;
 	/** Sends `SIGINT` to the `main` process after this many milliseconds, if it is still running. */
 	readonly signalMainAfterMs?: number;
+	/**
+	 * Sends `SIGINT` to the `main` process once this file exists and is not empty (polled every 50 ms), if
+	 * it is still running: for a test that must signal only after a command has started.
+	 */
+	readonly signalMainWhenFile?: string;
+	/** Writes each phase's stdout and stderr to this process's own as it arrives, besides keeping it. */
+	readonly echo?: boolean;
+	/** Called just before each phase starts. */
+	readonly onPhase?: (phase: "main" | "post") => void;
 	/** Counts each phase's stdout bytes without keeping them, for a command that writes tens of megabytes. */
 	readonly discardStdout?: boolean;
 	/**
@@ -184,11 +194,13 @@ const installReaper = (): void => {
 };
 
 /**
- * Sends `signal` to the phase process running now, if any. For `pnpm local`, which stands between the
- * terminal and the action: the action's own handler then interrupts the program and stops its command.
+ * Sends `signal` to the phase process running now, if any, and answers whether there was one. For
+ * `pnpm local`, which stands between the terminal and the action: the action's own handler then
+ * interrupts the program and stops its command.
  */
-export const interruptRunning = (signal: NodeJS.Signals): void => {
+export const interruptRunning = (signal: NodeJS.Signals): boolean => {
 	for (const child of live) child.kill(signal);
+	return live.size > 0;
 };
 
 /**
@@ -232,7 +244,10 @@ const runPhase = (
 	phase: "main" | "post",
 	script: string,
 	env: Readonly<Record<string, string>>,
-	options: Pick<RunBundleOptions, "signalMainAfterMs" | "discardStdout" | "phaseTimeoutMs">,
+	options: Pick<
+		RunBundleOptions,
+		"signalMainAfterMs" | "signalMainWhenFile" | "discardStdout" | "phaseTimeoutMs" | "echo" | "onPhase"
+	>,
 ): Promise<PhaseRun> => {
 	const files = {
 		GITHUB_OUTPUT: join(directory, `${phase}.output`),
@@ -242,6 +257,7 @@ const runPhase = (
 		GITHUB_PATH: join(directory, `${phase}.path`),
 	};
 	for (const file of Object.values(files)) writeFileSync(file, "");
+	options.onPhase?.(phase);
 	return new Promise((resolve, reject) => {
 		const child = spawn(process.execPath, [script], {
 			env: { ...env, ...files },
@@ -253,17 +269,31 @@ const runPhase = (
 		child.stdout.on("data", (chunk: Buffer) => {
 			stdoutBytes += chunk.length;
 			if (options.discardStdout !== true) stdout.push(chunk);
+			if (options.echo === true) process.stdout.write(chunk);
 		});
-		child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
+		child.stderr.on("data", (chunk: Buffer) => {
+			stderr.push(chunk);
+			if (options.echo === true) process.stderr.write(chunk);
+		});
 		live.add(child);
 		installReaper();
-		const timers = [
+		const timers: Array<NodeJS.Timeout> = [
 			setTimeout(() => {
 				if (child.pid !== undefined) killTree(child.pid);
 			}, options.phaseTimeoutMs ?? 20_000),
 		];
 		if (phase === "main" && options.signalMainAfterMs !== undefined) {
 			timers.push(setTimeout(() => child.kill("SIGINT"), options.signalMainAfterMs));
+		}
+		const watched = options.signalMainWhenFile;
+		if (phase === "main" && watched !== undefined) {
+			const poll = setInterval(() => {
+				if (existsSync(watched) && statSync(watched).size > 0) {
+					clearInterval(poll);
+					child.kill("SIGINT");
+				}
+			}, 50);
+			timers.push(poll);
 		}
 		child.on("error", (error) => {
 			live.delete(child);

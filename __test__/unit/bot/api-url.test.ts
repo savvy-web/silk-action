@@ -36,6 +36,39 @@ describe("parseApiUrl", () => {
 		assert.strictEqual(parseApiUrl(""), undefined);
 	});
 
+	// What the URL parser normalizes before the rule is applied. These pin the
+	// value that becomes the token audience and the request base, as it is today.
+	it("lower-cases the host and keeps the case of the path", () =>
+		assert.strictEqual(parseApiUrl("https://BOT.Example/API/"), "https://bot.example/API"));
+
+	it("drops a default port", () => {
+		assert.strictEqual(parseApiUrl("https://bot.example:443/api"), "https://bot.example/api");
+		assert.strictEqual(parseApiUrl("http://localhost:80"), "http://localhost");
+	});
+
+	it("resolves dot segments, including percent-encoded ones", () => {
+		assert.strictEqual(parseApiUrl("https://bot.example/a/../b/./c"), "https://bot.example/b/c");
+		assert.strictEqual(parseApiUrl("https://bot.example/%2e%2e/x"), "https://bot.example/x");
+	});
+
+	it("accepts an empty userinfo, which the parser drops", () => {
+		assert.strictEqual(parseApiUrl("https://@bot.example"), "https://bot.example");
+		assert.strictEqual(parseApiUrl("https://:@bot.example"), "https://bot.example");
+	});
+
+	it("reads a backslash as a slash, so the host it names stays the host", () => {
+		assert.strictEqual(parseApiUrl("https://bot.example\\@evil.com"), "https://bot.example/@evil.com");
+		assert.strictEqual(parseApiUrl("https:\\\\bot.example\\api"), "https://bot.example/api");
+	});
+
+	it("allows the loopback hosts in any spelling the parser normalizes to them, and nothing near them", () => {
+		assert.strictEqual(parseApiUrl("http://LOCALHOST:8080"), "http://localhost:8080");
+		assert.strictEqual(parseApiUrl("http://[0:0:0:0:0:0:0:1]:8080"), "http://[::1]:8080");
+		assert.strictEqual(parseApiUrl("http://127.0.0.2"), undefined);
+		assert.strictEqual(parseApiUrl("http://0.0.0.0"), undefined);
+		assert.strictEqual(parseApiUrl("http://localhost."), undefined);
+	});
+
 	it("refuses every other scheme", () => {
 		assert.strictEqual(parseApiUrl("ftp://bot.example"), undefined);
 		assert.strictEqual(parseApiUrl("file:///etc/passwd"), undefined);

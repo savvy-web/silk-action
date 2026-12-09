@@ -144,6 +144,16 @@ const until = async (done: () => boolean, deadlineMs: number): Promise<boolean> 
 	return done();
 };
 
+/** The pid a command wrote to this file, or `undefined` while the file is missing or empty. */
+const readPid = (file: string): number | undefined => {
+	try {
+		const text = readFileSync(file, "utf8").trim();
+		return text === "" ? undefined : Number(text);
+	} catch {
+		return undefined;
+	}
+};
+
 describe("dist/ run as the runner runs it", () => {
 	it("publishes every declared output, names the committed document, and post reads main's state", async () => {
 		const { main, post } = await runInline([{ id: "hello", name: "Say hello", command: "echo hello" }]);
@@ -243,17 +253,38 @@ describe("dist/ run as the runner runs it", () => {
 	}, 30_000);
 });
 
+describe("assertConforms", () => {
+	it("refuses a payload the committed document does not allow (the control)", async () => {
+		// Without this, a validator that passed everything would pass every case above.
+		let refused = false;
+		try {
+			await assertConforms({ $schema: ResultIdentity.$id, planId: "p", conclusion: "maybe" }, "invalid");
+		} catch {
+			refused = true;
+		}
+		assert.isTrue(refused, "an invalid result payload passed validation");
+	}, 30_000);
+});
+
+/**
+ * The credential guard, character for character the command the `Local Test`
+ * workflow's plan runs. `grep` is not `-q` and its status is ignored: under
+ * `pipefail`, `env | grep -q` can end 141 when `grep` exits on an early match
+ * while `env` is still writing, which would read as "nothing found".
+ */
+const CREDENTIAL_GUARD =
+	"if [ -n \"$(env | grep -E '^(INPUT_|STATE_|ACTIONS_RUNTIME_TOKEN=|ACTIONS_ID_TOKEN_REQUEST_)' || true)\" ]; then exit 1; fi";
+
 describe("dist/ runs a plan's commands", () => {
 	it("commands cannot see the action's credentials", async () => {
 		const run = await runInline(
 			[
 				// Present in the runner's environment (below), absent in the command's.
-				{
-					id: "guarded",
-					command:
-						"if env | grep -q -E '^(INPUT_|STATE_|ACTIONS_RUNTIME_TOKEN=|ACTIONS_ID_TOKEN_REQUEST_)'; then exit 1; fi",
-				},
-				// The control: the same `env | grep` does see what a command is meant to.
+				{ id: "guarded", command: CREDENTIAL_GUARD },
+				// The controls: the same guard fails when a withheld variable IS present
+				// (the plan's own env is the one way to put it there), and the same `env`
+				// does see what a command is meant to.
+				{ id: "guard-control", command: CREDENTIAL_GUARD, env: { INPUT_PROBE: "x" } },
 				{ id: "control", command: "env | grep -q -E '^(RUNNER_OS=|GITHUB_WORKSPACE=)'" },
 			],
 			{
@@ -264,10 +295,23 @@ describe("dist/ runs a plan's commands", () => {
 				},
 			},
 		);
-		assert.strictEqual(run.main.status, 0, run.main.stdout + run.main.stderr);
-		assert.strictEqual(run.main.outputs.conclusion, "success");
-		await resultOf(run, "credentials");
+		const result = await resultOf(run, "credentials");
+		const operations = result.operations as ReadonlyArray<{ id: string; conclusion: string; exitCode?: number }>;
+		assert.deepStrictEqual(
+			operations.map(({ id, conclusion, exitCode }) => ({ id, conclusion, exitCode })),
+			[
+				{ id: "guarded", conclusion: "success", exitCode: 0 },
+				{ id: "guard-control", conclusion: "failure", exitCode: 1 },
+				{ id: "control", conclusion: "success", exitCode: 0 },
+			],
+			run.main.stdout + run.main.stderr,
+		);
 	}, 30_000);
+
+	it("the credential guard is the one the Local Test workflow runs", () => {
+		const workflow = readFileSync(`${repoRoot}.github/workflows/act-test.yml`, "utf8");
+		assert.include(workflow, `"command": ${JSON.stringify(CREDENTIAL_GUARD)}`);
+	});
 
 	it("a command's output is folded under its operation, in order", async () => {
 		const { main } = await runInline([{ id: "say", name: "Say hello", command: "echo one; echo two" }]);
@@ -306,33 +350,22 @@ describe("dist/ runs a plan's commands", () => {
 		const pidFile = join(directory, "pid");
 		let pid: number | undefined;
 		try {
-			const signalAfterMs = 2000;
-			const started = Date.now();
+			// The harness signals `main` as soon as the command has written its pid, so the
+			// signal always lands while the command runs, however slow the machine.
 			const running = runInline(
 				[{ id: "wait", command: 'echo $$ > "$PID_FILE"; sleep 60', env: { PID_FILE: pidFile } }],
-				{
-					signalMainAfterMs: signalAfterMs,
-				},
+				{ signalMainWhenFile: pidFile },
 			);
-			// The command wrote its pid before the signal (or the test cannot say anything).
-			const wrote = await until(() => {
-				try {
-					return readFileSync(pidFile, "utf8").trim() !== "";
-				} catch {
-					return false;
-				}
-			}, signalAfterMs);
-			assert.isTrue(wrote, "the command had not started when the signal was sent");
-			pid = Number(readFileSync(pidFile, "utf8").trim());
-			assert.isTrue(Number.isInteger(pid) && pid > 0, "the pid file holds no pid");
-			assert.isTrue(alive(pid), "the command was not running before the signal");
+			const wrote = await until(() => readPid(pidFile) !== undefined, 15_000);
+			assert.isTrue(wrote, "the command never wrote its pid");
+			const signalAt = Date.now();
+			pid = readPid(pidFile);
+			assert.isTrue(Number.isInteger(pid) && (pid ?? 0) > 0, "the pid file holds no pid");
 
-			// Gone within 10 seconds of the signal.
-			const signalAt = started + signalAfterMs;
-			const gone = await until(() => !alive(pid as number), Math.max(0, signalAt - Date.now()) + 10_000);
+			// Gone within 10 seconds of the signal (sent within one 50 ms poll of the pid file appearing).
+			const gone = await until(() => !alive(pid as number), 10_000);
 			assert.isTrue(gone, "the command is still running after the action was cancelled");
-			const goneAfterMs = Date.now() - signalAt;
-			assert.isBelow(goneAfterMs, 10_000);
+			assert.isBelow(Date.now() - signalAt, 10_000);
 
 			const run = await running;
 			// The kit's Action.run interrupted the program and exited by itself.
@@ -389,6 +422,8 @@ describe("the runner harness", () => {
 				{ phaseTimeoutMs: 3000 },
 			);
 			const elapsed = Date.now() - started;
+			const wrote = await until(() => existsSync(pidFile), 1000);
+			assert.isTrue(wrote, "the command had not started when the harness's timeout fired");
 			pids.push(...readFileSync(pidFile, "utf8").trim().split("\n").map(Number));
 			assert.lengthOf(pids, 2, "the command had not started when the harness's timeout fired");
 			// The run came back shortly after the timeout, not when the command would have ended.
@@ -492,6 +527,42 @@ describe("dist/ talks to the bot", () => {
 		}
 	}, 60_000);
 
+	it("remote plan: a redirect is a refusal, and the token never reaches the other host", async () => {
+		const bot = await startFakeBot({ plans: { pln_test: planOf([]) }, planRedirect: true });
+		try {
+			const run = await runBundleAsync({ distDir, inputs: inputsFor(bot.apiUrl), runner: bot.runnerEnv });
+			assert.strictEqual(run.main.status, 1);
+			assert.include(run.main.stdout, "::error::");
+			assert.include(run.main.stdout, "HTTP 307");
+			// The bot answered the 307 (so there was a redirect to follow), and nobody followed it.
+			assert.strictEqual(bot.planRequests().length, 1);
+			assert.strictEqual(bot.elsewhereRequests(), 0);
+			const result = await resultOf(run, "redirect");
+			assert.deepStrictEqual(
+				(result.phases as ReadonlyArray<{ name: string; conclusion: string }>).map((phase) => phase.conclusion),
+				["failure"],
+			);
+		} finally {
+			await bot.close();
+		}
+	}, 60_000);
+
+	it("remote plan: a redirected event is not followed and does not change the verdict", async () => {
+		const plan = planOf([{ id: "hello", command: "echo hello" }]);
+		const bot = await startFakeBot({ plans: { pln_test: plan }, eventRedirect: true });
+		try {
+			const run = await runBundleAsync({ distDir, inputs: inputsFor(bot.apiUrl), runner: bot.runnerEnv });
+			assert.strictEqual(run.main.status, 0, run.main.stdout + run.main.stderr);
+			assert.strictEqual(run.main.outputs.conclusion, "success");
+			// One attempt per event: a 3xx is an answer, not retried and not followed.
+			assert.strictEqual(bot.events().length, 3);
+			assert.strictEqual(bot.elsewhereRequests(), 0);
+			assert.include(run.main.stdout, "Event not delivered [operation-started #0]: 307");
+		} finally {
+			await bot.close();
+		}
+	}, 60_000);
+
 	it("no command output is posted to the bot", async () => {
 		const plan = planOf([{ id: "leak", command: "echo LEAK-7f3a" }]);
 		const bot = await startFakeBot({ plans: { pln_test: plan } });
@@ -569,6 +640,18 @@ describe("the fake bot verifies for real", () => {
 			assert.strictEqual((await getPlan(bot.apiUrl, `${header}.${payload}.${flipped}`)).status, 401);
 			// Control: the untouched token is accepted.
 			assert.strictEqual((await getPlan(bot.apiUrl, token)).status, 200);
+		} finally {
+			await bot.close();
+		}
+	});
+
+	it("redirects to a second listener that counts what reaches it (the control for the redirect cases)", async () => {
+		const bot = await startFakeBot({ plans, planRedirect: true });
+		try {
+			const response = await getPlan(bot.apiUrl, await mint(bot, bot.apiUrl));
+			// fetch follows by default: the second listener is real and records the request.
+			assert.strictEqual(response.status, 204);
+			assert.strictEqual(bot.elsewhereRequests(), 1);
 		} finally {
 			await bot.close();
 		}
