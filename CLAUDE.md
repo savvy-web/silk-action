@@ -18,7 +18,7 @@ This repository began as the effected action template, with a greet demo. The ow
 
 ## Working on this repository
 
-During development, work happens directly on `dev` (or `main`). There are no feature branches and no pull requests. Ask the owner before the first push of a session.
+During development, work happens directly on `dev` (or `main`). There are no feature branches and no pull requests, so building, pushing and testing stay fast.
 
 ## Layout
 
