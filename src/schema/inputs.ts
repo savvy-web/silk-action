@@ -1,5 +1,7 @@
 import { ActionInput } from "@effected/github-actions";
-import { Config, Data, Effect } from "effect";
+import type { Redacted } from "effect";
+import { Config, Data, Effect, Option } from "effect";
+import { parseApiUrl } from "../bot/api-url.js";
 
 /**
  * The `action.yml` input names, verbatim, as a const tuple.
@@ -10,7 +12,7 @@ import { Config, Data, Effect } from "effect";
  * `action.yml` for real, records what {@link readInputs} actually asks the
  * config provider for, and both must equal this list.
  */
-export const INPUT_NAMES = ["name", "guests", "emphatic", "write-summary", "dry-run"] as const;
+export const INPUT_NAMES = ["plan-id", "plan", "api-url", "token"] as const;
 
 /**
  * A single `action.yml` input name.
@@ -18,80 +20,89 @@ export const INPUT_NAMES = ["name", "guests", "emphatic", "write-summary", "dry-
 export type InputName = (typeof INPUT_NAMES)[number];
 
 /**
+ * Where the plan comes from, decided once from the inputs.
+ *
+ * @remarks
+ * `Inline` is a whole plan as JSON text, still undecoded: decoding is the
+ * `PlanSource`'s job. `Remote` carries the plan id and the bot's origin as
+ * `parseApiUrl` normalized it.
+ */
+export type PlanInput =
+	| { readonly _tag: "Inline"; readonly json: string }
+	| { readonly _tag: "Remote"; readonly planId: string; readonly apiUrl: string };
+
+/**
  * The fully decoded, typed shape of all `action.yml` inputs.
  */
 export interface Inputs {
-	readonly name: string;
-	/**
-	 * More people to greet — the template's line-list input. Empty when the
-	 * workflow supplied none.
-	 */
-	readonly guests: ReadonlyArray<string>;
-	readonly emphatic: boolean;
-	readonly writeSummary: boolean;
-	readonly dryRun: boolean;
+	readonly plan: PlanInput;
+	/** The checkout token. `None` when the input is empty. Never printed. */
+	readonly token: Option.Option<Redacted.Redacted<string>>;
 }
 
 /**
- * Raised when the decoded inputs fail cross-field or content validation.
+ * Raised when the decoded inputs fail cross-field validation.
  *
  * @remarks
  * Fail-the-job tier: a workflow that supplied unusable inputs should stop
- * before any work happens, with a typed error naming the input. Only reasons
- * with a real constructor site exist — do not add speculative members.
+ * before any work happens, with a typed error naming the problem. The message
+ * never carries an input's value.
  */
 export class InputError extends Data.TaggedError("InputError")<{
-	readonly reason: "blank-name";
+	readonly reason: "no-plan" | "two-plans" | "missing-api-url" | "bad-api-url";
 	readonly message: string;
 }> {}
 
 /**
- * The raw decode of every input, via `ActionInput` accessors so `INPUT_`
+ * The raw read of every input, via `ActionInput` accessors so `INPUT_`
  * mangling and empty-string-is-absent semantics stay owned by
  * `@effected/github-actions`, not reimplemented here.
  *
  * @remarks
- * Defaults mirror `action.yml` — that file is the single source of truth,
- * and the sync test keeps this mirror honest: the runner-shaped environment
- * (every input present, carrying its manifest default or `""`) must decode to
- * exactly what these fallbacks produce.
- *
- * `guests` is the line-list shape: `ActionInput.list` accepts one-per-line,
- * comma-separated, `- ` bullets or a JSON array, dropping `#` comment lines
- * and blanks. `action.yml` declares no default, so the runner publishes `""`
- * when a workflow omits it — which reads as absent, so `Config.withDefault([])`
- * is load-bearing rather than decorative.
+ * `plan-id`, `plan` and `api-url` declare no default in `action.yml`, so the
+ * runner publishes `""` when a workflow omits them, which reads as absent:
+ * `Config.option` is what makes that `None`. `token` defaults to a workflow
+ * expression the runner resolves, so the code has nothing to mirror; an empty
+ * one is `None` as well.
  */
-const loadInputs: Config.Config<Inputs> = Config.all({
-	name: ActionInput.string("name").pipe(Config.withDefault("world")),
-	guests: ActionInput.list("guests").pipe(Config.withDefault<ReadonlyArray<string>>([])),
-	emphatic: ActionInput.boolean("emphatic").pipe(Config.withDefault(false)),
-	writeSummary: ActionInput.boolean("write-summary").pipe(Config.withDefault(true)),
-	dryRun: ActionInput.boolean("dry-run").pipe(Config.withDefault(false)),
+const loadInputs = Config.all({
+	planId: ActionInput.string("plan-id").pipe(Config.option),
+	plan: ActionInput.string("plan").pipe(Config.option),
+	apiUrl: ActionInput.string("api-url").pipe(Config.option),
+	token: ActionInput.redacted("token").pipe(Config.option),
 });
+
+const fail = (reason: InputError["reason"], message: string) => Effect.fail(new InputError({ reason, message }));
 
 /**
  * Decodes and validates all inputs, exactly once, at the top of `main`.
  *
  * @remarks
- * A separately exported unit so the suite can test decode + validation
- * without running the pipeline. Validation that spans fields (enum-or-range,
- * disjointness, "at least one update type active") belongs here too — this
- * template only has one content rule, but the seam is where it goes.
- *
- * A malformed boolean fails the `Config` decode typed rather than silently
- * defaulting: `Config.withDefault` only applies when the input is ABSENT,
- * not when it is present-but-malformed.
+ * Exactly one of `plan-id` and `plan` must be set. `plan-id` needs an
+ * `api-url` that `parseApiUrl` accepts; with an inline `plan` the `api-url` is
+ * ignored, however it is spelled. `plan-id` is passed on as given: the
+ * `PlanSource` refuses an unusable one.
  */
 export const readInputs: Effect.Effect<Inputs, InputError | Config.ConfigError> = Effect.gen(function* () {
-	const inputs = yield* loadInputs;
-	if (inputs.name.trim().length === 0) {
-		return yield* Effect.fail(
-			new InputError({
-				reason: "blank-name",
-				message: "The `name` input must not be blank",
-			}),
+	const { planId, plan, apiUrl, token } = yield* loadInputs;
+	if (Option.isSome(planId) && Option.isSome(plan)) {
+		return yield* fail("two-plans", "Set exactly one of `plan-id` and `plan`, not both.");
+	}
+	if (Option.isSome(plan)) {
+		return { plan: { _tag: "Inline", json: plan.value }, token } satisfies Inputs;
+	}
+	if (Option.isNone(planId)) {
+		return yield* fail("no-plan", "Set one of `plan-id` and `plan`.");
+	}
+	if (Option.isNone(apiUrl)) {
+		return yield* fail("missing-api-url", "`api-url` is required with `plan-id`.");
+	}
+	const parsed = parseApiUrl(apiUrl.value);
+	if (parsed === undefined) {
+		return yield* fail(
+			"bad-api-url",
+			"`api-url` must be an https URL with no credentials, query or fragment (plain http only for localhost, 127.0.0.1 or [::1]).",
 		);
 	}
-	return inputs;
+	return { plan: { _tag: "Remote", planId: planId.value, apiUrl: parsed }, token } satisfies Inputs;
 });

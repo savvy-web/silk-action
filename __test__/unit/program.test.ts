@@ -1,166 +1,498 @@
+import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
-import { ActionEnvironment, ActionInput, ActionLogger } from "@effected/github-actions";
-import { Effect, Exit, Layer } from "effect";
-import { emptyResult } from "../../src/contract/result.js";
-import { program } from "../../src/program.js";
+import {
+	ActionEnvironment,
+	ActionInput,
+	ActionLogger,
+	Checkout,
+	CheckoutAuthError,
+	CheckoutRefNotFoundError,
+	CheckoutResult,
+} from "@effected/github-actions";
+import { Cause, Effect, Exit, FileSystem, Layer, Option, Schema } from "effect";
+import { PlanSource, PlanSourceError } from "../../src/bot/plan-source.js";
+import type { Reporter } from "../../src/bot/reporter.js";
+import type { PlanEvent } from "../../src/contract/event.js";
+import { PlanIdentity } from "../../src/contract/identity.js";
+import { Plan, PlanCheckout, RunOperation } from "../../src/contract/plan.js";
+import { RunResult, emptyResult } from "../../src/contract/result.js";
+import { RunFailedError, makeProgram } from "../../src/program.js";
+import { CheckoutStepError } from "../../src/steps/checkout.js";
+import { UnsupportedRunnerError } from "../../src/steps/operations.js";
 import type { ActionOutputsRecording, ActionStateRecording, LogLine } from "../utils/doubles.js";
-import { actionOutputsTestLayer, actionStateTestLayer, captureLogger } from "../utils/doubles.js";
+import {
+	actionOutputsTestLayer,
+	actionStateTestLayer,
+	captureLogger,
+	planSourceLayer,
+	reporterRecordingLayer,
+} from "../utils/doubles.js";
 import { runnerInputs } from "../utils/manifest.js";
 
+const SHA = "0123456789abcdef0123456789abcdef01234567";
+const REF = "refs/pull/128/head";
+
+const op = (id: string, command: string, extra: { readonly timeoutSeconds?: number } = {}): RunOperation =>
+	new RunOperation({ kind: "run", id, name: `Name of ${id}`, command, ...extra });
+
+const planOf = (
+	operations: ReadonlyArray<RunOperation>,
+	extra: { readonly checkout?: PlanCheckout; readonly failFast?: boolean } = {},
+): Plan => new Plan({ $schema: PlanIdentity.$id, id: "pln_1", operations, ...extra });
+
+const withCheckout = { checkout: new PlanCheckout({ ref: REF, sha: SHA }) };
+
+/** What the kit answers when the checkout lands on the plan's commit. */
+const landed = new CheckoutResult({ ref: REF, commit: SHA, path: ".", repository: { owner: "o", name: "r" } });
+
+/** Inputs for a run whose plan comes from the `PlanSource` double: any inline plan will do. */
+const INLINE = { plan: "{}" } as const;
+
+interface Arrangement {
+	/** What the workflow supplied; runner-shaped on top of the manifest defaults. */
+	readonly supplied?: Record<string, string>;
+	/** Extra variables in the runner's environment (`RUNNER_DEBUG`, `RUNNER_OS`, ...). */
+	readonly runner?: Record<string, string>;
+	/** What the plan source answers with. */
+	readonly plan: Plan | PlanSourceError;
+	readonly checkout?: ReturnType<typeof Checkout.recording>;
+	/** Called inside the plan source's `resolve`, with the outputs recorded up to that moment. */
+	readonly onResolve?: (outputs: ActionOutputsRecording) => void;
+}
+
 /**
- * One full run of `program` over test layers, capturing the log stream and
- * every published output. The log IS the decision record, so most assertions
- * here are on `lines`.
+ * One full run of the real `makeProgram` over test layers, in real temp
+ * directories and with real `bash`, capturing the log stream, every published
+ * output, every event and every group the logger opened.
  *
  * @remarks
  * Inputs arrive RUNNER-SHAPED: every input `action.yml` declares is present,
- * carrying the workflow-supplied value or its manifest default (or `""`) —
- * never an empty record, which is a state no runner produces. `runner` seeds
- * the runner's own environment (`RUNNER_DEBUG`, …).
+ * carrying the workflow-supplied value or its manifest default (or `""`).
  */
-const runProgram = (supplied: Record<string, string>, runner: Record<string, string> = {}) =>
-	Effect.gen(function* () {
-		const outputs: ActionOutputsRecording = { sets: [], summaries: [] };
-		const state: ActionStateRecording = { entries: new Map() };
-		const lines: Array<LogLine> = [];
-		const exit = yield* Effect.exit(
-			program.pipe(
-				Effect.provide(
-					Layer.mergeAll(
-						ActionInput.layer(runnerInputs(supplied)),
-						ActionEnvironment.layerTest(runner),
-						ActionLogger.layerTest(),
-						actionOutputsTestLayer(outputs),
-						actionStateTestLayer(state),
-						captureLogger(lines),
+const runProgram = (arrangement: Arrangement) =>
+	Effect.scoped(
+		Effect.gen(function* () {
+			const fs = yield* FileSystem.FileSystem;
+			const root = yield* fs.makeTempDirectoryScoped({ prefix: "silk-program-" });
+			yield* fs.makeDirectory(`${root}/workspace`);
+			yield* fs.makeDirectory(`${root}/temp`);
+			const outputs: ActionOutputsRecording = { sets: [], summaries: [] };
+			const state: ActionStateRecording = { entries: new Map() };
+			const lines: Array<LogLine> = [];
+			const events: Array<PlanEvent> = [];
+			const groups: Array<string> = [];
+			const phases: Array<string> = [];
+			const checkout = arrangement.checkout ?? Checkout.recording(landed);
+			const logger = ActionLogger.layerTest({
+				group: (name, effect) => Effect.sync(() => groups.push(name)).pipe(Effect.andThen(effect)),
+				phase: (title, effect) => Effect.sync(() => phases.push(title)).pipe(Effect.andThen(effect)),
+			});
+			// The plan source, wrapped so a test can look at the outputs the moment
+			// the plan phase starts.
+			const observed = (inner: Layer.Layer<PlanSource>): Layer.Layer<PlanSource> =>
+				Layer.effect(
+					PlanSource,
+					Effect.gen(function* () {
+						const source = yield* PlanSource;
+						return {
+							resolve: Effect.sync(() => arrangement.onResolve?.(outputs)).pipe(Effect.andThen(source.resolve)),
+						};
+					}),
+				).pipe(Layer.provide(inner));
+			const program = makeProgram(
+				(): Layer.Layer<PlanSource | Reporter | Checkout> =>
+					Layer.mergeAll(observed(planSourceLayer(arrangement.plan)), reporterRecordingLayer(events), checkout.layer),
+			);
+			const exit = yield* Effect.exit(
+				program.pipe(
+					Effect.provide(
+						Layer.mergeAll(
+							ActionInput.layer(runnerInputs(arrangement.supplied ?? INLINE)),
+							ActionEnvironment.layerTest({
+								GITHUB_WORKSPACE: `${root}/workspace`,
+								RUNNER_TEMP: `${root}/temp`,
+								PATH: process.env.PATH ?? "/usr/bin:/bin",
+								...arrangement.runner,
+							}),
+							logger,
+							actionOutputsTestLayer(outputs),
+							actionStateTestLayer(state),
+							captureLogger(lines),
+							NodeServices.layer,
+						),
 					),
 				),
-			),
-		);
-		return { exit, outputs, state, lines };
-	});
+			);
+			return { exit, outputs, state, lines, events, groups, phases, checkout, root };
+		}),
+	).pipe(Effect.provide(NodeServices.layer));
 
-const output = (recording: ActionOutputsRecording, name: string): string | undefined =>
-	recording.sets.filter((entry) => entry.name === name).at(-1)?.value;
+const names = (recording: ActionOutputsRecording): ReadonlyArray<string> => recording.sets.map((entry) => entry.name);
 
 /** The decoded `result` payload from a recorded `setJson` write. */
-const resultPayload = (recording: ActionOutputsRecording, index = -1): Record<string, unknown> => {
-	const writes = recording.sets.filter((entry) => entry.name === "result");
-	const write = writes.at(index);
+const resultPayload = (recording: ActionOutputsRecording, index = -1) => {
+	const write = recording.sets.filter((entry) => entry.name === "result").at(index);
 	assert.isDefined(write, "no `result` output was published");
-	return JSON.parse(write.value) as Record<string, unknown>;
+	return JSON.parse(write.value) as {
+		readonly planId: string;
+		readonly conclusion: string;
+		readonly phases: ReadonlyArray<{ readonly name: string; readonly conclusion: string; readonly durationMs: number }>;
+		readonly checkout?: { readonly ref: string; readonly sha: string };
+		readonly operations: ReadonlyArray<{ readonly id: string; readonly conclusion: string }>;
+	};
 };
 
-/** The `result` output while the demo runs: the empty baseline, whatever the run did. */
-const emptyPayload = JSON.parse(JSON.stringify(emptyResult)) as Record<string, unknown>;
+const conclusionOutput = (recording: ActionOutputsRecording): string | undefined =>
+	recording.sets.filter((entry) => entry.name === "conclusion").at(-1)?.value;
+
+const phaseSummary = (recording: ActionOutputsRecording) =>
+	resultPayload(recording).phases.map((phase) => `${phase.name}:${phase.conclusion}`);
+
+/** The error of a failed exit; fails the test when the exit is a success or a defect. */
+const failureOf = (exit: Exit.Exit<unknown, unknown>): unknown => {
+	assert.isTrue(Exit.isFailure(exit), "expected the program to fail");
+	if (!Exit.isFailure(exit)) return undefined;
+	const failure = Cause.findErrorOption(exit.cause);
+	assert.isTrue(Option.isSome(failure), `expected a typed failure, got ${Cause.pretty(exit.cause)}`);
+	return Option.getOrUndefined(failure);
+};
+
+const isDebugInputs = (line: LogLine) => line.level === "Debug" && line.message.startsWith("Decoded inputs:");
 
 describe("program", () => {
-	it.effect("greets, saves state, publishes outputs and reports", () =>
+	it.live("writes the baseline before any work, then the final result", () =>
 		Effect.gen(function* () {
-			const { exit, outputs, state, lines } = yield* runProgram({});
+			const { exit, outputs } = yield* runProgram({ plan: planOf([op("a", "true")]) });
 			assert.isTrue(Exit.isSuccess(exit));
-			// Run-context block opens the log; the result block closes it.
-			assert.isTrue(lines.some((line) => line.message.includes("Run context:")));
-			assert.isTrue(lines.some((line) => line.message.includes("Result:")));
-			// The detect-headline names the decision.
-			assert.isTrue(lines.some((line) => line.message.includes("Greeting composed: Hello, world.")));
-			// Outputs: the folded model.
-			assert.strictEqual(output(outputs, "greeting"), "Hello, world.");
-			assert.deepStrictEqual(resultPayload(outputs), emptyPayload);
+			// The ordering IS the contract. Four writes: the baseline pair first,
+			// then the final pair. A program that emitted the baseline from
+			// `Effect.onError` would record only the final pair here, and would
+			// OVERWRITE it on a later failure with a false statement about work that
+			// actually happened.
+			assert.deepStrictEqual(names(outputs), ["conclusion", "result", "conclusion", "result"]);
+			assert.strictEqual(outputs.sets[0]?.value, "failure");
+			assert.deepStrictEqual(
+				resultPayload(outputs, 0),
+				JSON.parse(JSON.stringify(Schema.encodeUnknownSync(RunResult)(emptyResult))),
+			);
+			assert.strictEqual(conclusionOutput(outputs), "success");
+		}),
+	);
+
+	it.live("the baseline is already published when the plan phase starts", () =>
+		Effect.gen(function* () {
+			const seen: Array<ReadonlyArray<string>> = [];
+			const { exit } = yield* runProgram({
+				plan: planOf([]),
+				onResolve: (outputs) => {
+					seen.push(names(outputs));
+					assert.deepStrictEqual(
+						resultPayload(outputs),
+						JSON.parse(JSON.stringify(Schema.encodeUnknownSync(RunResult)(emptyResult))),
+					);
+				},
+			});
+			assert.isTrue(Exit.isSuccess(exit));
+			// Exactly the baseline, nothing refined yet, and the plan phase did run.
+			assert.deepStrictEqual(seen, [["conclusion", "result"]]);
+		}),
+	);
+
+	it.live("a run that aborts in readInputs still has the baseline, and only that", () =>
+		Effect.gen(function* () {
+			// Neither `plan-id` nor `plan`: the earliest thing that can abort the run.
+			const { exit, outputs, events } = yield* runProgram({ supplied: {}, plan: planOf([]) });
+			const error = failureOf(exit);
+			assert.strictEqual((error as { readonly _tag?: string })._tag, "InputError");
+			assert.deepStrictEqual(names(outputs), ["conclusion", "result"]);
+			assert.strictEqual(conclusionOutput(outputs), "failure");
+			assert.deepStrictEqual(resultPayload(outputs).phases, []);
+			assert.deepStrictEqual(events, []);
+		}),
+	);
+
+	it.live("a successful plan: phases plan, checkout, operations all success; conclusion success", () =>
+		Effect.gen(function* () {
+			const { exit, outputs, events, state, checkout } = yield* runProgram({
+				plan: planOf([op("a", "true"), op("b", "true")], withCheckout),
+			});
+			assert.isTrue(Exit.isSuccess(exit));
+			const payload = resultPayload(outputs);
+			assert.strictEqual(payload.conclusion, "success");
+			assert.strictEqual(payload.planId, "pln_1");
+			assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "checkout:success", "operations:success"]);
+			assert.deepStrictEqual(payload.checkout, { ref: REF, sha: SHA });
+			assert.deepStrictEqual(
+				payload.operations.map((entry) => `${entry.id}:${entry.conclusion}`),
+				["a:success", "b:success"],
+			);
+			// The events end with run-finished carrying the same result that was
+			// written to the output.
+			const last = events.at(-1);
+			assert.strictEqual(last?.type, "run-finished");
+			if (last?.type === "run-finished") {
+				assert.deepStrictEqual(JSON.parse(JSON.stringify(Schema.encodeUnknownSync(RunResult)(last.result))), payload);
+			}
+			assert.deepStrictEqual(
+				events.map((event) => event.type),
+				["operation-started", "operation-finished", "operation-started", "operation-finished", "run-finished"],
+			);
+			// The checkout was asked for the plan's commit, once.
+			assert.strictEqual(checkout.checkouts().length, 1);
 			// Cross-phase state was saved under the declared key.
 			assert.isTrue(state.entries.has("startTime"));
 		}),
 	);
 
-	it.effect("greets every guest from the line-list input", () =>
+	it.live("phase durations come from the clock", () =>
 		Effect.gen(function* () {
-			const { exit, outputs, lines } = yield* runProgram({ guests: "- Ada\n- Grace\n" });
-			assert.isTrue(Exit.isSuccess(exit));
-			assert.strictEqual(output(outputs, "greeting"), "Hello, world, Ada and Grace.");
-			assert.isTrue(lines.some((line) => line.message === "  guests: Ada, Grace"));
+			const { outputs } = yield* runProgram({ plan: planOf([op("a", "sleep 0.2")], withCheckout) });
+			const operations = resultPayload(outputs).phases.find((phase) => phase.name === "operations");
+			assert.isAtLeast(operations?.durationMs ?? 0, 150);
 		}),
 	);
 
-	it.effect("surfaces debug logs only when the runner is in step-debug mode", () =>
+	it.live("writes the run summary and one run-finished through the report step", () =>
 		Effect.gen(function* () {
-			const isDecodedInputs = (line: LogLine) => line.level === "Debug" && line.message.startsWith("Decoded inputs:");
-			const debug = yield* runProgram({}, { RUNNER_DEBUG: "1" });
-			assert.isTrue(Exit.isSuccess(debug.exit));
-			assert.isTrue(debug.lines.some(isDecodedInputs), "step debug on: the debug line must reach the log");
-			const quiet = yield* runProgram({});
-			assert.isTrue(Exit.isSuccess(quiet.exit));
-			// The control: the same program, the same line, filtered at Info.
-			assert.isFalse(quiet.lines.some(isDecodedInputs), "step debug off: the debug line must be filtered");
-			assert.isTrue(quiet.lines.some((line) => line.message.includes("Run context:")));
+			const { outputs, events } = yield* runProgram({ plan: planOf([op("a", "true")]) });
+			assert.strictEqual(outputs.summaries.length, 1);
+			assert.include(outputs.summaries[0] ?? "", "## Silk: success");
+			assert.strictEqual(events.filter((event) => event.type === "run-finished").length, 1);
 		}),
 	);
 
-	it.effect("logs the SKIPPED reason when the summary is disabled", () =>
+	it.live("a plan with no checkout logs the SKIPPED line and never calls Checkout", () =>
 		Effect.gen(function* () {
-			const { exit, outputs, lines } = yield* runProgram({ "write-summary": "false" });
+			const { exit, lines, checkout, outputs } = yield* runProgram({ plan: planOf([op("a", "true")]) });
 			assert.isTrue(Exit.isSuccess(exit));
 			assert.isTrue(
-				lines.some((line) =>
-					line.message.includes("Step: Write job summary — SKIPPED: disabled by the write-summary input"),
-				),
+				lines.some((line) => line.message === "Step: Checkout — SKIPPED: the plan has no checkout section"),
 			);
-			assert.strictEqual(outputs.summaries.length, 0);
+			assert.strictEqual(checkout.checkouts().length, 0);
+			assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "operations:success"]);
+			assert.isUndefined(resultPayload(outputs).checkout);
 		}),
 	);
 
-	it.effect("rehearses under dry-run: no summary write, honest outputs", () =>
+	it.live("plan and checkout open groups; the operations are a phase heading, never a group", () =>
 		Effect.gen(function* () {
-			const { exit, outputs } = yield* runProgram({ "dry-run": "true" });
-			assert.isTrue(Exit.isSuccess(exit));
-			assert.strictEqual(outputs.summaries.length, 0);
-			assert.deepStrictEqual(resultPayload(outputs), emptyPayload);
+			const { groups, phases } = yield* runProgram({ plan: planOf([op("a", "true")], withCheckout) });
+			// A group cannot nest in the runner's log: each operation opens its own,
+			// so the phase around them is a heading.
+			assert.deepStrictEqual(groups, ["Plan", "Checkout", "Name of a"]);
+			assert.deepStrictEqual(phases, ["Operations"]);
 		}),
 	);
 
-	it.effect("emits the all-disabled baseline BEFORE any work, not from a failure handler", () =>
+	it.live("names the decisions in the log: the plan resolved, what was checked out", () =>
 		Effect.gen(function* () {
-			const { exit, outputs } = yield* runProgram({});
-			assert.isTrue(Exit.isSuccess(exit));
-			// The ordering IS the contract (B10). Four writes: the baseline pair
-			// first, then the folded pair. A program that emitted the baseline
-			// from `Effect.onError` would record only the folded pair here — and
-			// would OVERWRITE it with the baseline on a later failure, publishing
-			// a false statement about work that actually happened.
+			const { lines } = yield* runProgram({ plan: planOf([op("a", "true")], withCheckout) });
+			assert.isTrue(lines.some((line) => line.message === "Plan resolved: pln_1 (1 operation)"));
+			assert.isTrue(lines.some((line) => line.message === `Checked out ${REF} at ${SHA}`));
+		}),
+	);
+
+	it.live("commands run with the action's inputs and credentials removed", () =>
+		Effect.gen(function* () {
+			// The environment carries the action's own input and the OIDC request
+			// credential, and one ordinary variable. The first command asserts the
+			// first two are not merely empty but absent; the second is the control
+			// proving the ordinary variable is still there, so the first cannot pass
+			// by running in an empty environment.
+			const { exit, outputs } = yield* runProgram({
+				runner: {
+					INPUT_PLAN: "{}",
+					ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-request-token",
+					KEEP_ME: "kept",
+				},
+				plan: planOf([
+					op("absent", `test -z "$(env | grep -E '^(INPUT_PLAN|ACTIONS_ID_TOKEN_REQUEST_TOKEN)=')"`),
+					op("control", `test "$KEEP_ME" = kept`),
+				]),
+			});
+			assert.isTrue(Exit.isSuccess(exit), String(exit));
 			assert.deepStrictEqual(
-				outputs.sets.map((entry) => entry.name),
-				["greeting", "result", "greeting", "result"],
+				resultPayload(outputs).operations.map((entry) => entry.conclusion),
+				["success", "success"],
 			);
-			assert.strictEqual(outputs.sets[0]?.value, "");
-			assert.deepStrictEqual(resultPayload(outputs, 0), emptyPayload);
 		}),
 	);
 
-	it.effect("still emits every output when the run aborts inside readInputs itself", () =>
+	it.live("a failing operation fails the job with RunFailedError naming it", () =>
 		Effect.gen(function* () {
-			// A malformed boolean fails the `Config` DECODE — the earliest thing
-			// that can abort the run, and strictly before any validation this
-			// module controls. The baseline is on disk anyway, which no `onError`
-			// handler ordering could be relied on to guarantee.
-			const { exit, outputs } = yield* runProgram({ emphatic: "yes" });
-			assert.isTrue(Exit.isFailure(exit));
+			const { exit, outputs, events } = yield* runProgram({
+				plan: planOf([op("a", "true"), op("b", "exit 2"), op("c", "true")]),
+			});
+			const error = failureOf(exit);
+			assert.instanceOf(error, RunFailedError);
+			if (error instanceof RunFailedError) {
+				assert.deepStrictEqual(error.failed, ["b"]);
+				assert.strictEqual(error.message, "Operations failed: b");
+			}
+			assert.strictEqual(conclusionOutput(outputs), "failure");
+			assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "operations:failure"]);
+			// The later operation still ran, and the bot was told how it all ended.
+			assert.strictEqual(resultPayload(outputs).operations.at(-1)?.conclusion, "success");
+			assert.strictEqual(events.at(-1)?.type, "run-finished");
+		}),
+	);
+
+	it.live("RunFailedError lists failures and timeouts in plan order, never a skipped operation", () =>
+		Effect.gen(function* () {
+			const { exit } = yield* runProgram({
+				plan: planOf([
+					op("a", "exit 1"),
+					op("b", "true"),
+					op("c", "sleep 30", { timeoutSeconds: 1 }),
+					op("d", "exit 3"),
+				]),
+			});
+			const error = failureOf(exit);
+			assert.instanceOf(error, RunFailedError);
+			if (error instanceof RunFailedError) {
+				assert.deepStrictEqual(error.failed, ["a", "c", "d"]);
+				assert.strictEqual(error.message, "Operations failed: a, c, d");
+			}
+			const halted = yield* runProgram({ plan: planOf([op("a", "exit 1"), op("b", "true")], { failFast: true }) });
+			const haltedError = failureOf(halted.exit);
+			assert.instanceOf(haltedError, RunFailedError);
+			if (haltedError instanceof RunFailedError) {
+				assert.deepStrictEqual(haltedError.failed, ["a"]);
+			}
+			assert.strictEqual(resultPayload(halted.outputs).operations.at(-1)?.conclusion, "skipped");
+		}),
+	);
+
+	it.live("a plan failure publishes the plan phase as failed, sends no events, and fails with PlanSourceError", () =>
+		Effect.gen(function* () {
+			const failure = new PlanSourceError({ reason: "not-found" });
+			const { exit, outputs, events, checkout, lines } = yield* runProgram({ plan: failure });
+			assert.strictEqual(failureOf(exit), failure);
+			// The baseline, then the result that says the plan phase failed.
+			assert.deepStrictEqual(names(outputs), ["conclusion", "result", "conclusion", "result"]);
+			assert.strictEqual(conclusionOutput(outputs), "failure");
+			assert.deepStrictEqual(phaseSummary(outputs), ["plan:failure"]);
+			assert.deepStrictEqual(resultPayload(outputs).operations, []);
+			assert.deepStrictEqual(events, []);
+			assert.strictEqual(outputs.summaries.length, 0);
+			assert.strictEqual(checkout.checkouts().length, 0);
+			assert.isFalse(lines.some((line) => line.message.startsWith("Plan resolved")));
+		}),
+	);
+
+	it.live(
+		"a checkout failure reports every operation skipped, emits run-finished, and fails with CheckoutStepError",
+		() =>
+			Effect.gen(function* () {
+				const recording = Checkout.recording(new CheckoutRefNotFoundError({ ref: REF }));
+				const { exit, outputs, events } = yield* runProgram({
+					plan: planOf([op("a", "true"), op("b", "true")], withCheckout),
+					checkout: recording,
+				});
+				const error = failureOf(exit);
+				assert.instanceOf(error, CheckoutStepError);
+				if (error instanceof CheckoutStepError) {
+					assert.strictEqual(error.reason, "ref-not-found");
+				}
+				assert.deepStrictEqual(names(outputs), ["conclusion", "result", "conclusion", "result"]);
+				assert.strictEqual(conclusionOutput(outputs), "failure");
+				assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "checkout:failure"]);
+				const payload = resultPayload(outputs);
+				assert.deepStrictEqual(
+					payload.operations.map((entry) => `${entry.id}:${entry.conclusion}`),
+					["a:skipped", "b:skipped"],
+				);
+				assert.isUndefined(payload.checkout);
+				// Only the report went out: no operation started.
+				assert.deepStrictEqual(
+					events.map((event) => event.type),
+					["run-finished"],
+				);
+				assert.strictEqual(outputs.summaries.length, 1);
+			}),
+	);
+
+	it.live("an empty token fails the checkout no-token and skips every operation", () =>
+		Effect.gen(function* () {
+			const { exit, outputs, checkout } = yield* runProgram({
+				supplied: { ...INLINE, token: "" },
+				plan: planOf([op("a", "true")], withCheckout),
+			});
+			const error = failureOf(exit);
+			assert.instanceOf(error, CheckoutStepError);
+			if (error instanceof CheckoutStepError) {
+				assert.strictEqual(error.reason, "no-token");
+			}
+			assert.strictEqual(checkout.checkouts().length, 0);
 			assert.deepStrictEqual(
-				outputs.sets.map((entry) => entry.name),
-				["greeting", "result"],
+				resultPayload(outputs).operations.map((entry) => entry.conclusion),
+				["skipped"],
 			);
-			assert.strictEqual(output(outputs, "greeting"), "");
-			assert.deepStrictEqual(resultPayload(outputs), emptyPayload);
 		}),
 	);
 
-	it.effect("fails typed on a blank name and still emits every output", () =>
+	it.live("an unsupported runner fails the operations phase with every operation skipped", () =>
 		Effect.gen(function* () {
-			const { exit, outputs } = yield* runProgram({ name: "   " });
-			assert.isTrue(Exit.isFailure(exit));
-			// Outputs-on-every-abort-path: the baseline written up front stands,
-			// and nothing re-publishes it afterwards.
-			assert.strictEqual(outputs.sets.length, 2);
-			assert.strictEqual(output(outputs, "greeting"), "");
-			assert.deepStrictEqual(resultPayload(outputs), emptyPayload);
+			const { exit, outputs, events } = yield* runProgram({
+				runner: { RUNNER_OS: "Windows" },
+				plan: planOf([op("a", "true")]),
+			});
+			assert.instanceOf(failureOf(exit), UnsupportedRunnerError);
+			assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "operations:failure"]);
+			assert.deepStrictEqual(
+				resultPayload(outputs).operations.map((entry) => entry.conclusion),
+				["skipped"],
+			);
+			assert.strictEqual(conclusionOutput(outputs), "failure");
+			assert.deepStrictEqual(
+				events.map((event) => event.type),
+				["run-finished"],
+			);
+		}),
+	);
+
+	it.live("the token never appears in the log, at Debug either", () =>
+		Effect.gen(function* () {
+			const secret = "ghs_distinctive-token-value-1f3a9";
+			const arrangements = [
+				// A run that checks out and succeeds, and one whose checkout fails with
+				// the kit's own error: every path that could carry the token in a line.
+				{ plan: planOf([op("a", "true")], withCheckout) },
+				{
+					plan: planOf([op("a", "true")], withCheckout),
+					checkout: Checkout.recording(new CheckoutAuthError({ repository: "o/r", detail: "credentials refused" })),
+				},
+			];
+			for (const arrangement of arrangements) {
+				const { lines, outputs, events, exit } = yield* runProgram({
+					...arrangement,
+					supplied: { ...INLINE, token: secret },
+					runner: { RUNNER_DEBUG: "1" },
+				});
+				assert.isTrue(Exit.isSuccess(exit) || Exit.isFailure(exit));
+				// The control: step debugging is on and the decoded inputs were logged,
+				// so an empty search proves something.
+				assert.isTrue(lines.some(isDebugInputs), "step debug on: the decoded-inputs line must reach the log");
+				for (const line of lines) {
+					assert.notInclude(line.message, secret, `a ${line.level} line carries the token`);
+				}
+				assert.notInclude(JSON.stringify(outputs), secret);
+				assert.notInclude(JSON.stringify(events), secret);
+				assert.notInclude(String(exit), secret);
+			}
+		}),
+	);
+
+	it.live("debug lines appear only under step debugging", () =>
+		Effect.gen(function* () {
+			const debug = yield* runProgram({ plan: planOf([op("a", "true")]), runner: { RUNNER_DEBUG: "1" } });
+			assert.isTrue(Exit.isSuccess(debug.exit));
+			assert.isTrue(debug.lines.some(isDebugInputs), "step debug on: the debug line must reach the log");
+			const quiet = yield* runProgram({ plan: planOf([op("a", "true")]) });
+			assert.isTrue(Exit.isSuccess(quiet.exit));
+			// The control: the same program, the same line, filtered at Info.
+			assert.isFalse(quiet.lines.some(isDebugInputs), "step debug off: the debug line must be filtered");
+			assert.isTrue(quiet.lines.some((line) => line.message.startsWith("Plan resolved")));
 		}),
 	);
 });

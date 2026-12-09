@@ -1,15 +1,28 @@
+import { NodeServices } from "@effect/platform-node";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, describe, it } from "@effect/vitest";
 import type { Git } from "@effected/git";
 import type { ActionServices, Checkout } from "@effected/github-actions";
-import type { Effect, Layer } from "effect";
+import { ActionEnvironment, ActionInput, ActionLogger } from "@effected/github-actions";
+import type { Effect } from "effect";
+import { Cause, Exit, FileSystem, Effect as Fx, Layer, Option } from "effect";
+import type { PlanSource } from "../../../src/bot/plan-source.js";
+import { PlanSourceError } from "../../../src/bot/plan-source.js";
+import type { Reporter } from "../../../src/bot/reporter.js";
+import { PlanIdentity } from "../../../src/contract/identity.js";
 import { makeAppLayer } from "../../../src/layers/app.js";
 import type { checkoutLayer } from "../../../src/layers/checkout.js";
-import type { program } from "../../../src/program.js";
+import { program } from "../../../src/program.js";
+import type { SentRequest } from "../../utils/bot.js";
+import { fakeBot } from "../../utils/bot.js";
+import type { ActionOutputsRecording, LogLine } from "../../utils/doubles.js";
+import { actionOutputsTestLayer, actionStateTestLayer, captureLogger } from "../../utils/doubles.js";
+import { runnerInputs } from "../../utils/manifest.js";
 
 /**
  * The requirement-channel proof for this action's layers.
  *
- * **The teeth are at COMPILE time.** The `it.effect` bodies below only keep the
+ * **The teeth are at COMPILE time.** The `it` bodies below only keep the
  * suite honest that this module was evaluated; a runtime assertion would be no
  * proof at all, because it can regress silently while a compile error cannot.
  *
@@ -37,6 +50,8 @@ import type { program } from "../../../src/program.js";
  */
 
 type RequirementsOfLayer<L> = L extends Layer.Layer<infer _Out, infer _E, infer In> ? In : never;
+type ProvidesOfLayer<L> = L extends Layer.Layer<infer Out, infer _E, infer _In> ? Out : never;
+type ErrorOfLayer<L> = L extends Layer.Layer<infer _Out, infer E, infer _In> ? E : never;
 type RequirementsOfEffect<T> = T extends Effect.Effect<infer _A, infer _E, infer R> ? R : never;
 
 /** Everything `makeAppLayer` still needs from its caller. */
@@ -61,6 +76,21 @@ const _programNeedsNothingBeyondActionRun: [UnsatisfiedProgramRequirements] exte
 	? true
 	: UnsatisfiedProgramRequirements = true;
 
+type MutuallyAssignable<A, B> = [A] extends [B] ? ([B] extends [A] ? true : A) : B;
+
+/**
+ * The layer provides exactly the three services the program resolves, and
+ * cannot fail to build: every layer it composes has `never` in its error
+ * channel (`OidcTokenIssuer.layer` fails at use, not at construction), so a
+ * layer-build failure is not a state the program has to handle.
+ */
+const _layerProvidesTheThreeServices: MutuallyAssignable<
+	ProvidesOfLayer<ReturnType<typeof makeAppLayer>>,
+	PlanSource | Reporter | Checkout
+> = true;
+
+const _layerCannotFailToBuild: [ErrorOfLayer<ReturnType<typeof makeAppLayer>>] extends [never] ? true : never = true;
+
 /**
  * `checkoutLayer` is `Checkout.layer` over `Git.layer`, so its requirements are
  * exactly `Checkout.layer`'s without `Git` (and `Git.layer`'s own, which are a
@@ -70,8 +100,6 @@ const _programNeedsNothingBeyondActionRun: [UnsatisfiedProgramRequirements] exte
 type CheckoutLayerRequirements = RequirementsOfLayer<typeof checkoutLayer>;
 type KitCheckoutRequirements = RequirementsOfLayer<typeof Checkout.layer>;
 type ExpectedCheckoutRequirements = Exclude<KitCheckoutRequirements, Git>;
-
-type MutuallyAssignable<A, B> = [A] extends [B] ? ([B] extends [A] ? true : A) : B;
 
 const _checkoutLayerRequiresCheckoutLayerMinusGit: MutuallyAssignable<
 	CheckoutLayerRequirements,
@@ -85,9 +113,11 @@ describe("checkoutLayer", () => {
 });
 
 describe("makeAppLayer", () => {
-	it("requires nothing beyond ActionServices", () => {
+	it("requires nothing beyond ActionServices, provides the three services and cannot fail to build", () => {
 		assert.isTrue(_layerNeedsNothingBeyondActionRun);
-		assert.isDefined(makeAppLayer(true));
+		assert.isTrue(_layerProvidesTheThreeServices);
+		assert.isTrue(_layerCannotFailToBuild);
+		assert.isDefined(makeAppLayer({ _tag: "Inline", json: "{}" }));
 	});
 });
 
@@ -98,4 +128,80 @@ describe("program", () => {
 		// channel at all.
 		assert.isTrue(_programNeedsNothingBeyondActionRun);
 	});
+});
+
+/**
+ * The real `program`, through the real `makeAppLayer`, over the services
+ * `Action.run` would supply: the real Node platform and crypto, and a fake bot
+ * for the HTTP client that dies on a request nobody queued an answer for.
+ * The runner's environment carries NO OIDC request variables, the state of a
+ * job without `permissions: id-token: write`.
+ */
+const runForReal = (supplied: Record<string, string>) =>
+	Fx.scoped(
+		Fx.gen(function* () {
+			const fs = yield* FileSystem.FileSystem;
+			const root = yield* fs.makeTempDirectoryScoped({ prefix: "silk-app-" });
+			yield* fs.makeDirectory(`${root}/workspace`);
+			yield* fs.makeDirectory(`${root}/temp`);
+			const outputs: ActionOutputsRecording = { sets: [], summaries: [] };
+			const lines: Array<LogLine> = [];
+			const sent: Array<SentRequest> = [];
+			const services: Layer.Layer<ActionServices> = Layer.mergeAll(
+				ActionInput.layer(runnerInputs(supplied)),
+				ActionEnvironment.layerTest({
+					GITHUB_WORKSPACE: `${root}/workspace`,
+					RUNNER_TEMP: `${root}/temp`,
+					PATH: process.env.PATH ?? "/usr/bin:/bin",
+				}),
+				ActionLogger.layerTest(),
+				actionOutputsTestLayer(outputs),
+				actionStateTestLayer({ entries: new Map() }),
+				captureLogger(lines),
+				NodeServices.layer,
+				NodeCrypto.layerDigest,
+				NodeCrypto.layerMac,
+				NodeCrypto.layerSecureRandom,
+				NodeCrypto.layerSignature,
+				fakeBot([], sent),
+			);
+			const exit = yield* Fx.exit(program.pipe(Fx.provide(services)));
+			return { exit, outputs, lines, sent };
+		}),
+	).pipe(Fx.provide(NodeServices.layer));
+
+const inlinePlan = JSON.stringify({
+	$schema: PlanIdentity.$id,
+	id: "pln_1",
+	operations: [{ kind: "run", id: "a", name: "A", command: "true" }],
+});
+
+describe("makeAppLayer at run time", () => {
+	it.live("an inline plan builds no OIDC issuer: it runs with no ACTIONS_ID_TOKEN_REQUEST_* at all", () =>
+		Fx.gen(function* () {
+			const { exit, outputs, lines, sent } = yield* runForReal({ plan: inlinePlan });
+			assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+			assert.strictEqual(outputs.sets.filter((entry) => entry.name === "conclusion").at(-1)?.value, "success");
+			// Nothing was fetched and nothing reported: the HTTP client was never used,
+			// and the no-op reporter logged no warning about an undelivered event.
+			assert.deepStrictEqual(sent, []);
+			assert.isFalse(lines.some((line) => line.level === "Warn"));
+		}),
+	);
+
+	it.live("control: a remote plan in the same environment needs the issuer, and fails oidc", () =>
+		Fx.gen(function* () {
+			const { exit, sent } = yield* runForReal({ "plan-id": "pln_1", "api-url": "https://bot.example" });
+			assert.isTrue(Exit.isFailure(exit));
+			if (Exit.isFailure(exit)) {
+				const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+				assert.instanceOf(error, PlanSourceError);
+				if (error instanceof PlanSourceError) {
+					assert.strictEqual(error.reason, "oidc");
+				}
+			}
+			// The real issuer failed before any request left the runner.
+			assert.deepStrictEqual(sent, []);
+		}),
+	);
 });

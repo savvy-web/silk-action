@@ -2,7 +2,7 @@
  * Step: report the run: the job summary, then `run-finished`.
  *
  * @remarks
- * Failure posture: degrade-to-warning, like `write-summary`. The summary is a
+ * Failure posture: degrade-to-warning. The summary is a
  * report about work that already happened, so a summary the runner refuses to
  * take is one warning (`formatSummaryDegraded`) and the step goes on to tell
  * the bot. `Reporter.emit` never fails, so neither does this step.
@@ -13,13 +13,33 @@
  * @module steps/report
  */
 
-import type { ActionOutputs } from "@effected/github-actions";
-import { Effect, Option } from "effect";
+import { ActionOutputs } from "@effected/github-actions";
+import { Data, Effect, Option } from "effect";
 import { Reporter } from "../bot/reporter.js";
 import type { Plan } from "../contract/plan.js";
 import type { RunResult } from "../contract/result.js";
 import { buildRunSummary, formatSummaryDegraded } from "../format.js";
-import { appendSummary } from "./write-summary.js";
+
+/**
+ * Raised (shaped, then logged, never raised past this module) when the runner
+ * refuses the `GITHUB_STEP_SUMMARY` write.
+ */
+class SummaryWriteError extends Data.TaggedError("SummaryWriteError")<{
+	readonly reason: "write-failed";
+	readonly message: string;
+	readonly cause?: unknown;
+}> {}
+
+/** Appends markdown to the job summary, shaping a refusal from the runner as a {@link SummaryWriteError}. */
+const appendSummary = (content: string): Effect.Effect<void, SummaryWriteError, ActionOutputs> =>
+	Effect.gen(function* () {
+		const outputs = yield* ActionOutputs;
+		yield* outputs
+			.summary(content)
+			.pipe(
+				Effect.mapError((cause) => new SummaryWriteError({ reason: "write-failed", message: String(cause), cause })),
+			);
+	});
 
 /**
  * Writes the run summary to the job summary, then emits `run-finished` with
