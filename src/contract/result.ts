@@ -113,7 +113,7 @@ export class RunResult extends Schema.Class<RunResult>("RunResult")(
 			}).annotate({ description: "What was checked out." }),
 		).annotateKey({ description: "Absent when the plan named no checkout or the checkout did not happen." }),
 		setup: Schema.optionalKey(SetupResult).annotateKey({
-			description: "Absent when the plan named no setup.",
+			description: "Absent when the plan named no setup, or the run stopped before the setup phase.",
 		}),
 		operations: Schema.Array(OperationResult).annotate({ description: "One entry per operation, in plan order." }),
 	}).annotate({

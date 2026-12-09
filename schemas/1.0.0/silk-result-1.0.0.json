@@ -194,7 +194,7 @@
 					"description": "What the setup phase finished: runtimes, a package manager and an install, by name and exact version. After a failed setup it holds what finished.",
 					"allOf": [
 						{
-							"description": "Absent when the plan named no setup."
+							"description": "Absent when the plan named no setup, or the run stopped before the setup phase."
 						}
 					]
 				},
