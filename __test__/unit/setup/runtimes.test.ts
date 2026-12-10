@@ -201,15 +201,14 @@ describe("installRuntime: the cache", () => {
 				const downloads: Array<string> = [];
 				const installer = ToolInstaller.layerTest(
 					{
-						// The double's `cachePath` is what its answer is built from: point it at the staged entry.
-						cachePath: () => staged.directory,
 						download: (url) =>
 							Effect.sync(() => {
 								downloads.push(url);
 								return "/downloaded";
 							}),
 					},
-					{ cached: [{ tool: "node", version: VERSIONS.node, files }] },
+					// The entry's own directory is the staged one: the double answers it from `find` and `provisionArchive`.
+					{ cached: [{ tool: "node", version: VERSIONS.node, files, directory: staged.directory }] },
 				);
 				const exit = yield* Effect.exit(
 					installRuntime(runtimeOf("node"), LINUX, {}, CWD).pipe(Effect.provide(installer)),

@@ -43,6 +43,7 @@ import { ActionsOidc } from "@effected/github";
 import { TestOidcRunner } from "@effected/github-actions";
 import { Effect, Layer, ManagedRuntime } from "effect";
 import { SecureRandom, Signature } from "effect/crypto";
+import { toHeaders } from "./http.js";
 
 /** A running fake bot. */
 export interface FakeBot {
@@ -111,15 +112,6 @@ const bearerOf = (request: IncomingMessage): string | undefined => {
 	if (header === undefined) return undefined;
 	const match = /^Bearer (.+)$/i.exec(header);
 	return match?.[1];
-};
-
-/** A Node request's headers as a web `Headers`. */
-const toHeaders = (request: IncomingMessage): Headers => {
-	const headers = new Headers();
-	for (const [name, value] of Object.entries(request.headers)) {
-		if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(", ") : value);
-	}
-	return headers;
 };
 
 /**

@@ -295,7 +295,7 @@ describe("installPackageManager: a tool-cache hit and what it was verified again
 			Effect.gen(function* () {
 				const seeded = yield* seedManager("pnpm", "12.10.1", managerVersionScript("12.10.1"), record);
 				const installs: Array<InstallCall> = [];
-				const layer = PackageManagerInstaller.layerTest(
+				const layer = PackageManagerInstaller.layerTestOnDisk(
 					{
 						install: (pin, options) =>
 							Effect.suspend(() => {

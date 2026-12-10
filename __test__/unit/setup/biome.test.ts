@@ -288,14 +288,13 @@ describe("installBiome: the tool cache", () => {
 				const downloads: Array<string> = [];
 				const installer = ToolInstaller.layerTest(
 					{
-						cachePath: () => staged.directory,
 						download: (url) =>
 							Effect.sync(() => {
 								downloads.push(url);
 								return "/downloaded";
 							}),
 					},
-					{ cached: [{ tool: "biome", version: VERSION, files }] },
+					{ cached: [{ tool: "biome", version: VERSION, files, directory: staged.directory }] },
 				);
 				const exit = yield* Effect.exit(
 					installBiome(biomeOf(), { host: LINUX, environment: {}, workspace: WORKSPACE, tempDirectory: CWD }).pipe(

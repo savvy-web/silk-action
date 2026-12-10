@@ -99,10 +99,10 @@ export const recordingManagerInstaller = (
 	});
 
 /**
- * A package manager already in a tool cache: the real script on disk at the path the kit's
- * `ToolInstaller.cachePath` names under a temp `root` (so the version probe runs it), and the
- * `PackageManagerInstallerTestEntry` that seeds the kit's double with the same layout (a manifest, the bin
- * it names, and `record` as what the entry's install verified).
+ * A package manager already in a tool cache: the `PackageManagerInstallerTestEntry` that seeds the kit's double
+ * (a manifest, the bin it names, the real `script` as `.bin/<name>`, and `record` as what the entry's install
+ * verified) and the temp `root` to give `PackageManagerInstaller.layerTestOnDisk`, which writes the entry there
+ * at the kit's own cache path (`directory`, the same `ToolInstaller.cachePath` names) so the version probe runs it.
  */
 export const seedManager = (
 	name: Exclude<PackageManagerName, "bun">,
@@ -114,9 +114,6 @@ export const seedManager = (
 		const fs = yield* FileSystem.FileSystem;
 		const root = yield* fs.makeTempDirectoryScoped({ prefix: "silk-seeded-cache-" });
 		const directory = ToolInstaller.cachePath({ root, tool: name, version, arch: process.arch });
-		yield* fs.makeDirectory(`${directory}/.bin`, { recursive: true });
-		yield* fs.writeFileString(`${directory}/.bin/${name}`, script, { mode: 0o755 });
-		yield* fs.chmod(`${directory}/.bin/${name}`, 0o755);
 		const entry: PackageManagerInstallerTestEntry = {
 			name,
 			version,
@@ -126,6 +123,7 @@ export const seedManager = (
 					...(name === "pnpm" ? { optionalDependencies: { "@pnpm/exe.linux-x64": version } } : {}),
 				}),
 				[`bin/${name}.js`]: "#!/usr/bin/env node\n",
+				[`.bin/${name}`]: script,
 			},
 			...(record === undefined ? {} : { verified: record }),
 		};

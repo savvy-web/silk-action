@@ -427,14 +427,13 @@ describe("installBats: the tool cache", () => {
 				const downloads: Array<string> = [];
 				const installer = ToolInstaller.layerTest(
 					{
-						cachePath: () => staged.directory,
 						download: (url) =>
 							Effect.sync(() => {
 								downloads.push(url);
 								return "/downloaded";
 							}),
 					},
-					{ cached: [{ tool: "bats", version: VERSION, files }] },
+					{ cached: [{ tool: "bats", version: VERSION, files, directory: staged.directory }] },
 				);
 				const exit = yield* Effect.exit(
 					installBats(batsOf(), { host: LINUX, environment: {}, tempDirectory: CWD }).pipe(Effect.provide(installer)),
