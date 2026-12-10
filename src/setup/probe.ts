@@ -30,11 +30,14 @@
  * span is left on and shows nothing a child printed for each ending the probe takes (`probe.test.ts` renders its exit
  * every way an exporter could for a signal, a non-zero exit, the cap, the deadline, a zero exit, an outside interruption
  * and a spawn failure). The kit's errors are reduced to a {@link Probe} by their kind alone, so what they carry never
- * leaves this module either. One residual, short of "never": a defect raised while the spawn's scope closes after
- * a child ended by a signal the run did not send is the one path where the kit's internal error, with the child's
- * stdout, reaches the span (and leaves the probe as a defect, not as a {@link Probe}). The kit recovers that error with
- * `Effect.catch`, which skips a cause that also holds a defect, and its stand-in maps only typed failures. The Node
- * spawner is not known to raise such a defect; the gap is in the kit's veil and is reported upstream.
+ * leaves this module either. That holds for a defect too, the one way the kit's error can arrive other than as a typed
+ * failure: when a finalizer dies while the spawn's scope closes, after a child ended by a signal the run did not send,
+ * core makes the failure beside it a defect. The kit's span and veil cover that (its span ends with the stand-in for
+ * the defect), and the defect still leaves the probe as a defect, not as a {@link Probe}, so the probe replaces each
+ * of the kit's command errors in it with the kit's own stand-in for it (`OutputVeil.commandStandIn`): the same kind,
+ * command, arguments and signal, none of the child's streams. Every other defect passes unchanged. `probe.test.ts` pins
+ * both halves over a real spawner whose spawn scope gains a finalizer that dies, with a control that the same call
+ * with no probe around it leaves the child's output in the defect.
  *
  * Imports nothing from `bot/`, `steps/` or `program.ts`.
  *
@@ -42,9 +45,9 @@
  */
 
 import type { RunCollectError } from "@effected/commands";
-import { Run } from "@effected/commands";
+import { OutputVeil, Run } from "@effected/commands";
 import { ChildEnv } from "@effected/github-actions";
-import { Duration, Effect, Option } from "effect";
+import { Cause, Duration, Effect, Option } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 import { ChildProcess } from "effect/process";
 import { EXACT_VERSION } from "../contract/setup.js";
@@ -108,6 +111,32 @@ const failure = (error: RunCollectError): Probe => {
 	}
 };
 
+/**
+ * `cause` with every defect that is one of the kit's command errors replaced by the kit's own stand-in for it
+ * (`OutputVeil.commandStandIn`: the same kind, command, arguments, exit code and signal, none of the child's streams).
+ *
+ * @remarks
+ * Every other defect, and every other kind of reason, passes unchanged, and the cause is returned as it was when
+ * nothing in it is a command error. A defect is the one place the kit's error can still reach the caller with the
+ * child's output on it: when a finalizer dies while the spawn's scope closes after the child was ended by a signal the
+ * run did not send, core elects the failure beside it to a defect, which `Effect.catch` never sees.
+ */
+const withoutOutput = (cause: Cause.Cause<never>): Cause.Cause<never> => {
+	let changed = false;
+	const reasons = cause.reasons.map((reason) => {
+		if (!Cause.isDieReason(reason)) {
+			return reason;
+		}
+		const defect = OutputVeil.commandStandIn(reason.defect);
+		if (defect === reason.defect) {
+			return reason;
+		}
+		changed = true;
+		return Cause.makeDieReason(defect).annotate(Cause.reasonAnnotations(reason));
+	});
+	return changed ? Cause.fromReasons(reasons) : cause;
+};
+
 /** What a probe runs with. */
 export interface ProbeOptions {
 	readonly host: Host;
@@ -133,7 +162,9 @@ export interface ProbeOptions {
  * an interruption from outside the run is bounded too.
  *
  * Every failure is mapped to a {@link Probe} by its kind alone: the kit's errors carry the child's stdout and stderr and
- * are dropped here, so nothing the child printed is logged, rendered or attached as a cause.
+ * are dropped here, so nothing the child printed is logged, rendered or attached as a cause. A defect is the one failure
+ * that is not mapped: it stays a defect, with each command error in it replaced by the kit's stand-in
+ * (`withoutOutput`).
  */
 export const probeVersion = (
 	file: string,
@@ -161,6 +192,8 @@ export const probeVersion = (
 				output.exitCode === 0 ? { _tag: "Reported", text: output.stdout } : { _tag: "Failed", code: output.exitCode },
 		),
 		Effect.catch((error): Effect.Effect<Probe> => Effect.succeed(failure(error))),
+		// What is left is a defect (or an interruption, which holds no value): it stays one, without the child's output.
+		Effect.catchCause((cause) => Effect.failCause(withoutOutput(cause))),
 	);
 
 /**

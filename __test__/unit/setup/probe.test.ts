@@ -4,8 +4,7 @@ import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
 import { Run } from "@effected/commands";
 import { Cause, Duration, Effect, Exit, Fiber, FileSystem, Logger, Option, References, Tracer } from "effect";
-import type { ChildProcessSpawner } from "effect/process";
-import { ChildProcess } from "effect/process";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import type { Host } from "../../../src/setup/host.js";
 import type { Probe, ProbeLimits, ProbeOptions } from "../../../src/setup/probe.js";
 import { checkVersion, linesOf, probeVersion } from "../../../src/setup/probe.js";
@@ -459,6 +458,101 @@ describe("probeVersion", () => {
 				assert.include(text, needle);
 			}
 		});
+	});
+
+	describe("a defect raised while the spawn's scope closes, after a child ended by a signal the run did not send", () => {
+		const FINALIZER_DEFECT = "the scope's finalizer defect";
+
+		/**
+		 * `run` over the real spawner wrapped so that the scope a spawn runs in gains one more finalizer, which dies. It
+		 * runs first when the scope closes, so the child is still being ended when the defect is raised. Answers the exit:
+		 * what leaves `run` to its caller.
+		 */
+		const rigged =
+			<A, E>(
+				run: (file: string, options: ProbeOptions) => Effect.Effect<A, E, ChildProcessSpawner.ChildProcessSpawner>,
+			) =>
+			(file: string, options: ProbeOptions) =>
+				Effect.gen(function* () {
+					const real = yield* ChildProcessSpawner.ChildProcessSpawner;
+					const spawner = ChildProcessSpawner.make((command) =>
+						real.spawn(command).pipe(Effect.tap(() => Effect.addFinalizer(() => Effect.die(FINALIZER_DEFECT)))),
+					);
+					return yield* Effect.exit(run(file, options)).pipe(
+						Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+					);
+				});
+
+		const signalled = `printf '${MARKER}'; kill -KILL $$`;
+
+		/** Every rendering of what left the call that an exporter, a logger or a `catchCause` could read. */
+		const leaving = (exit: Exit.Exit<unknown, unknown>): Record<string, string> => ({
+			inspect: inspect(exit, { depth: null }),
+			"inspect-hidden": inspect(exit, { depth: null, showHidden: true }),
+			json: tryRender(() => JSON.stringify(exit)),
+			walk: holdings(exit),
+			pretty: Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "",
+		});
+
+		it.live("the kit's span is recorded and holds nothing the child printed", () =>
+			Effect.gen(function* () {
+				const { records, logs } = yield* observedRun(signalled, LIMITS, rigged(probeVersion));
+				assert.isTrue(records.some((record) => record.kind === "span" && record.span === KIT_SPAN));
+				assert.isTrue(records.some((record) => record.kind === "exit-inspect-hidden" && record.span === KIT_SPAN));
+				assert.deepStrictEqual(holding(records, logs), []);
+			}),
+		);
+
+		it.live(
+			"it leaves the probe as a defect, the finalizer's beside the command's, and holds nothing the child printed",
+			() =>
+				Effect.gen(function* () {
+					const { outcome, records, logs } = yield* observedRun(signalled, LIMITS, rigged(probeVersion));
+					assert.isTrue(Exit.isFailure(outcome), "the probe does not answer: the defect is not turned into an outcome");
+					if (!Exit.isFailure(outcome)) return;
+					assert.isTrue(Cause.hasDies(outcome.cause));
+					assert.isFalse(Cause.hasFails(outcome.cause));
+					const defects = outcome.cause.reasons.filter(Cause.isDieReason).map((reason) => reason.defect);
+					assert.include(defects, FINALIZER_DEFECT);
+					assert.isTrue(
+						defects.some((defect) => defect instanceof Error && "kind" in defect && defect.kind === "signaled"),
+						"the command's own error is still there, with its kind",
+					);
+					const rendered = leaving(outcome);
+					assert.deepStrictEqual(
+						Object.entries(rendered)
+							.filter(([, text]) => text.includes(MARKER))
+							.map(([name]) => name),
+						[],
+					);
+					assert.deepStrictEqual(holding(records, logs), []);
+				}),
+		);
+
+		it.live("control: the same call with no probe around it leaves the child's output in the defect", () =>
+			Effect.gen(function* () {
+				const { outcome } = yield* observedRun(
+					signalled,
+					LIMITS,
+					rigged((file, options) =>
+						Run.collect(
+							ChildProcess.make(file, ["--version"], { cwd: options.cwd, stdin: "ignore", stderr: "ignore" }),
+							{
+								timeout: options.limits.timeout,
+								killGrace: options.limits.killGrace,
+							},
+						),
+					),
+				);
+				assert.isTrue(Exit.isFailure(outcome));
+				if (!Exit.isFailure(outcome)) return;
+				assert.isTrue(Cause.hasDies(outcome.cause));
+				const rendered = leaving(outcome);
+				for (const name of ["inspect", "inspect-hidden", "json", "walk"]) {
+					assert.include(rendered[name], MARKER, `${name} holds the marker`);
+				}
+			}),
+		);
 	});
 
 	it.live("the kit's own child span of a run that had to stop its child is recorded and holds nothing either", () =>
