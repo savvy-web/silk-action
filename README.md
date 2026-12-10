@@ -12,11 +12,11 @@ A GitHub Action that carries out a plan on a runner. The Savvy Web bot dispatche
 4. **Operations.** Each operation runs as `bash --noprofile --norc -eo pipefail -c <command>`, in order. A failed operation does not stop the later ones unless the plan sets `failFast`.
 5. **Report.** The action writes the job summary, sets the `result` output, and posts a `run-finished` event to the bot. The job fails if any phase or operation failed.
 
-The action also posts an `operation-started` and an `operation-finished` event around each operation, so the bot can update a check while the run is still going. Events and results carry ids, conclusions, exit codes and durations. No command output is sent to the bot.
+The action also posts an `operation-started` and an `operation-finished` event around each operation, so the bot can update a check while the run is still going. Events and results carry ids, conclusions, exit codes and durations, and the names, versions and closed words of what setup did (the runtimes, the package manager, the install's mode and how its cache was restored). No command output is sent to the bot.
 
 An operation is close to a `run:` step, but not the same:
 
-- Each operation gets its own empty `GITHUB_OUTPUT`, `GITHUB_ENV`, `GITHUB_PATH` and `GITHUB_STATE` files, and nothing written to them reaches the next operation. An operation that sets `PATH` or a variable for a later one has no effect: put commands that depend on each other in one operation.
+- Each operation gets its own empty `GITHUB_OUTPUT`, `GITHUB_ENV`, `GITHUB_PATH` and `GITHUB_STATE` files, and nothing written to them reaches the next operation. An operation that sets `PATH` or a variable for a later one has no effect: put commands that depend on each other in one operation. `GITHUB_STEP_SUMMARY`, `GITHUB_ARTIFACTS` and `GITHUB_ARTIFACTS_LIST` are the job's own, as in a `run:` step, so a command can add to the job summary and to the step's attestation subjects.
 - When the command exits, anything it left running in its process group is stopped with `SIGTERM`, then `SIGKILL` 5 seconds later if it ignores that.
 - A cancelled run sends the bot nothing further, so an `operation-started` can stand with no `operation-finished`.
 
@@ -151,6 +151,8 @@ What setup does not do:
 A command's environment has the action's own inputs, state and credentials removed. This is hygiene, not a sandbox: a process on the same runner, as the same user, can read the action's environment by other means.
 
 A command's output goes to the runner unchanged. Workflow commands it prints, such as annotations and masks, take effect, as they do in a `run:` step.
+
+The `post` step saves the install's store with Actions cache credentials that no command receives. A command's output is unfiltered, so a command can print `::save-state` and a command can find the step's state file, which means the state `post` reads is not secret. `post` therefore saves only a state the `main` step could have written for this runner: one directory, the package manager's own store for this runner and `HOME`, under a store key for this runner's operating system and architecture and one of `npm`, `pnpm` or `bun`. Anything else is one warning and nothing is saved, and `post` does not fail the job. A command cannot make `post` save another directory or write another kind of key. A command can still change the store before `post` saves it, and it can replace the recorded state with another of the valid shape, so the store can be saved under another namespace's store key. That is within the trust below, and this check is not a sandbox.
 
 Running a plan means trusting the plan and the repository it runs in.
 
