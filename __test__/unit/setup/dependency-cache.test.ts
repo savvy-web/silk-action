@@ -13,9 +13,7 @@ import {
 	RESTORE_DEADLINE,
 	SAVE_DEADLINE,
 	isOwnState,
-	lockfileNames,
 	storeDirectory,
-	storeEnvironment,
 	storeKey,
 	storeRung,
 } from "../../../src/setup/dependency-cache.js";
@@ -120,23 +118,69 @@ describe("storeDirectory", () => {
 	}
 });
 
-describe("lockfileNames", () => {
-	it("is each manager's lockfile, with npm's shrinkwrap and bun's two forms", () => {
-		assert.deepStrictEqual(lockfileNames("pnpm"), ["pnpm-lock.yaml"]);
-		assert.deepStrictEqual(lockfileNames("npm"), ["npm-shrinkwrap.json", "package-lock.json"]);
-		assert.deepStrictEqual(lockfileNames("bun"), ["bun.lock", "bun.lockb"]);
-	});
-});
+// The names the generation hashes are the kit's table (`PackageManagerLockfile.filenames`), so what is pinned here is
+// what the key does with each: a lockfile of the manager under any of its spellings names the generation, and a file
+// only another manager writes does not. The hash is `@actions/glob`'s, computed here with `node:crypto`.
+describe("the lockfiles that name a generation", () => {
+	/** `hashFiles` over several files: sha256 of the sha256 digests of each, in path order. */
+	const generationOfFiles = (contents: ReadonlyArray<string>): string => {
+		const hash = createHash("sha256");
+		for (const content of contents) hash.update(createHash("sha256").update(content).digest());
+		return hash.digest("hex").slice(0, 16);
+	};
 
-describe("storeEnvironment", () => {
-	it("names the directory in every spelling the manager reads", () => {
-		assert.deepStrictEqual(storeEnvironment("pnpm", "/s"), {
-			pnpm_config_store_dir: "/s",
-			PNPM_CONFIG_STORE_DIR: "/s",
+	const generationFor = (manager: "npm" | "pnpm" | "bun", files: Readonly<Record<string, string>>) =>
+		Effect.gen(function* () {
+			const cache = recordingCache();
+			yield* Effect.gen(function* () {
+				const workspace = yield* workspaceWith(files);
+				return yield* withCache(cache, (service) =>
+					service.restore(
+						request(workspace, both, {
+							manager: { name: manager, version: "1.2.3", binDir: Option.none(), verified: false },
+						}),
+					),
+				);
+			}).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+			return cache.restores[0]?.key.split("-").at(-1);
 		});
-		assert.deepStrictEqual(storeEnvironment("npm", "/s"), { npm_config_cache: "/s", NPM_CONFIG_CACHE: "/s" });
-		assert.deepStrictEqual(storeEnvironment("bun", "/s"), { BUN_INSTALL_CACHE_DIR: "/s" });
-	});
+
+	for (const [manager, file] of [
+		["pnpm", "pnpm-lock.yaml"],
+		["npm", "package-lock.json"],
+		["npm", "npm-shrinkwrap.json"],
+		["bun", "bun.lock"],
+		["bun", "bun.lockb"],
+	] as const) {
+		it.live(`${file} names ${manager}'s generation`, () =>
+			Effect.gen(function* () {
+				assert.strictEqual(yield* generationFor(manager, { [file]: "contents" }), generationOf("contents"));
+			}),
+		);
+	}
+
+	it.live("a file only another manager writes names nothing", () =>
+		Effect.gen(function* () {
+			assert.strictEqual(yield* generationFor("pnpm", { "package-lock.json": "n", "bun.lock": "b" }), "nolock");
+			assert.strictEqual(yield* generationFor("npm", { "pnpm-lock.yaml": "p", "bun.lockb": "b" }), "nolock");
+			assert.strictEqual(yield* generationFor("bun", { "pnpm-lock.yaml": "p", "npm-shrinkwrap.json": "n" }), "nolock");
+		}),
+	);
+
+	// npm reads the shrinkwrap in place of the lockfile when both exist, so both count, and the answer is the hash of
+	// both in path order whatever order the kit's table lists them in.
+	it.live("both of npm's and both of bun's count together, in path order", () =>
+		Effect.gen(function* () {
+			assert.strictEqual(
+				yield* generationFor("npm", { "package-lock.json": "lock", "npm-shrinkwrap.json": "wrap" }),
+				generationOfFiles(["wrap", "lock"]),
+			);
+			assert.strictEqual(
+				yield* generationFor("bun", { "bun.lockb": "binary", "bun.lock": "text" }),
+				generationOfFiles(["text", "binary"]),
+			);
+		}),
+	);
 });
 
 describe("the key", () => {

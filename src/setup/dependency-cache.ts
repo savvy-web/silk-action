@@ -34,7 +34,7 @@
  * **What is cached.** The package manager's own store or cache directory, and nothing else: never
  * `node_modules`. The directory is {@link storeDirectory}, the kit's `PackageManagerCache.defaultDirectory`,
  * which was checked against the real managers (see `docs/04-contract.md`). The install is told the directory in
- * every spelling the manager reads ({@link storeEnvironment}), so the path cached is the path written even
+ * every spelling the manager reads (the kit's `PackageManagerCache.environment`), so the path cached is the path written even
  * when the runner sets `XDG_DATA_HOME` or the repository's own configuration names another.
  *
  * **Failure posture: degrade-to-warning.** Neither member fails. A backend that cannot be reached, a lockfile
@@ -63,7 +63,7 @@
 
 import type { ActionCacheError } from "@effected/github-actions";
 import { ActionCache, CacheKey } from "@effected/github-actions";
-import { PackageManagerCache } from "@effected/npm";
+import { PackageManagerCache, PackageManagerLockfile } from "@effected/npm";
 import { Array as Arr, Context, Duration, Effect, FileSystem, Layer, Option, Path, Result, Schema } from "effect";
 import type { PackageManagerName, PlanCache } from "../contract/setup.js";
 import type { Host } from "./host.js";
@@ -126,46 +126,6 @@ export const storeRung = (identity: StoreIdentity): string => {
  */
 export const storeDirectory = (manager: PackageManagerName, host: Host, home: string): string =>
 	PackageManagerCache.defaultDirectory(manager, { platform: host.platform, home });
-
-/**
- * The environment that makes the manager write to `directory`, in every spelling it reads.
- *
- * @remarks
- * Probed with the real managers: an environment variable beats the repository's own configuration (pnpm's
- * `storeDir` in `pnpm-workspace.yaml`, npm's `cache` in `.npmrc`, bun's `install.cache.dir` in `bunfig.toml`),
- * and the runner's `XDG_DATA_HOME` and `XDG_CACHE_HOME` move the defaults. pnpm and npm read the lowercase and
- * the uppercase spelling and the uppercase one wins, so both are set; a workflow's own `env:` cannot move the store.
- */
-export const storeEnvironment = (manager: PackageManagerName, directory: string): Readonly<Record<string, string>> => {
-	switch (manager) {
-		case "npm":
-			return { npm_config_cache: directory, NPM_CONFIG_CACHE: directory };
-		case "pnpm":
-			return { pnpm_config_store_dir: directory, PNPM_CONFIG_STORE_DIR: directory };
-		case "bun":
-			return { BUN_INSTALL_CACHE_DIR: directory };
-	}
-};
-
-/**
- * The names of the manager's lockfile in the workspace root, which the generation is the hash of.
- *
- * @remarks
- * A local table, a candidate for `filenamesFor` in `@effected/lockfiles` when that package is added.
- * npm uses `npm-shrinkwrap.json` in place of `package-lock.json` when both exist (and `npm ci` reads it), so
- * both count. bun writes the text `bun.lock` since 1.2 and the binary `bun.lockb` before it. Only the workspace
- * root is looked at: a lockfile of a nested package is not the install's.
- */
-export const lockfileNames = (manager: PackageManagerName): ReadonlyArray<string> => {
-	switch (manager) {
-		case "npm":
-			return ["npm-shrinkwrap.json", "package-lock.json"];
-		case "pnpm":
-			return ["pnpm-lock.yaml"];
-		case "bun":
-			return ["bun.lock", "bun.lockb"];
-	}
-};
 
 /** The package managers a store is kept for: every `PackageManagerName`. */
 const MANAGERS: ReadonlyArray<PackageManagerName> = ["npm", "pnpm", "bun"];
@@ -367,7 +327,7 @@ export class DependencyCache extends Context.Service<DependencyCache, Dependency
 							const hashed = yield* Effect.result(
 								CacheKey.hashMatching({
 									workspace: request.workspace,
-									patterns: lockfileNames(request.manager.name),
+									patterns: PackageManagerLockfile.filenames(request.manager.name),
 								}).pipe(Effect.provideService(FileSystem.FileSystem, fs), Effect.provideService(Path.Path, path)),
 							);
 							if (Result.isFailure(hashed)) return problem({ operation: "key", reason: "lockfile" });

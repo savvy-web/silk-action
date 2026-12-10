@@ -142,9 +142,11 @@ describe("installBiome: the installer fails", () => {
 				const error = setupErrorOf(exit);
 				assert.strictEqual(
 					error.message,
-					`Cannot install biome ${VERSION} on linux x64: the installer failed (${reason}).`,
+					`Cannot install biome ${VERSION} on linux x64: the installer failed (${ToolInstaller.show(failure)}).`,
 				);
-				for (const secret of ["SECRET", "EXPECTED-DIGEST", "ACTUAL-DIGEST", "503", "example.test", "github.com"]) {
+				assert.include(error.message, `(${reason}: "https://example.test/asset"`);
+				// What the kit's line never holds: the address's userinfo and query, the child's stderr and the cause.
+				for (const secret of ["SECRET", "user:"]) {
 					assert.notInclude(error.message, secret);
 				}
 				assert.isUndefined(error.cause);

@@ -179,8 +179,10 @@ describe("installRuntime: the installer fails", () => {
 						assert.include(error.message, "bun");
 						assert.include(error.message, VERSIONS.bun);
 						assert.include(error.message, "linux x64");
-						assert.include(error.message, reason);
-						for (const secret of ["SECRET", "EXPECTED-DIGEST", "ACTUAL-DIGEST", "503", "example.test", "gzip"]) {
+						// The tail is the kit's own line for the error, and nothing else the error holds.
+						assert.include(error.message, `(${ToolInstaller.show(failure)}).`);
+						assert.include(error.message, `(${reason}: "https://example.test/archive"`);
+						for (const secret of ["SECRET", "user:", "gzip"]) {
 							assert.notInclude(error.message, secret);
 						}
 						assert.isUndefined(error.cause);

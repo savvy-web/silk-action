@@ -114,60 +114,91 @@ describe("installPackageManager: what the kit is asked for", () => {
 });
 
 describe("installPackageManager: the kit fails", () => {
-	for (const reason of [
-		"downloadFailed",
-		"extractFailed",
-		"integrityMismatch",
-		"integrityUnverifiable",
-		"integrityMissing",
-		"unsupportedPlatform",
-		"layoutUnexpected",
-		"cacheFailed",
-	] as const) {
-		it.live(`${reason}: a SetupError naming the manager, the version and the reason, and nothing the kit holds`, () =>
+	/** What the kit's error holds that its `show` line must not print, and what it must: a signed address and a cause. */
+	const SUBJECT = "https://user:PASSWORD@registry.example.test/pnpm/-/pnpm-12.10.1.tgz?sig=SECRET-SIG#SECRET-FRAGMENT";
+	const detail = {
+		name: "pnpm",
+		version: "12.10.1",
+		subject: SUBJECT,
+		expected: "sha512.EXPECTED-TEXT",
+		actual: "sha512.ACTUAL-TEXT",
+		cause: new Error("CAUSE-TEXT"),
+	} as const;
+	// The integrity reasons always name the artifact the failure is about, so a failure that names none does not exist.
+	const failures: ReadonlyArray<PackageManagerInstallerError> = [
+		...(["downloadFailed", "extractFailed", "unsupportedPlatform", "layoutUnexpected", "cacheFailed"] as const).map(
+			(reason) => new PackageManagerInstallerError({ reason, ...detail }),
+		),
+		...(["integrityMismatch", "integrityUnverifiable", "integrityMissing"] as const).map(
+			(reason) => new PackageManagerInstallerError({ reason, artifact: "package", ...detail }),
+		),
+	];
+
+	for (const failWith of failures) {
+		const { reason } = failWith;
+		it.live(`${reason}: a SetupError naming the manager and the version, ending in the kit's own line`, () =>
 			Effect.gen(function* () {
-				const failWith = new PackageManagerInstallerError({
-					reason,
-					name: "pnpm",
-					version: "12.10.1",
-					subject: "https://registry.example.test/pnpm/-/pnpm-12.10.1.tgz SUBJECT-TEXT",
-					expected: "sha512.EXPECTED-TEXT",
-					actual: "sha512.ACTUAL-TEXT",
-					cause: new Error("CAUSE-TEXT"),
-				});
 				const { exit } = yield* install(managerOf("pnpm", "12.10.1", INTEGRITY), [node], { failWith });
 				const error = setupErrorOf(exit);
-				assert.include(error.message, "pnpm 12.10.1");
-				assert.include(error.message, reason);
-				for (const hidden of ["SUBJECT-TEXT", "registry.example.test", "EXPECTED-TEXT", "ACTUAL-TEXT", "CAUSE-TEXT"]) {
+				assert.include(error.message, "Cannot install pnpm 12.10.1: ");
+				assert.isTrue(error.message.endsWith(` (${PackageManagerInstaller.show(failWith)}).`), error.message);
+				assert.include(error.message, `(${reason}: pnpm@12.10.1`);
+				// The line holds the address without what a signed one carries, and never the cause.
+				assert.include(error.message, '"https://registry.example.test/pnpm/-/pnpm-12.10.1.tgz"');
+				for (const hidden of ["PASSWORD", "user:", "SECRET-SIG", "SECRET-FRAGMENT", "CAUSE-TEXT"]) {
 					assert.notInclude(error.message, hidden);
 				}
+				assert.isUndefined(error.cause);
 			}),
 		);
 	}
 
+	// What `show` is built to keep out of a log line, whatever the subject holds: a line break, a workflow command
+	// and an invisible character are spelled as escapes, so the message is one visible line.
+	it.live("a subject that is a hostile name is one visible line, with no command and no invisible character", () =>
+		Effect.gen(function* () {
+			const failWith = new PackageManagerInstallerError({
+				reason: "cacheFailed",
+				name: "pnpm",
+				version: "12.10.1",
+				subject: "/cache/x\n::error::boom\u202e\u200b",
+			});
+			const { exit } = yield* install(managerOf("pnpm", "12.10.1"), [node], { failWith });
+			const { message } = setupErrorOf(exit);
+			assert.notInclude(message, "\n");
+			assert.notInclude(message, "\u202e");
+			assert.notInclude(message, "\u200b");
+			// One line that starts with the sentence, so a runner reads no command in it.
+			assert.isTrue(message.startsWith("Cannot install pnpm 12.10.1"));
+			assert.include(message, "boom");
+		}),
+	);
+
 	// The shapes the kit raises its integrity failures in (`PackageManagerInstaller.js`): `integrityMismatch`
 	// says a digest disagreed, and `artifact` says which: the wrapper tarball against the pin (`package`), or
 	// pnpm 12's native binary against the registry's record (`native`). `integrityUnverifiable` says a digest
-	// could not be settled or computed. This module chooses the words from `reason` and `artifact` alone.
+	// could not be settled or computed. This module chooses the words from `reason` and `artifact`; the kit's
+	// own line, after them, holds the artifact and the digests.
 	describe("an integrity failure says which integrity it is about", () => {
 		const REGISTRY = `sha512.${"d".repeat(128)}`;
 		const MEASURED = `sha512.${"e".repeat(128)}`;
 		const failure = (
 			reason: "integrityMismatch" | "integrityUnverifiable" | "integrityMissing",
-			fields: { readonly artifact?: "package" | "native"; readonly expected?: string; readonly actual?: string },
+			artifact: "package" | "native",
+			fields: { readonly expected?: string; readonly actual?: string } = {},
 		) =>
 			new PackageManagerInstallerError({
 				reason,
+				artifact,
 				name: "pnpm",
 				version: "12.10.1",
-				subject: "https://registry.example.test/x.tgz SUBJECT-TEXT",
+				subject: "https://registry.example.test/x.tgz?sig=SECRET-SIG",
 				...fields,
 			});
 		const said = (manager: SetupPackageManager, failWith: PackageManagerInstallerError) =>
 			Effect.gen(function* () {
 				const error = setupErrorOf((yield* install(manager, [node], { failWith })).exit);
-				for (const hidden of [INTEGRITY, REGISTRY, MEASURED, "SUBJECT-TEXT", "registry.example.test"]) {
+				for (const hidden of ["SECRET-SIG", "?sig"]) {
 					assert.notInclude(error.message, hidden);
 				}
 				return error.message;
@@ -177,30 +208,25 @@ describe("installPackageManager: the kit fails", () => {
 			Effect.gen(function* () {
 				const message = yield* said(
 					managerOf("pnpm", "12.10.1", INTEGRITY),
-					failure("integrityMismatch", { artifact: "package", expected: INTEGRITY, actual: MEASURED }),
+					failure("integrityMismatch", "package", { expected: INTEGRITY, actual: MEASURED }),
 				);
 				assert.include(message, "does not match the integrity the plan gave");
-				assert.include(message, "(integrityMismatch)");
+				assert.include(
+					message,
+					`(integrityMismatch: pnpm@12.10.1 (package) "https://registry.example.test/x.tgz": expected ${INTEGRITY}, got ${MEASURED})`,
+				);
 			}),
 		);
 
 		it.live("the native binary does not match the registry's record, with or without a plan integrity", () =>
 			Effect.gen(function* () {
-				const native = failure("integrityMismatch", { artifact: "native", expected: REGISTRY, actual: MEASURED });
+				const native = failure("integrityMismatch", "native", { expected: REGISTRY, actual: MEASURED });
 				for (const manager of [managerOf("pnpm", "12.10.1", INTEGRITY), managerOf("pnpm", "12.10.1")]) {
 					const message = yield* said(manager, native);
 					assert.include(message, "the registry published");
 					assert.notInclude(message, "plan gave");
+					assert.include(message, "(integrityMismatch: pnpm@12.10.1 (native)");
 				}
-			}),
-		);
-
-		it.live("a mismatch that names no artifact claims neither of the two", () =>
-			Effect.gen(function* () {
-				const message = yield* said(managerOf("pnpm", "12.10.1", INTEGRITY), failure("integrityMismatch", {}));
-				assert.include(message, "(integrityMismatch)");
-				assert.notInclude(message, "plan gave");
-				assert.notInclude(message, "the registry published");
 			}),
 		);
 
@@ -209,10 +235,11 @@ describe("installPackageManager: the kit fails", () => {
 				for (const artifact of ["package", "native"] as const) {
 					const message = yield* said(
 						managerOf("pnpm", "12.10.1", INTEGRITY),
-						failure("integrityUnverifiable", { artifact }),
+						failure("integrityUnverifiable", artifact),
 					);
 					assert.include(message, "could not be verified");
-					assert.include(message, "(integrityUnverifiable)");
+					assert.include(message, `(integrityUnverifiable: pnpm@12.10.1 (${artifact})`);
+					// The words that say whose integrity does not match are only for a mismatch.
 					assert.notInclude(message, "plan gave");
 					assert.notInclude(message, "the registry published");
 				}
@@ -223,7 +250,7 @@ describe("installPackageManager: the kit fails", () => {
 			Effect.gen(function* () {
 				for (const other of [
 					new PackageManagerInstallerError({ reason: "downloadFailed", name: "pnpm", version: "12.10.1" }),
-					failure("integrityMissing", { artifact: "package" }),
+					failure("integrityMissing", "package"),
 				]) {
 					const message = yield* said(managerOf("pnpm", "12.10.1", INTEGRITY), other);
 					for (const phrase of ["plan gave", "the registry published", "could not be verified"]) {

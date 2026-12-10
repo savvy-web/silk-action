@@ -262,7 +262,8 @@ describe("installBats: the installer fails", () => {
 			stderr: "SECRET-STDERR",
 			cause: new Error("SECRET-CAUSE"),
 		});
-		const SECRETS = ["SECRET", "EXPECTED-DIGEST", "ACTUAL-DIGEST", "503", "example.test", "github.com"];
+		// What the kit's `show` line never holds: the address's userinfo and query, the child's stderr and the cause.
+		const SECRETS = ["SECRET", "user:"];
 
 		it.live(`${reason} for bats-core: names the version, the host and the reason, and nothing else`, () =>
 			Effect.gen(function* () {
@@ -270,7 +271,7 @@ describe("installBats: the installer fails", () => {
 				const error = setupErrorOf(exit);
 				assert.strictEqual(
 					error.message,
-					`Cannot install bats ${VERSION} on linux x64: the installer failed (${reason}).`,
+					`Cannot install bats ${VERSION} on linux x64: the installer failed (${ToolInstaller.show(failure)}).`,
 				);
 				for (const secret of SECRETS) assert.notInclude(error.message, secret);
 				// The libraries are not asked for once bats-core failed.
@@ -287,7 +288,7 @@ describe("installBats: the installer fails", () => {
 				const error = setupErrorOf(exit);
 				assert.strictEqual(
 					error.message,
-					`Cannot install bats-assert 2.2.4 on linux x64: the installer failed (${reason}).`,
+					`Cannot install bats-assert 2.2.4 on linux x64: the installer failed (${ToolInstaller.show(failure)}).`,
 				);
 				for (const secret of SECRETS) assert.notInclude(error.message, secret);
 				// The libraries after it are not asked for.

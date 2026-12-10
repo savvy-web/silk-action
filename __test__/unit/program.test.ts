@@ -267,6 +267,7 @@ const runStaged = (
 /** The kit's failure for a download that does not match the plan's integrity. */
 const failingManager = new PackageManagerInstallerError({
 	reason: "integrityMismatch",
+	artifact: "package",
 	name: "pnpm",
 	version: "12.10.1",
 });

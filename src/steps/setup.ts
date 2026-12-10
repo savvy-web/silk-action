@@ -40,6 +40,7 @@
 
 import type { PackageManagerInstaller, ToolInstaller } from "@effected/github-actions";
 import { ActionEnvironment, ActionState } from "@effected/github-actions";
+import { PackageManagerCache } from "@effected/npm";
 import type { FileSystem, Path } from "effect";
 import { Data, Effect, Option, Result } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
@@ -51,7 +52,7 @@ import { installBats, libraryRoot, namedLibraries } from "../setup/bats.js";
 import type { InstalledBiome } from "../setup/biome.js";
 import { chooseBiome, installBiomeAt } from "../setup/biome.js";
 import type { CacheOutcome } from "../setup/dependency-cache.js";
-import { DependencyCache, DependencyCacheState, storeDirectory, storeEnvironment } from "../setup/dependency-cache.js";
+import { DependencyCache, DependencyCacheState, storeDirectory } from "../setup/dependency-cache.js";
 import { SetupError } from "../setup/error.js";
 import type { Host } from "../setup/host.js";
 import { hostOf } from "../setup/host.js";
@@ -392,7 +393,10 @@ export const runSetup = (
 				}
 				return {
 					finished: { install: wantedInstall, cache: restored?.outcome ?? "off" },
-					environment: restored?.store === undefined ? {} : storeEnvironment(manager.installed.name, restored.store),
+					environment:
+						restored?.store === undefined
+							? {}
+							: PackageManagerCache.environment(manager.installed.name, restored.store),
 				};
 			});
 		const afterInstall = setup.install === undefined ? undefined : yield* runInstall(setup.install);

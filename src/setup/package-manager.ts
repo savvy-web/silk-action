@@ -43,12 +43,16 @@
  * what a cache hands over.
  *
  * **What a failure says.** Every message is fixed text plus the plan's name
- * and version and the kit's `reason` literal. It never carries the kit's
- * `subject` (a URL or a path), `expected`, `actual` or `cause`, or a child's
- * output. An integrity failure says which integrity it is about, chosen from
- * the kit's `reason` and `artifact` without printing any field: the plan's own
- * did not match (the one a bot author acts on), the registry's record for the
- * native binary did not match, or the download could not be verified.
+ * and version and the kit's own `PackageManagerInstaller.show` line for the
+ * error: the reason and the pin, the artifact an integrity failure names, the
+ * subject quoted (a URL without its userinfo, query and fragment) and the
+ * expected and actual digests where it has them. It never carries the `cause`
+ * or a child's output: `show` leaves the first out and no child runs. An
+ * integrity failure also says in words which integrity it is about, chosen
+ * from the kit's `reason` and `artifact` (`show` names the artifact but does
+ * not say whose integrity it is): the plan's own did not match (the one a bot
+ * author acts on), the registry's record for the native binary did not match,
+ * or the download could not be verified.
  *
  * Imports nothing from `bot/`, `steps/` or `program.ts`.
  *
@@ -99,24 +103,22 @@ const pinOf = (manager: SetupPackageManager): Result.Result<PackageManagerPin, S
 	);
 
 /**
- * What a failed install says went wrong, chosen from the kit's `reason` and `artifact` and printing neither
- * field's text.
+ * What a failed install says went wrong in words, chosen from the kit's `reason` and `artifact`.
  *
  * @remarks
  * The kit raises `integrityMismatch` when a digest disagreed, and `artifact` says which: `package` is the
  * download against the pin (the plan's own integrity, the one a bot author acts on), `native` is pnpm 12's
  * native binary against the registry's record, which the plan did not give. `integrityUnverifiable` is a digest
  * that could not be settled or computed. Every other reason is the installer failing, as the reason says. The
- * switch has no default, so a reason added upstream fails to compile here.
+ * switch has no default, so a reason added upstream fails to compile here. The reasons are a union of two error
+ * classes, and the integrity ones always carry an `artifact`, so an `integrityMismatch` names one of the two.
  */
 const wording = (error: PackageManagerInstallerError): string => {
 	switch (error.reason) {
 		case "integrityMismatch":
 			return error.artifact === "package"
 				? "the downloaded package does not match the integrity the plan gave"
-				: error.artifact === "native"
-					? "a downloaded package does not match the integrity the registry published for it, which the plan did not give"
-					: "a downloaded package does not match an integrity";
+				: "a downloaded package does not match the integrity the registry published for it, which the plan did not give";
 		case "integrityUnverifiable":
 			return "the download could not be verified";
 		case "downloadFailed":
@@ -127,13 +129,13 @@ const wording = (error: PackageManagerInstallerError): string => {
 		case "cacheFailed":
 			return "the installer failed";
 		default:
-			return error.reason satisfies never;
+			return error satisfies never;
 	}
 };
 
-/** Why the kit could not install the manager: what went wrong, and its `reason`. */
+/** Why the kit could not install the manager: what went wrong, and the kit's own `show` line for the error. */
 const refused = (manager: SetupPackageManager, error: PackageManagerInstallerError): SetupError =>
-	failed(`Cannot install ${named(manager)}: ${wording(error)} (${error.reason}).`);
+	failed(`Cannot install ${named(manager)}: ${wording(error)} (${PackageManagerInstaller.show(error)}).`);
 
 /** The version a manager's `--version` states: one line, an exact version and nothing else. */
 const reportedVersion = (text: string): Option.Option<string> => {

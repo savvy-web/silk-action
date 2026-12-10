@@ -1146,7 +1146,7 @@ describe("runSetup", () => {
 					assert.strictEqual(error.cause.component, "tools");
 					assert.strictEqual(
 						error.message,
-						"Cannot install bats 1.14.0 on linux x64: the installer failed (downloadFailed).",
+						'Cannot install bats 1.14.0 on linux x64: the installer failed (downloadFailed: "https://example.test/tool").',
 					);
 					assert.deepStrictEqual(error.report, {
 						runtimes: [{ name: "node", version: "22.11.0" }],
@@ -1167,7 +1167,7 @@ describe("runSetup", () => {
 					const error = stepErrorOf(exit);
 					assert.strictEqual(
 						error.message,
-						"Cannot install bats-assert 2.2.4 on linux x64: the installer failed (downloadFailed).",
+						'Cannot install bats-assert 2.2.4 on linux x64: the installer failed (downloadFailed: "https://example.test/tool").',
 					);
 					assert.deepStrictEqual(toolNames(calls), ["node", "bats", "bats-support", "bats-assert"]);
 					assert.deepStrictEqual(error.report.tools, { biome: { version: "2.3.14", source: "plan" } });
@@ -1254,7 +1254,7 @@ describe("runSetup", () => {
 				assert.strictEqual(error.cause.component, "tools");
 				assert.strictEqual(
 					error.message,
-					"Cannot install biome 2.3.14 on linux x64: the installer failed (downloadFailed).",
+					'Cannot install biome 2.3.14 on linux x64: the installer failed (downloadFailed: "https://example.test/tool").',
 				);
 				assert.deepStrictEqual(error.report, {
 					runtimes: [{ name: "node", version: "22.11.0" }],

@@ -2,8 +2,8 @@
  * Installing the plan's dependencies: the package manager's own install command, run in the workspace.
  *
  * @remarks
- * **The command** is a fixed table, never built from the plan's text. The plan chooses a `mode` and
- * `ignoreScripts`; the action owns the words ({@link installCommand}). It runs as an argument vector, not
+ * **The command** is the kit's fixed table (`PackageManagerPin.installArguments`), never built from the plan's text.
+ * The plan chooses a `mode` and `ignoreScripts`; the kit owns the words ({@link installCommand}). It runs as an argument vector, not
  * through a shell, and its first word is resolved to the installed manager's own binary by absolute path
  * (`<binDir>/<name>` for `npm` and `pnpm`, the installed runtime's directory for `bun`), so a `pnpm` the
  * checked-out repository or the runner puts on `PATH` is never the one that runs.
@@ -11,10 +11,12 @@
  * **The installed pnpm stays in charge.** The path does not stop pnpm 12 handing the command to another
  * version: it reads the project's `packageManager` or `devEngines.packageManager` and, when they name a
  * different version, may download that pnpm and run it. So a pnpm install also gets
- * `pnpm_config_pm_on_fail=error` and its uppercase spelling ({@link PNPM_STAYS_IN_CHARGE}): a mismatch fails the install with
- * `ERR_PNPM_BAD_PM_VERSION` and nothing is downloaded, and a repository whose pin agrees with the plan, or has
- * none, installs as before. `npm` and `bun` do not switch versions (`npm` only checks `devEngines` and warns
- * or fails). This covers the install only: a plan's own commands run `pnpm` in the repository's context.
+ * `pnpm_config_pm_on_fail=error` and its uppercase spelling (the kit's `PackageManagerPin.keepInstalledEnvironment`,
+ * which is empty for `npm` and `bun`): a mismatch fails the install with `ERR_PNPM_BAD_PM_VERSION` and nothing is
+ * downloaded, and a repository whose pin agrees with the plan, or has none, installs as before. `npm` and `bun` do
+ * not switch versions (`npm` only checks `devEngines` and warns or fails). The kit probed both spellings against
+ * pnpm 12 and the action's own real-runner steps (`act-test.yml`) prove the mismatch end to end. This covers the
+ * install only: a plan's own commands run `pnpm` in the repository's context.
  *
  * **No lockfile check of its own.** In `frozen` mode the manager refuses a missing or stale lockfile, and its
  * exit code is the failure.
@@ -38,13 +40,13 @@
  * @module setup/install
  */
 
+import { PackageManagerCache, PackageManagerPin } from "@effected/npm";
 import type { Duration, FileSystem } from "effect";
 import { Effect, Option, Path, Result } from "effect";
 import { ChildProcessSpawner } from "effect/process";
 import type { PackageManagerName, SetupInstall } from "../contract/setup.js";
 import { buildChildEnv } from "../operations/child-env.js";
 import { createRunnerFiles, inheritedCommand } from "../operations/spawn.js";
-import { storeEnvironment } from "./dependency-cache.js";
 import { SetupError } from "./error.js";
 import type { InstalledPackageManager } from "./package-manager.js";
 import type { InstalledRuntime } from "./runtimes.js";
@@ -56,26 +58,6 @@ const INSTALL_ENVIRONMENT = {
 	HUSKY: "0",
 } as const;
 
-/**
- * What keeps the installed pnpm in charge of the install: `pmOnFail` is `error`, in both spellings pnpm reads.
- *
- * @remarks
- * pnpm 12 reads the project's `packageManager` field and `devEngines.packageManager` and, when they name
- * another version, may download that version and hand the command to it (it does for a `packageManager` field
- * and for `devEngines` with `onFail: "download"`). That pnpm is not the one the plan named and the action
- * installed and checked, yet the result would still say it was. With `pmOnFail` set to `error` pnpm refuses
- * instead (`ERR_PNPM_BAD_PM_VERSION`, exit 1, nothing downloaded), whichever of those forms the project uses. A pin
- * that agrees with the plan, or a project with none, installs as before.
- *
- * Probed against pnpm 12.10.1: it reads `pnpm_config_pm_on_fail` and `PNPM_CONFIG_PM_ON_FAIL`, and the
- * uppercase one wins when both are set, so a workflow's own `env:` could undo the lowercase one alone. Both are
- * set here and overrule whatever the action's environment held. No other spelling is read (`npm_config_`,
- * `NPM_CONFIG_`, mixed case), and neither a project `.npmrc` nor `pnpm-workspace.yaml` overrides the variable.
- * `ignore` and `warn` would carry on as the plan's pnpm and say nothing or little. `npm` and `bun` do not hand
- * a command to another version, so only pnpm gets it.
- */
-const PNPM_STAYS_IN_CHARGE = { pnpm_config_pm_on_fail: "error", PNPM_CONFIG_PM_ON_FAIL: "error" } as const;
-
 /** The install's runner files go here under the temp directory, a name no operation id (`^[a-z0-9]`) can have. */
 const RUNNER_FILES_DIRECTORY = "_install";
 
@@ -86,28 +68,21 @@ const failed = (message: string): SetupError => new SetupError({ component: "ins
  * The install command for a package manager, as an argument vector with the manager's name first.
  *
  * @remarks
+ * The arguments are the kit's table, `PackageManagerPin.installArguments`, and the action adds the name in front:
+ *
  * | Manager | `frozen` | `update` |
  * | --- | --- | --- |
  * | `npm` | `npm ci` | `npm install` |
  * | `pnpm` | `pnpm install --frozen-lockfile` | `pnpm install --no-frozen-lockfile` |
  * | `bun` | `bun install --frozen-lockfile` | `bun install` |
  *
- * `--ignore-scripts` is appended when the plan says `ignoreScripts`.
+ * `--ignore-scripts` is appended when the plan says `ignoreScripts`. The words are the logged line and the failure
+ * message's, so the tests pin all twelve cells.
  */
-export const installCommand = (manager: PackageManagerName, install: SetupInstall): ReadonlyArray<string> => {
-	const frozen = install.mode === "frozen";
-	const base: ReadonlyArray<string> = (() => {
-		switch (manager) {
-			case "npm":
-				return frozen ? ["npm", "ci"] : ["npm", "install"];
-			case "pnpm":
-				return ["pnpm", "install", frozen ? "--frozen-lockfile" : "--no-frozen-lockfile"];
-			case "bun":
-				return frozen ? ["bun", "install", "--frozen-lockfile"] : ["bun", "install"];
-		}
-	})();
-	return install.ignoreScripts ? [...base, "--ignore-scripts"] : base;
-};
+export const installCommand = (manager: PackageManagerName, install: SetupInstall): ReadonlyArray<string> => [
+	manager,
+	...PackageManagerPin.installArguments(manager, { mode: install.mode, ignoreScripts: install.ignoreScripts }),
+];
 
 /**
  * The absolute path of the manager's own binary: its directory's for `npm` and `pnpm`, the installed `bun`
@@ -144,7 +119,7 @@ type Ended =
  * action's whole environment (`ActionEnvironment`'s `all`), read once by the caller; `platform` is the Node-style
  * name of the runner's (`linux`, `darwin`); `pathPrepends` are the setup phase's directories, first wins.
  * `workspace` is where it runs and `tempDirectory` is where its throwaway runner files go. `store` is the directory the
- * manager is told to keep its store in, in every spelling it reads (`storeEnvironment`), so the path the dependency
+ * manager is told to keep its store in, in every spelling it reads (`PackageManagerCache.environment`), so the path the dependency
  * cache saves is the path the install writes; a plan with no cache passes none and the manager keeps its own. `killGrace` is the
  * time a stopped install has to exit on `SIGTERM` before it is killed (a test passes a short one).
  *
@@ -180,8 +155,8 @@ export const installDependencies = (params: {
 					files,
 					extra: {
 						...INSTALL_ENVIRONMENT,
-						...(params.manager.name === "pnpm" ? PNPM_STAYS_IN_CHARGE : {}),
-						...(params.store === undefined ? {} : storeEnvironment(params.manager.name, params.store)),
+						...PackageManagerPin.keepInstalledEnvironment(params.manager.name),
+						...(params.store === undefined ? {} : PackageManagerCache.environment(params.manager.name, params.store)),
 					},
 					pathPrepends: params.pathPrepends,
 				});
