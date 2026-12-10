@@ -810,13 +810,18 @@ jobs:
   # RUNNER_TEMP, and the bundle runs directly with `GITHUB_WORKSPACE` set on the command line (a step-level
   # `env:` cannot override it), as the install steps above do. The fixture's biome.jsonc holds a comment
   # with ANOTHER schemas/<version>/schema.json before the real `$schema`: detection must read the real one.
-  # The expected version is read from the fixture once, so no second literal can drift from it. Every
-  # assert prints what it expected and what it got. The committed schema is checked on Linux only, where
+  # The expected version is read from the fixture once, and the version a plan names is `NAMED_VERSION`, written
+  # once, so no second literal can drift from either. Every assert prints what it expected and what it got.
+  # Each plan also checks WHICH `biome` ran: the one under the tool cache, so a `biome` the runner image gained
+  # later could not satisfy the version check alone. The committed schema is checked on Linux only, where
   # `pipx` is certain.
   tools-biome:
     name: tools-biome (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
+    env:
+      # The version the "names the version" plan asks for. It must differ from the fixture's.
+      NAMED_VERSION: 2.0.0
     strategy:
       fail-fast: false
       matrix:
@@ -837,7 +842,7 @@ jobs:
           echo "the version read from it: $version"
           echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::expected an exact version, got '$version'"; exit 1; }
           # The cases below need a version the plan can name that is not the fixture's, and the trap comment.
-          test "$version" != "2.0.0" || { echo "::error::the fixture must not declare 2.0.0"; exit 1; }
+          test "$version" != "$NAMED_VERSION" || { echo "::error::the fixture must not declare $NAMED_VERSION"; exit 1; }
           count="$(grep -c 'schemas/.*/schema\.json' "$file")"
           test "$count" = "2" || { echo "::error::expected the comment and the \$schema to hold a schema address each, found $count"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -863,6 +868,12 @@ jobs:
                 "id": "version",
                 "name": "Biome prints the fixture version",
                 "command": ("actual=\"$(biome --version)\"; echo \"expected: Version: " + $version + "\"; echo \"actual:   $actual\"; test \"$actual\" = \"Version: " + $version + "\"")
+              },
+              {
+                "kind": "run",
+                "id": "which",
+                "name": "The biome that ran is the one in the tool cache",
+                "command": "actual=\"$(command -v biome)\"; echo \"expected under: $RUNNER_TOOL_CACHE/biome/\"; echo \"actual:   $actual\"; case \"$actual\" in \"$RUNNER_TOOL_CACHE\"/biome/*) ;; *) exit 1 ;; esac"
               },
               {
                 "kind": "run",
@@ -902,25 +913,30 @@ jobs:
       # says it was the plan's.
       - name: Run a plan that names the Biome version
         id: named
-        env:
-          INPUT_PLAN: |
-            {
-              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
-              "id": "local-test-tools-biome-version",
-              "setup": { "tools": { "biome": { "version": "2.0.0" } } },
-              "operations": [
-                {
-                  "kind": "run",
-                  "id": "version",
-                  "name": "Biome prints the named version",
-                  "command": "actual=\"$(biome --version)\"; echo \"expected: Version: 2.0.0\"; echo \"actual:   $actual\"; test \"$actual\" = \"Version: 2.0.0\""
-                }
-              ]
-            }
         run: |
           fixture="$RUNNER_TEMP/tools-biome-version"
           rm -rf "$fixture"
           cp -R .github/fixtures/tools-biome "$fixture"
+          INPUT_PLAN="$(jq -n --arg version "$NAMED_VERSION" '{
+            "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+            "id": "local-test-tools-biome-version",
+            "setup": { "tools": { "biome": { "version": $version } } },
+            "operations": [
+              {
+                "kind": "run",
+                "id": "version",
+                "name": "Biome prints the named version",
+                "command": ("actual=\"$(biome --version)\"; echo \"expected: Version: " + $version + "\"; echo \"actual:   $actual\"; test \"$actual\" = \"Version: " + $version + "\"")
+              },
+              {
+                "kind": "run",
+                "id": "which",
+                "name": "The biome that ran is the one in the tool cache",
+                "command": "actual=\"$(command -v biome)\"; echo \"expected under: $RUNNER_TOOL_CACHE/biome/\"; echo \"actual:   $actual\"; case \"$actual\" in \"$RUNNER_TOOL_CACHE\"/biome/*) ;; *) exit 1 ;; esac"
+              }
+            ]
+          }')"
+          export INPUT_PLAN
           GITHUB_WORKSPACE="$fixture" node .github/actions/local/dist/main.js
 
       # `{ "source": "config" }` over a workspace with no configuration: setup fails with the action's own
@@ -976,13 +992,13 @@ jobs:
 
           assert "config: conclusion" "success" "$CONFIG_CONCLUSION"
           assert "config: phases" "plan:success,setup:success,operations:success" "$(phases "$CONFIG")"
-          assert "config: operations" "version:success,ci:success" "$(operations "$CONFIG")"
+          assert "config: operations" "version:success,which:success,ci:success" "$(operations "$CONFIG")"
           assert "config: tools" "{\"biome\":{\"version\":\"$FIXTURE_VERSION\",\"source\":\"config\"}}" "$(tools "$CONFIG")"
 
           assert "named: conclusion" "success" "$NAMED_CONCLUSION"
           assert "named: phases" "plan:success,setup:success,operations:success" "$(phases "$NAMED")"
-          assert "named: operations" "version:success" "$(operations "$NAMED")"
-          assert "named: tools" '{"biome":{"version":"2.0.0","source":"plan"}}' "$(tools "$NAMED")"
+          assert "named: operations" "version:success,which:success" "$(operations "$NAMED")"
+          assert "named: tools" "{\"biome\":{\"version\":\"$NAMED_VERSION\",\"source\":\"plan\"}}" "$(tools "$NAMED")"
 
           assert "empty: conclusion" "failure" "$EMPTY_CONCLUSION"
           assert "empty: phases" "plan:success,setup:failure" "$(phases "$EMPTY")"
@@ -1398,6 +1414,14 @@ jobs:
   # does) and the plan's first operation fails unless its own checkout repaired it. That operation runs after the
   # install, so it also fails if a frozen install changed a tracked file, which it should not.
   #
+  # The plan also sets up Biome at the version this repository's own configuration declares
+  # (`tools: { biome: { source: "config" } }`), so a checkout, the install and the detection are proved together on a
+  # real repository: the plan's checkout puts the commit's `biome.json` in place, and the version the action detects
+  # from it must be the one the file names. The expected version is read from that file once, with `jq`, which refuses
+  # a file with a comment in it: a comment could otherwise hold a second `schemas/<version>/schema.json` and fool a
+  # text match, so a change to the file's shape fails the step by name and never reads the wrong text. The tools are
+  # set up after the install, so the install does not see Biome.
+  #
   # Its cache namespace is `r<run id>a<attempt>`, apart from the chain's `t<run id>a<attempt>`, so `cache-verify`
   # (which lists the `t` namespace) never counts its entry, and `cache-cleanup` deletes it after `post` has saved it.
   # It is a miss every time: a fresh namespace for every run and attempt. What `post` decides is `cache-verify`'s to
@@ -1426,7 +1450,12 @@ jobs:
       - name: Build the plan from package.json
         id: build
         run: |
-          plan="$(jq -c -e --arg sha "$GITHUB_SHA" --arg ref "$GITHUB_REF" --arg namespace "$NAMESPACE" '
+          # The version Biome's own configuration declares, read from the committed file with `jq`: a comment in it
+          # fails `jq` here, by name, instead of being read. The capture must be one exact version.
+          biome="$(jq -r -e '."$schema" | capture("/schemas/(?<version>[^/]+)/schema\\.json$").version' biome.json)" \
+            || { echo "::error::biome.json no longer has a \$schema of the form .../schemas/<version>/schema.json that jq can read"; exit 1; }
+          echo "$biome" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::expected an exact Biome version in biome.json, got '$biome'"; exit 1; }
+          plan="$(jq -c -e --arg sha "$GITHUB_SHA" --arg ref "$GITHUB_REF" --arg namespace "$NAMESPACE" --arg biome "$biome" '
             (.devEngines.runtime[0].version // "") as $node
             | (.devEngines.packageManager.version // "") as $pnpm
             | if .devEngines.runtime[0].name != "node" or ($node | type) != "string" or $node == ""
@@ -1440,7 +1469,8 @@ jobs:
                 setup: {
                   runtimes: [{ name: "node", version: $node }],
                   packageManager: { name: "pnpm", version: $pnpm },
-                  install: { mode: "frozen", ignoreScripts: true }
+                  install: { mode: "frozen", ignoreScripts: true },
+                  tools: { biome: { source: "config" } }
                 },
                 cache: { write: $namespace, read: [$namespace] },
                 operations: [
@@ -1453,16 +1483,21 @@ jobs:
                   { kind: "run", id: "vitest", name: "The install left vitest in node_modules",
                     command: "test -x node_modules/.bin/vitest" },
                   { kind: "run", id: "commit", name: "HEAD is the planned commit",
-                    command: "test \"$(git rev-parse HEAD)\" = \"\($sha)\"" }
+                    command: "test \"$(git rev-parse HEAD)\" = \"\($sha)\"" },
+                  { kind: "run", id: "biome", name: "Biome is the version the repository declares",
+                    command: "actual=\"$(biome --version)\"; echo \"expected: Version: \($biome)\"; echo \"actual:   $actual\"; test \"$actual\" = \"Version: \($biome)\"" },
+                  { kind: "run", id: "biome-path", name: "The biome that ran is the one in the tool cache",
+                    command: "actual=\"$(command -v biome)\"; echo \"expected under: $RUNNER_TOOL_CACHE/biome/\"; echo \"actual:   $actual\"; case \"$actual\" in \"$RUNNER_TOOL_CACHE\"/biome/*) ;; *) exit 1 ;; esac" }
                 ]
               }' package.json)"
           node="$(jq -r '.devEngines.runtime[0].version' package.json)"
           pnpm="$(jq -r '.devEngines.packageManager.version' package.json)"
-          echo "node $node, pnpm $pnpm, namespace $NAMESPACE"
+          echo "node $node, pnpm $pnpm, biome $biome, namespace $NAMESPACE"
           {
             echo "plan=$plan"
             echo "node=$node"
             echo "pnpm=$pnpm"
+            echo "biome=$biome"
           } >>"$GITHUB_OUTPUT"
 
       - name: Run a plan that installs this repository
@@ -1477,6 +1512,7 @@ jobs:
           RESULT: ${{ steps.plan.outputs.result }}
           NODE: ${{ steps.build.outputs.node }}
           PNPM: ${{ steps.build.outputs.pnpm }}
+          BIOME: ${{ steps.build.outputs.biome }}
         run: |
           check() {
             test "$2" = "$3" || { echo "::error::$1: expected $2, got $3"; exit 1; }
@@ -1489,7 +1525,8 @@ jobs:
           check "package manager" "pnpm $PNPM" "$(echo "$RESULT" | jq -r '.setup.packageManager | .name + " " + .version')"
           check "verified" "false" "$(echo "$RESULT" | jq -c '.setup.packageManager.verified')"
           check "install" '{"cache":"miss","ignoreScripts":true,"mode":"frozen"}' "$(echo "$RESULT" | jq -cS '.setup.install')"
-          check "operations" "workspace:success node:success pnpm:success vitest:success commit:success" \
+          check "tools" "{\"biome\":{\"source\":\"config\",\"version\":\"$BIOME\"}}" "$(echo "$RESULT" | jq -cS '.setup.tools')"
+          check "operations" "workspace:success node:success pnpm:success vitest:success commit:success biome:success biome-path:success" \
             "$(echo "$RESULT" | jq -r '.operations | map(.id + ":" + .conclusion) | join(" ")')"
 
       - name: Validate the result payload against the committed schema
