@@ -922,7 +922,7 @@ describe("dist/ runs a plan's commands", () => {
 				// Present in the runner's environment (below), absent in the command's.
 				{ id: "guarded", command: CREDENTIAL_GUARD },
 				// The controls: the same guard fails when a withheld variable IS present
-				// (the plan's own env is the one way to put it there), and the same `env`
+				// (an operation's own env is the one way to put it there), and the same `env`
 				// does see what a command is meant to.
 				{ id: "guard-control", command: CREDENTIAL_GUARD, env: { INPUT_PROBE: "x" } },
 				{ id: "control", command: "env | grep -q -E '^(RUNNER_OS=|GITHUB_WORKSPACE=)'" },

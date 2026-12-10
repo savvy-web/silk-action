@@ -82,7 +82,7 @@ The only operation kind in version 1 is `run`:
 | `name` | yes | A non-empty display name, shown in the log and the job summary. |
 | `command` | yes | A non-empty string, run as `bash --noprofile --norc -eo pipefail -c <command>`. |
 | `cwd` | no | Relative to the workspace. An absolute path, a `..` segment or a line break is refused. |
-| `env` | no | A string map added to the command's environment. It wins over everything else in it. A name here replaces a variable setup added under the same name in any case, so an operation that names the store variable in one spelling replaces both of setup's. |
+| `env` | no | A string map added to the command's environment. Its entries are applied last, so each replaces a variable of the same name, including the runner's own files. A name here also removes a variable setup added that equals it in any case, so an operation that names the store variable in one spelling replaces both of setup's. A differently-cased name from the runner's own environment stays beside it. |
 | `timeoutSeconds` | no | An integer of 1 or more. On expiry the process group is stopped and the operation concludes `timed_out`. |
 
 A command runs much as a `run:` step with `shell: bash` does, with these differences:

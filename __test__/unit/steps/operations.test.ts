@@ -123,7 +123,7 @@ describe("runOperations environment from setup", () => {
 	const reading = (env?: Readonly<Record<string, string>>) =>
 		plan([{ ...op("a", 'printf "%s|%s" "$NAME" "$OTHER" > "$PWD/seen"'), ...(env === undefined ? {} : { env }) }]);
 
-	it.live("a command sees what setup added, and a plan's own env wins over it", () =>
+	it.live("a command sees what setup added, and an operation's own env wins over it", () =>
 		Effect.scoped(
 			Effect.gen(function* () {
 				const fs = yield* FileSystem.FileSystem;

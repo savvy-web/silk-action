@@ -77,14 +77,16 @@ export const mergeCommandEnvironment = (
  * {@link ChildEnv.actionPrivate}'s variables, then the kit's `set` overlay
  * applied after the removal and in order: `PATH` with `pathPrepends` in front
  * of it (the setup phase's directories, first wins; none leaves `PATH` as it
- * was, absent included), the four runner files, then `extra` (the plan's
- * `env`) on top. An operation that sets `PATH` therefore replaces the
- * prepended one. The plan wins over everything, the runner files
- * included: the plan is the bot's statement of what to run, and an entry in
- * `set` may re-grant a withheld name, so the plan can too. On `win32` the
- * overlay matches a name in any casing and writes it under the spelling `base`
- * already holds, so a plan's `PATH` replaces `Path` rather than sitting beside
- * it. Pass the answer to the spawn as a pair; `extendEnv: false` keeps the
+ * was, absent included), the four runner files, then `extra` (what setup
+ * added with the operation's own `env` laid over it, see
+ * {@link mergeCommandEnvironment}) on top. An operation that sets `PATH`
+ * therefore replaces the prepended one. An operation's entries win over
+ * everything else, the runner files included: the plan is the bot's statement
+ * of what to run, and an entry in `set` may re-grant a withheld name, so an
+ * operation's `env` can too. On `win32` the overlay matches a name in any
+ * casing and writes it under the spelling `base` already holds, so an
+ * operation's `PATH` replaces `Path` rather than sitting beside it; elsewhere
+ * a differently-cased name `base` holds stays. Pass the answer to the spawn as a pair; `extendEnv: false` keeps the
  * parent's own block out.
  */
 export const buildChildEnv = (params: {
