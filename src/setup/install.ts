@@ -23,30 +23,30 @@
  *
  * **What the child is.** The repository's own code: lifecycle scripts run unless the plan says
  * `ignoreScripts`, so the install is trusted exactly as a plan's command is. It gets the environment a
- * command gets (`buildChildEnv`: the action's inputs, state and credentials withheld, throwaway runner command
+ * command gets (`childOptions`: the action's inputs, state and credentials withheld, throwaway runner command
  * files, the setup phase's directories in front of `PATH`) plus `NPM_CONFIG_UPDATE_NOTIFIER=false`,
  * `NPM_CONFIG_FUND=false` and `HUSKY=0` (and, for pnpm, the setting above). Its output goes to the log unchanged and the action reads none of it.
  * It has no deadline of its own (the plan has no field for one); a cancelled run closes the scope that holds it,
- * which sends its process group `SIGTERM` and `SIGKILL` after five seconds (`KILL_GRACE` in `operations/spawn.ts`), so a manager that ignores
- * `SIGTERM` cannot outlive the action. Its throwaway runner files are under `<temp>/silk/_install/`, a name no
- * operation id can have.
+ * which sends its process group `SIGTERM` and `SIGKILL` after five seconds (`ChildSpawn.defaultKillGrace`), so a manager that ignores
+ * `SIGTERM` cannot outlive the action. Its throwaway runner files are in a directory of their own under `<temp>/silk/_install/`, a name no
+ * operation id can have, removed when the install ends.
  *
  * **What a failure says.** Fixed text, the command line from the table and the exit code or signal, or that it could not be run. Never
  * the child's output, and no path.
  *
- * Imports from `src/setup/`, `src/contract/`, `operations/child-env.ts` and `operations/spawn.ts` only (a structure
- * test enforces the allowlist), so these four move together.
+ * Imports from `src/setup/`, `src/contract/` and `operations/child-env.ts` only (a structure
+ * test enforces the allowlist), so these move together.
  *
  * @module setup/install
  */
 
+import { ChildSpawn } from "@effected/github-actions";
 import { PackageManagerCache, PackageManagerPin } from "@effected/npm";
 import type { Duration, FileSystem } from "effect";
 import { Effect, Option, Path, Result } from "effect";
-import { ChildProcessSpawner } from "effect/process";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import type { PackageManagerName, SetupInstall } from "../contract/setup.js";
-import { buildChildEnv } from "../operations/child-env.js";
-import { createRunnerFiles, inheritedCommand } from "../operations/spawn.js";
+import { childOptions } from "../operations/child-env.js";
 import { SetupError } from "./error.js";
 import type { InstalledPackageManager } from "./package-manager.js";
 import type { InstalledRuntime } from "./runtimes.js";
@@ -148,24 +148,29 @@ export const installDependencies = (params: {
 			Effect.gen(function* () {
 				const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 				const path = yield* Path.Path;
-				const files = yield* createRunnerFiles(path.join(params.tempDirectory, "silk", RUNNER_FILES_DIRECTORY));
-				const environment = buildChildEnv({
-					base: params.environment,
-					platform: params.platform,
-					files,
-					extra: {
-						...INSTALL_ENVIRONMENT,
-						...PackageManagerPin.keepInstalledEnvironment(params.manager.name),
-						...(params.store === undefined ? {} : PackageManagerCache.environment(params.manager.name, params.store)),
-					},
-					pathPrepends: params.pathPrepends,
-				});
+				const files = yield* ChildSpawn.isolateRunnerFiles(
+					path.join(params.tempDirectory, "silk", RUNNER_FILES_DIRECTORY),
+				);
 				const handle = yield* spawner.spawn(
-					inheritedCommand(executable, argv.slice(1), {
-						environment,
-						cwd: params.workspace,
-						...(params.killGrace === undefined ? {} : { killGrace: params.killGrace }),
-					}),
+					ChildProcess.make(
+						executable,
+						argv.slice(1),
+						childOptions({
+							base: params.environment,
+							platform: params.platform,
+							files,
+							extra: {
+								...INSTALL_ENVIRONMENT,
+								...PackageManagerPin.keepInstalledEnvironment(params.manager.name),
+								...(params.store === undefined
+									? {}
+									: PackageManagerCache.environment(params.manager.name, params.store)),
+							},
+							pathPrepends: params.pathPrepends,
+							cwd: params.workspace,
+							...(params.killGrace === undefined ? {} : { killGrace: params.killGrace }),
+						}),
+					),
 				);
 				const status = yield* handle.exitStatus;
 				return status._tag === "Signaled"

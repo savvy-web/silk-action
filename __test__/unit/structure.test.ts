@@ -300,8 +300,8 @@ describe("contract purity", () => {
  * @remarks
  * Setup is meant to move to a shared package, and what it imports from the action goes with it. So the rule is
  * an allowlist over the RESOLVED path, not the spelling: the specifier is resolved against `src/setup/` and the
- * result must be inside `src/setup/` or `src/contract/`, or be exactly `operations/child-env` or
- * `operations/spawn` (the two modules setup shares with the operations). `./../bot/reporter.js` and
+ * result must be inside `src/setup/` or `src/contract/`, or be exactly `operations/child-env` (the one module
+ * setup shares with the operations). `./../bot/reporter.js` and
  * `../contract/../steps/setup.js` resolve to `src/bot/` and `src/steps/` and are refused. A specifier that is
  * not relative is a package, which the dependency-honesty test covers.
  */
@@ -309,7 +309,7 @@ const leavesSetup = (specifier: string): boolean => {
 	if (!specifier.startsWith(".")) return false;
 	const resolved = posix.normalize(posix.join("src/setup", specifier)).replace(/\.(?:js|ts)$/u, "");
 	const inside = resolved.startsWith("src/setup/") || resolved.startsWith("src/contract/");
-	return !(inside || resolved === "src/operations/child-env" || resolved === "src/operations/spawn");
+	return !(inside || resolved === "src/operations/child-env");
 };
 
 describe("setup confinement", () => {
@@ -322,6 +322,8 @@ describe("setup confinement", () => {
 			"../format.js",
 			"../operations/run.js",
 			"../operations/child-env-extra.js",
+			// The module that held the spawn options before the kit's `ChildSpawn` did: gone, so no longer shared.
+			"../operations/spawn.js",
 			"./../bot/reporter.js",
 			"../contract/../steps/setup.js",
 			"./../../src/steps/setup.js",
@@ -338,13 +340,12 @@ describe("setup confinement", () => {
 			"@effected/github-actions",
 			"../contract/setup.js",
 			"../operations/child-env.js",
-			"../operations/spawn.js",
 		]) {
 			assert.isFalse(leavesSetup(fine), fine);
 		}
 	});
 
-	it("src/setup imports only src/setup, src/contract and the two shared operations modules", () => {
+	it("src/setup imports only src/setup, src/contract and the one shared operations module", () => {
 		const sources = walk(join(repoRoot, "src", "setup"), (name) => name.endsWith(".ts"));
 		assert.isAbove(sources.length, 0, "found no setup sources to check");
 		const offenders: Array<string> = [];
@@ -356,13 +357,9 @@ describe("setup confinement", () => {
 		assert.deepStrictEqual(offenders, []);
 	});
 
-	it("the two shared operations modules import only packages and each other, so they move with setup", () => {
-		for (const name of ["child-env.ts", "spawn.ts"]) {
-			const file = join(repoRoot, "src", "operations", name);
-			const relative = specifiersOf(readFileSync(file, "utf8")).filter((specifier) => specifier.startsWith("."));
-			for (const specifier of relative) {
-				assert.match(specifier, /^\.\/(?:child-env|spawn)\.js$/u, `${name} imports ${specifier}`);
-			}
-		}
+	it("the shared operations module imports only packages, so it moves with setup", () => {
+		const file = join(repoRoot, "src", "operations", "child-env.ts");
+		const relative = specifiersOf(readFileSync(file, "utf8")).filter((specifier) => specifier.startsWith("."));
+		assert.deepStrictEqual(relative, []);
 	});
 });

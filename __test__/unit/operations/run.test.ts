@@ -337,15 +337,24 @@ describe("runOperation", () => {
 			Effect.gen(function* () {
 				const fs = yield* FileSystem.FileSystem;
 				const actionOutput = "/nonexistent/action/output";
-				const { result, temp } = yield* run({
-					command: 'test "$GITHUB_OUTPUT" != /nonexistent/action/output; echo conclusion=success >> "$GITHUB_OUTPUT"',
+				// The command's runner files are throwaway ones that the end of the operation removes, so it copies what
+				// they hold, beside the pid file, to be read after it ended.
+				const { result, root, temp } = yield* run({
+					command: [
+						'test "$GITHUB_OUTPUT" != /nonexistent/action/output',
+						'echo conclusion=success >> "$GITHUB_OUTPUT"',
+						'copies="$(dirname "$PIDFILE")"',
+						'for name in GITHUB_OUTPUT GITHUB_ENV GITHUB_PATH GITHUB_STATE; do cp "$(printenv "$name")" "$copies/copy-$name"; done',
+					].join("\n"),
 					environment: { GITHUB_OUTPUT: actionOutput },
 				});
 				assert.strictEqual(result.conclusion, "success");
-				assert.strictEqual(yield* fs.readFileString(`${temp}/silk/${ID}/output`), "conclusion=success\n");
-				for (const name of ["env", "path", "state"]) {
-					assert.strictEqual(yield* fs.readFileString(`${temp}/silk/${ID}/${name}`), "");
+				assert.strictEqual(yield* fs.readFileString(`${root}/copy-GITHUB_OUTPUT`), "conclusion=success\n");
+				for (const name of ["GITHUB_ENV", "GITHUB_PATH", "GITHUB_STATE"]) {
+					assert.strictEqual(yield* fs.readFileString(`${root}/copy-${name}`), "");
 				}
+				// Lifetime: nothing the operation made in its runner-file directory outlives it.
+				assert.deepStrictEqual(yield* fs.readDirectory(`${temp}/silk/${ID}`), []);
 			}),
 		),
 	);

@@ -240,7 +240,10 @@ describe("installDependencies", () => {
 				assert.strictEqual(env.get("PATH"), "/prepended/a:/prepended/b:/usr/bin:/bin");
 				// The runner files are throwaway ones, not the action's own, and no operation's: an operation id
 				// matches ^[a-z0-9][a-z0-9-]*$, so a directory that starts with an underscore is none of theirs.
-				assert.strictEqual(env.get("GITHUB_OUTPUT"), `${a.temp}/silk/_install/output`);
+				// Each is a file of its own in a directory the kit makes under that name (and removes with the install).
+				const output = env.get("GITHUB_OUTPUT") ?? "";
+				assert.isTrue(output.startsWith(`${a.temp}/silk/_install/`), output);
+				assert.isTrue(output.endsWith("/GITHUB_OUTPUT"), output);
 			}),
 		),
 	);

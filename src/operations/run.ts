@@ -14,8 +14,8 @@
  * The command runs as `bash --noprofile --norc -eo pipefail -c <command>`,
  * what a workflow `run:` step with `shell: bash` runs, in its own process group
  * (the spawner's default on POSIX). Its environment is built by
- * {@link buildChildEnv}, with its own throwaway runner files under
- * `<tempDirectory>/silk/<id>/`.
+ * {@link childOptions}, with its own throwaway runner files in a directory of
+ * its own under `<tempDirectory>/silk/<id>/` that the end of the operation removes.
  *
  * **Output is inherited, and therefore unfiltered.** The command writes
  * straight to the action's own stdout and stderr, the descriptors the runner
@@ -26,7 +26,7 @@
  *
  * The operation ends when `bash` exits. On `timeoutSeconds` expiry the process
  * group is sent `SIGTERM`, then `SIGKILL` if anything in it is still alive
- * `KILL_GRACE` (5 seconds, in `operations/spawn.ts`) later.
+ * `ChildSpawn.defaultKillGrace` (5 seconds) later.
  *
  * **Stray background processes.** One still inside the command's process group
  * when `bash` exits is terminated with the group, by the same `SIGTERM` then
@@ -37,14 +37,14 @@
  * @module operations/run
  */
 
+import { ChildSpawn } from "@effected/github-actions";
 import type { FileSystem } from "effect";
 import { Cause, Duration, Effect, Option, Path } from "effect";
-import { ChildProcessSpawner } from "effect/process";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import type { RunOperation } from "../contract/plan.js";
 import { OperationResult } from "../contract/result.js";
 import { formatCommandLine } from "../format.js";
-import { buildChildEnv, mergeCommandEnvironment, platformOf } from "./child-env.js";
-import { createRunnerFiles, inheritedCommand } from "./spawn.js";
+import { childOptions, mergeCommandEnvironment, platformOf } from "./child-env.js";
 
 /** Where and with what one operation runs. */
 export interface OperationContext {
@@ -74,25 +74,26 @@ const execute = (operation: RunOperation, context: OperationContext) =>
 		Effect.gen(function* () {
 			const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 			const path = yield* Path.Path;
-			const files = yield* createRunnerFiles(path.join(context.tempDirectory, "silk", operation.id));
-			const environment = buildChildEnv({
-				base: context.environment,
-				platform: platformOf(context.os),
-				files,
-				extra: mergeCommandEnvironment(context.setupEnvironment, operation.env),
-				pathPrepends: context.pathPrepends,
-			});
-			const command = inheritedCommand("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", operation.command], {
-				environment,
-				cwd: path.resolve(context.workspace, operation.cwd ?? "."),
-			});
+			const files = yield* ChildSpawn.isolateRunnerFiles(path.join(context.tempDirectory, "silk", operation.id));
+			const command = ChildProcess.make(
+				"bash",
+				["--noprofile", "--norc", "-eo", "pipefail", "-c", operation.command],
+				childOptions({
+					base: context.environment,
+					platform: platformOf(context.os),
+					files,
+					extra: mergeCommandEnvironment(context.setupEnvironment, operation.env),
+					pathPrepends: context.pathPrepends,
+					cwd: path.resolve(context.workspace, operation.cwd ?? "."),
+				}),
+			);
 			yield* Effect.logInfo(formatCommandLine(operation.command));
 			const handle = yield* spawner.spawn(command);
 			const status = yield* operation.timeoutSeconds === undefined
 				? Effect.map(handle.exitStatus, Option.some)
 				: Effect.timeoutOption(handle.exitStatus, Duration.seconds(operation.timeoutSeconds));
 			if (Option.isNone(status)) {
-				// Closing the scope terminates the process group, escalating after KILL_GRACE.
+				// Closing the scope terminates the process group, escalating after the kit's `ChildSpawn.defaultKillGrace`.
 				return { conclusion: "timed_out" } satisfies Outcome;
 			}
 			const exit = status.value;

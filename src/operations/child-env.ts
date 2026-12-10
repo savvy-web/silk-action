@@ -6,10 +6,11 @@
  * alone: its inputs and saved state (`INPUT_*`, `STATE_*`), the Actions
  * runtime credentials and the OIDC request credentials. Those are removed,
  * not blanked, so a command asking whether a name is set does not find it.
- * The runner's file commands point at the operation's own throwaway files, so
- * the command cannot write this action's outputs or the state `post` reads.
- * `GITHUB_STEP_SUMMARY` is carried, so a command can add to the job summary as
- * a `run:` step can.
+ * The runner's file commands point at the operation's own throwaway files (the
+ * kit's `ChildSpawn.isolateRunnerFiles`), so the command cannot write this
+ * action's outputs or the state `post` reads. `GITHUB_STEP_SUMMARY` and the
+ * attestation files are carried, so a command can add to the job summary and
+ * to the step's attestation subjects as a `run:` step can.
  *
  * This is hygiene, not a boundary: a process on the same runner, as the same
  * user, can read the action's environment by other means.
@@ -19,15 +20,9 @@
  * @module operations/child-env
  */
 
-import { ChildEnv } from "@effected/github-actions";
-
-/** The runner files one operation's command writes to instead of the action's own. */
-export interface RunnerFiles {
-	readonly GITHUB_OUTPUT: string;
-	readonly GITHUB_ENV: string;
-	readonly GITHUB_PATH: string;
-	readonly GITHUB_STATE: string;
-}
+import type { ChildSpawnCommandOptions } from "@effected/github-actions";
+import { ChildEnv, ChildSpawn } from "@effected/github-actions";
+import type { Duration } from "effect";
 
 /** `RUNNER_OS` values and the Node platform each names. */
 const PLATFORMS: ReadonlyMap<string, string> = new Map([
@@ -70,40 +65,57 @@ export const mergeCommandEnvironment = (
 };
 
 /**
- * A command's whole environment.
+ * The runner files a child is not given stand-ins for: the job's own, shared on purpose.
  *
  * @remarks
- * One {@link ChildEnv.withhold} call: `base` without
- * {@link ChildEnv.actionPrivate}'s variables, then the kit's `set` overlay
- * applied after the removal and in order: `PATH` with `pathPrepends` in front
- * of it (the setup phase's directories, first wins; none leaves `PATH` as it
- * was, absent included), the four runner files, then `extra` (what setup
- * added with the operation's own `env` laid over it, see
- * {@link mergeCommandEnvironment}) on top. An operation that sets `PATH`
- * therefore replaces the prepended one. An operation's entries win over
- * everything else, the runner files included: the plan is the bot's statement
- * of what to run, and an entry in `set` may re-grant a withheld name, so an
- * operation's `env` can too. On `win32` the overlay matches a name in any
- * casing and writes it under the spelling `base` already holds, so an
- * operation's `PATH` replaces `Path` rather than sitting beside it; elsewhere
- * a differently-cased name `base` holds stays. Pass the answer to the spawn as a pair; `extendEnv: false` keeps the
- * parent's own block out.
+ * The job summary and the step's attestation subjects (`GITHUB_ARTIFACTS`, and `GITHUB_ARTIFACTS_LIST`, the read-only
+ * view of those declared so far), so a command can add to the summary and to the subjects as a `run:` step can. The
+ * kit's `ChildSpawn` withholds all three by default and `ChildSpawn.isolateRunnerFiles` would replace the first two
+ * with empty files; each is given back the action's own value, and none at all when the action has none.
  */
-export const buildChildEnv = (params: {
+const SHARED_RUNNER_FILES: ReadonlyArray<string> = ["GITHUB_STEP_SUMMARY", "GITHUB_ARTIFACTS", "GITHUB_ARTIFACTS_LIST"];
+
+/**
+ * What a child is spawned with: its whole environment and the kit's action defaults for the rest.
+ *
+ * @remarks
+ * The kit's `ChildSpawn.options` over `base` without {@link ChildEnv.actionAndStepPrivate}'s variables, then the
+ * overlay applied after the removal and in order: `PATH` with `pathPrepends` in front of it (the setup phase's
+ * directories, first wins; none leaves `PATH` as it was, absent included), the throwaway runner files `files`
+ * (`ChildSpawn.isolateRunnerFiles`' answer), the job's own summary and attestation files (shared on purpose, see
+ * `SHARED_RUNNER_FILES`), then `extra` (what setup added with the operation's own `env` laid over it, see
+ * {@link mergeCommandEnvironment}) on top. The prepended `PATH` is computed here and not given to the kit as
+ * `prependPath`, because the kit prepends to a `PATH` in the overlay, and an operation that sets `PATH` replaces the
+ * prepended one by design. An operation's entries win over everything else, the runner files included: the plan is
+ * the bot's statement of what to run, and an entry in `set` may re-grant a withheld name, so an operation's `env` can
+ * too. On `win32` the overlay matches a name in any casing and writes it under the spelling `base` already holds, so
+ * an operation's `PATH` replaces `Path` rather than sitting beside it; elsewhere a differently-cased name `base`
+ * holds stays.
+ *
+ * The answer is a whole `ChildProcess` options value: `extendEnv: false` (the parent's own block stays out), stdin
+ * ignored, stdout and stderr inherited, `forceKillAfter` at `killGrace` (five seconds when none is given), the
+ * process group of its own the spawner makes on POSIX, and `cwd` when one is given.
+ */
+export const childOptions = (params: {
 	readonly base: Readonly<Record<string, string>>;
 	readonly platform: string;
-	readonly files: RunnerFiles;
+	readonly files: Readonly<Record<string, string>>;
 	readonly extra: Readonly<Record<string, string>>;
 	readonly pathPrepends: ReadonlyArray<string>;
-}): { readonly env: Readonly<Record<string, string>>; readonly extendEnv: false } => {
+	readonly cwd?: string;
+	readonly killGrace?: Duration.Input;
+}): ChildSpawnCommandOptions => {
 	const [first, ...rest] = params.pathPrepends;
 	const prepended =
 		first === undefined
 			? {}
 			: ChildEnv.prependPath([first, ...rest], { base: params.base, platform: params.platform }).env;
-	return ChildEnv.withhold(params.base, {
-		...ChildEnv.actionPrivate,
+	const shared = Object.fromEntries(SHARED_RUNNER_FILES.map((name) => [name, params.base[name]]));
+	return ChildSpawn.options({
+		base: params.base,
 		platform: params.platform,
-		set: { ...prepended, ...params.files, ...params.extra },
+		set: { ...prepended, ...params.files, ...shared, ...params.extra },
+		...(params.cwd === undefined ? {} : { cwd: params.cwd }),
+		...(params.killGrace === undefined ? {} : { killGrace: params.killGrace }),
 	});
 };

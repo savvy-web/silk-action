@@ -87,7 +87,7 @@ The only operation kind in version 1 is `run`:
 
 A command runs much as a `run:` step with `shell: bash` does, with these differences:
 
-- Each operation has its own empty `GITHUB_OUTPUT`, `GITHUB_ENV`, `GITHUB_PATH` and `GITHUB_STATE` files. The action reads none of them, so nothing written there reaches a later operation. `GITHUB_STEP_SUMMARY`, `GITHUB_ARTIFACTS` and `GITHUB_ARTIFACTS_LIST` are the job's own, as in a `run:` step, so a command can add to the job summary and to the step's attestation subjects.
+- Each operation has its own empty `GITHUB_OUTPUT`, `GITHUB_ENV`, `GITHUB_PATH` and `GITHUB_STATE` files, which are removed when the operation ends. The action reads none of them, so nothing written there reaches a later operation. `GITHUB_STEP_SUMMARY`, `GITHUB_ARTIFACTS` and `GITHUB_ARTIFACTS_LIST` are the job's own, as in a `run:` step, so a command can add to the job summary and to the step's attestation subjects.
 - When `bash` exits, any process still in its process group is sent `SIGTERM`, then `SIGKILL` 5 seconds later. A process that left the group, such as a daemon, is left running.
 - The action's inputs, saved state, Actions runtime token and OIDC request variables are removed from the command's environment.
 - `PATH` is the runner's own, with the directories the setup phase produced in front of it, in the order the setup phase gave them. The first directory wins a name collision. A plan with no `setup` leaves `PATH` as the runner has it. An operation whose `env` sets `PATH` replaces the whole value, the setup directories included.
