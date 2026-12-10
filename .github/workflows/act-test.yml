@@ -1015,6 +1015,10 @@ jobs:
   # repository, `action/` and the bundle `post` runs from with it (the runner needs the action's `post.js` after the
   # job's last step). Here the bundle is a tracked file, so the plan's own checkout puts it back.
   #
+  # `actions/checkout` has already left the job's commit there, so a step damages the tree first (as the `test` job
+  # does) and the plan's first operation fails unless its own checkout repaired it. That operation runs after the
+  # install, so it also fails if a frozen install changed a tracked file, which it should not.
+  #
   # Its cache namespace is `r<run id>a<attempt>`, apart from the chain's `t<run id>a<attempt>`, so `cache-verify`
   # (which lists the `t` namespace) never counts its entry, and `cache-cleanup` deletes it after `post` has saved it.
   # It is a miss every time: a fresh namespace for every run and attempt. What `post` decides is `cache-verify`'s to
@@ -1028,6 +1032,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      # `actions/checkout` left this exact commit in the workspace, so a plan that only looked at it would pass
+      # whether or not its own checkout did anything. Damage the tree so that only the plan's checkout repairs it, as
+      # the `test` job does: the plan's first operation fails unless `LICENSE` is back and nothing differs from `HEAD`.
+      - name: Damage the workspace so that only a checkout repairs it
+        run: |
+          rm LICENSE
+          echo "not in the commit" >> docs/README.md
+          if git diff --quiet HEAD; then echo "::error::the workspace was not damaged"; exit 1; fi
 
       # The two `error` checks fail the step when `package.json` no longer has the shape the plan is built from (and
       # a missing key reads as an empty version), so a change to it fails here by name and not as a plan decode error.
@@ -1052,6 +1065,8 @@ jobs:
                 },
                 cache: { write: $namespace, read: [$namespace] },
                 operations: [
+                  { kind: "run", id: "workspace", name: "The checkout repaired the damaged workspace",
+                    command: "test -f LICENSE && git diff --quiet HEAD" },
                   { kind: "run", id: "node", name: "Node is the planned version",
                     command: "test \"$(node --version)\" = \"v\($node)\"" },
                   { kind: "run", id: "pnpm", name: "pnpm is the planned version",
@@ -1095,7 +1110,7 @@ jobs:
           check "package manager" "pnpm $PNPM" "$(echo "$RESULT" | jq -r '.setup.packageManager | .name + " " + .version')"
           check "verified" "false" "$(echo "$RESULT" | jq -c '.setup.packageManager.verified')"
           check "install" '{"cache":"miss","ignoreScripts":true,"mode":"frozen"}' "$(echo "$RESULT" | jq -cS '.setup.install')"
-          check "operations" "node:success pnpm:success vitest:success commit:success" \
+          check "operations" "workspace:success node:success pnpm:success vitest:success commit:success" \
             "$(echo "$RESULT" | jq -r '.operations | map(.id + ":" + .conclusion) | join(" ")')"
 
       - name: Validate the result payload against the committed schema
@@ -1191,12 +1206,18 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       # The chain's namespace and `install-repo`'s, each as an exact prefix: the trailing `-` keeps one attempt's
-      # entries from matching another's.
+      # entries from matching another's. Each namespace and the number of entries deleted under it are printed, so
+      # a run shows whether `post` saved; the count is not asserted, because a failed save is a warning by design.
       - name: Delete the run's cache entries
         run: |
           for namespace in "$NAMESPACE" "$REPO_NAMESPACE"; do
-            gh cache list --repo "$GITHUB_REPOSITORY" --key "$namespace-" --limit 100 --json id --jq '.[].id' |
-              while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY"; done
+            ids="$(gh cache list --repo "$GITHUB_REPOSITORY" --key "$namespace-" --limit 100 --json id --jq '.[].id')"
+            count=0
+            for id in $ids; do
+              gh cache delete "$id" --repo "$GITHUB_REPOSITORY"
+              count=$((count + 1))
+            done
+            echo "$namespace: deleted $count cache entries"
           done
 
   # A manual probe: dispatch with `cancel-probe` on, then cancel the run to see the action stop its command.
