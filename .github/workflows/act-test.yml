@@ -47,12 +47,24 @@ jobs:
         with:
           persist-credentials: false
 
+      # `actions/checkout` left this exact commit in the workspace, so a plan that only
+      # looked at the workspace would pass whether or not its own checkout did anything.
+      # This step damages two tracked files first (one deleted, one changed), so that only
+      # a real checkout puts them back: the action's checkout cleans and resets the
+      # repository to the planned commit. Nothing in the job reads either file.
+      - name: Damage the workspace so that only a checkout repairs it
+        run: |
+          rm LICENSE
+          echo "not in the commit" >> docs/README.md
+          if git diff --quiet HEAD; then echo "::error::the workspace was not damaged"; exit 1; fi
+
       # The plan checks this commit out through the action, then proves the
-      # checkout landed on it, that a command cannot see the action's own
-      # credentials, and that all three commands succeed. `github.sha` and
-      # `github.ref` are substituted by the runner before the action reads the
-      # input: on a pull request they are the merge commit and its merge ref,
-      # which resolve to each other.
+      # checkout repaired the damage above (the deleted file is back and the
+      # workspace matches HEAD), that HEAD is the planned commit, that a command
+      # cannot see the action's own credentials, and that all three commands
+      # succeed. `github.sha` and `github.ref` are substituted by the runner
+      # before the action reads the input: on a pull request they are the merge
+      # commit and its merge ref, which resolve to each other.
       - name: Run a plan that checks out this commit
         id: pass
         uses: ./.github/actions/local
@@ -66,8 +78,8 @@ jobs:
                 {
                   "kind": "run",
                   "id": "workspace",
-                  "name": "The workspace holds the checkout",
-                  "command": "test -f action.yml"
+                  "name": "The checkout repaired the damaged workspace",
+                  "command": "test -f LICENSE && git diff --quiet HEAD"
                 },
                 {
                   "kind": "run",
@@ -227,10 +239,17 @@ jobs:
           pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
 
       # A checkout and a runtime in one plan: the order the action owns (the checkout, then the setup,
-      # then the operations) on a real runner. The first command proves the checkout landed and the
-      # second that it is this commit. The third fails unless `node` prints exactly the planned version,
-      # which the runner image's own Node (a different version) cannot do. Node 26.14.0 is the version
-      # the step above installed, so this step finds it in the tool cache.
+      # then the operations) on a real runner. The first command proves the checkout repaired the
+      # damage done by the step before it and the second that HEAD is this commit. The third fails unless
+      # `node` prints exactly the planned version, which the runner image's own Node (a different version)
+      # cannot do. Node 26.14.0 is the version the step above installed, so this step finds it in the
+      # tool cache.
+      - name: Damage the workspace so that only a checkout repairs it
+        run: |
+          rm LICENSE
+          echo "not in the commit" >> docs/README.md
+          if git diff --quiet HEAD; then echo "::error::the workspace was not damaged"; exit 1; fi
+
       - name: Run a plan that checks out this commit and sets up node
         id: pinned
         uses: ./.github/actions/local
@@ -245,8 +264,8 @@ jobs:
                 {
                   "kind": "run",
                   "id": "workspace",
-                  "name": "The workspace holds the checkout",
-                  "command": "test -f action.yml"
+                  "name": "The checkout repaired the damaged workspace",
+                  "command": "test -f LICENSE && git diff --quiet HEAD"
                 },
                 {
                   "kind": "run",
@@ -288,6 +307,10 @@ jobs:
           test -f "$document" || { echo "::error::\$schema names $url, but $document is not committed"; exit 1; }
           echo "$PINNED" > "$RUNNER_TEMP/result.json"
           pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
+
+      # The pinned plan is a second checkout with a token: the same check as above, again.
+      - name: Check that no git credentials were left behind by the second checkout
+        run: "! git config --get-regexp '^http\\..*\\.extraheader$'"
 
       # The package manager, the kit's registry path: the tarball for pnpm and the native binary it
       # overlays, then a check that the installed pnpm reports the planned version. The wrong-integrity

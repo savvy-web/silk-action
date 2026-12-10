@@ -258,9 +258,9 @@ describe("dist/ run as the runner runs it", () => {
 			assert.include(linesOf(run.main.stdout), "v22.11.0");
 			assert.include(linesOf(run.main.stdout), "FAKE-NODE-RAN");
 			assert.include(run.main.stdout, "Set up node 22.11.0");
-			// `command -v` finds the entry the harness seeded in the run's tool cache, so that file is the one a command runs.
+			// `command -v` finds the entry in the harness's own `toolcache` directory for this run (the runner image's cache has no such directory name), so that file is the one a command runs.
 			const found = linesOf(run.main.stdout).find((line) => line.startsWith("NODE-AT="));
-			assert.match(found ?? "", /^NODE-AT=.*[\\/]node[\\/]22\.11\.0[\\/]x64[\\/]bin[\\/]node$/u);
+			assert.match(found ?? "", /^NODE-AT=.*[\\/]toolcache[\\/]node[\\/]22\.11\.0[\\/]x64[\\/]bin[\\/]node$/u);
 			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
 		}, 30_000);
 
