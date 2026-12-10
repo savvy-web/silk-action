@@ -1,6 +1,6 @@
 autoInstallPeers: true
 configDependencies:
-  "@effected/pnpm-plugin-effected": 0.29.9
+  "@effected/pnpm-plugin-effected": 0.29.10
   "@okfit/pnpm-plugin-okfit": 0.1.3
   "@savvy-web/pnpm-plugin-silk": 0.57.3
   "@tsdoctor/pnpm-plugin-tsdoctor": 0.2.4
@@ -11,11 +11,5 @@ minimumReleaseAgeExclude:
   - "@vitest-agent/pnpm-plugin-vitest-agent"
   - "@tsdoctor/pnpm-plugin-tsdoctor"
   - "@okfit/pnpm-plugin-okfit"
-overrides:
-  "@effected/commands": file:../../spencerbeggs/effected/packages/commands/dist/prod/npm/pkg
-  "@effected/git": file:../../spencerbeggs/effected/packages/git/dist/prod/npm/pkg
-  "@effected/github-actions": file:../../spencerbeggs/effected/packages/github-actions/dist/prod/npm/pkg
-  "@effected/markdown": file:../../spencerbeggs/effected/packages/markdown/dist/prod/npm/pkg
-  "@effected/npm": file:../../spencerbeggs/effected/packages/npm/dist/prod/npm/pkg
 packages:
   - .
