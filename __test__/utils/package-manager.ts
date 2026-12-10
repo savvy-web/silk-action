@@ -64,7 +64,7 @@ export const stageManager = (name: PackageManagerName, script: string) =>
 export interface InstallCall {
 	/** The pin as text: `<name>@<version>` and `+<integrity>` when it carries one. */
 	readonly pin: string;
-	readonly options: PackageManagerInstallOptions<unknown, unknown> | undefined;
+	readonly options: Omit<PackageManagerInstallOptions, "verify"> | undefined;
 }
 
 /** What `install` answers: a staged manager, or the kit's failure. */
@@ -72,8 +72,9 @@ export type InstallAnswer = StagedManager | PackageManagerInstallerError;
 
 /**
  * A `PackageManagerInstaller` whose `install` records the pin and options and
- * answers `answer(pin)`. Used with `ambient` it answers the runner's own copy. It never runs an option's `verify`
- * (nothing in `src/` passes one): extend it before `src/` adopts `verify`.
+ * answers `answer(pin)`. Used with `ambient` it answers the runner's own copy. `install` is the plain function the kit's
+ * double accepts: it is handed the options without `verify`, which the double runs itself over the answer (nothing in
+ * `src/` passes one), so a suite that adopts `verify` needs a seeded entry (`seedManager`), not this recorder.
  */
 export const recordingManagerInstaller = (
 	calls: Array<InstallCall>,

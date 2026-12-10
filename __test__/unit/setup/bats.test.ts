@@ -646,6 +646,49 @@ describe("installBats: placing a library, on the real disk with the kit's own pl
 		}),
 	);
 
+	live("a successful placement sweeps the .place-<name>-<suffix> leftovers of its own target and no other name", () =>
+		Effect.gen(function* () {
+			const { exit, home } = yield* install(batsOf({ "bats-support": "0.3.0" }), {
+				arrange: ({ home }) => {
+					const share = root(home);
+					mkdirSync(join(share, ".place-bats-support-Stale1", "deep"), { recursive: true });
+					writeFileSync(join(share, ".place-bats-support-Stale1", "deep", "load.bash"), "# stale\n");
+					writeFileSync(join(share, ".place-bats-support-Stale2"), "a stale file\n");
+					// What a plan that named the other libraries earlier, an unrelated name and two near misses leave beside it.
+					mkdirSync(join(share, ".place-bats-assert-Other1"), { recursive: true });
+					mkdirSync(join(share, ".place-bats-support"), { recursive: true });
+					mkdirSync(join(share, ".place-bats-support-not-a-suffix"), { recursive: true });
+					mkdirSync(join(share, "unrelated"), { recursive: true });
+				},
+			});
+			assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+			assert.deepStrictEqual(readdirSync(root(home)).sort(), [
+				".place-bats-assert-Other1",
+				".place-bats-support",
+				".place-bats-support-not-a-suffix",
+				"bats-support",
+				"unrelated",
+			]);
+			assert.strictEqual(
+				readFileSync(join(root(home), "bats-support", "load.bash"), "utf8"),
+				"# bats-support 0.3.0 loader\n",
+			);
+		}),
+	);
+
+	live("the old copy a replacement moves aside is gone when the placement succeeds", () =>
+		Effect.gen(function* () {
+			const { exit, home } = yield* install(batsOf({ "bats-support": "0.3.0" }), {
+				arrange: ({ home }) => {
+					mkdirSync(join(root(home), "bats-support"), { recursive: true });
+					writeFileSync(join(root(home), "bats-support", "load.bash"), "# OLD\n");
+				},
+			});
+			assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+			assert.deepStrictEqual(readdirSync(root(home)), ["bats-support"]);
+		}),
+	);
+
 	live("a link where the library goes is removed as a link, and what it pointed at is not touched", () =>
 		Effect.gen(function* () {
 			let elsewhere = "";

@@ -49,9 +49,10 @@ export const versionLines = (name: RuntimeName, version: string): ReadonlyArray<
 export const versionScript = (name: RuntimeName, version: string): string => printing(...versionLines(name, version));
 
 /**
- * What a staged tool is: where its entry is and the directory holding its executable. The kit's `ProvisionedFile`
- * also carries the binary's path, whether the call hit the cache and whether it replaced an entry; a double fills
- * those in from the call, so a staged answer is only the two directories.
+ * What a staged tool is: where its entry is and the directory holding its executable. The kit's `ToolEntry` also
+ * carries the binary's path and whether the call hit the cache (a recorder fills those in from the call), and a
+ * `ProvisionedFile` whether it replaced an entry (the double sets that itself), so a staged answer is only the two
+ * directories.
  */
 export interface StagedTool {
 	readonly directory: string;

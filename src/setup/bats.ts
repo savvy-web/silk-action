@@ -22,9 +22,14 @@
  *    `provisionArchive`, under its own name in the tool cache, with `load.bash` (`stub.bash` for `bats-mock`) as the
  *    file the kit requires inside the entry (`requires`: a library ships no executable, so the kit checks the file
  *    and makes nothing executable; a release without it is the kit's `layoutUnexpected`). Then the kit's
- *    `ToolInstaller.place` puts a copy of the entry at `<root>/<name>`: the parents are made, whatever is there is
- *    moved aside whole (a link as a link, what it points at untouched) and deleted, so the copy is never merged over
- *    what a previous install or the runner left, and every file keeps its mode. `bats-mock`
+ *    `ToolInstaller.place` puts a copy of the entry at `<root>/<name>`: the parents are made, the copy is made in a
+ *    `.place-<name>-<suffix>` directory beside the target, whatever is there is moved aside whole (a link as a link,
+ *    what it points at untouched) to another such name and the copy is renamed in, so the copy is never merged over
+ *    what a previous install or the runner left, and every file keeps its mode. A failed copy leaves the target as it
+ *    was and sweeps nothing; only the copy can be interrupted, the swap after it runs to its end; a successful one
+ *    removes every leftover `.place-<name>-<suffix>` name for its own target (the moved-aside old copy included) and
+ *    no other name. Two placements to one target at once are not supported by the kit: this action places each
+ *    library once, in order, so it never makes them. `bats-mock`
  *    (`jasonkarns/bats-mock`, a flat layout) may ship no `load.bash`, and `bats_load_library` wants one, so one is
  *    written when the copy has none, and `binstub`, which is run and not sourced, is made executable: the two things
  *    `place` does not do, since the release does not carry `binstub` executable.
