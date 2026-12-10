@@ -353,6 +353,8 @@ describe("runOperation", () => {
 				const text = removal.map((line) => line.message).join("\n");
 				assert.notInclude(text, root);
 				assert.notInclude(text, "runner-files-");
+				// No path and no platform error text either: the line holds no `/` at all.
+				assert.notInclude(text, "/");
 			}),
 		),
 	);

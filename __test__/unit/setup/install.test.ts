@@ -250,6 +250,53 @@ describe("installDependencies", () => {
 		),
 	);
 
+	describe("the job's own summary and attestation files", () => {
+		/** What the install's script saw for each of the three, after it ran: a value, or `<absent>`. */
+		const seenBy = (environment: Record<string, string>) =>
+			live(
+				Effect.gen(function* () {
+					const a = yield* arrange();
+					yield* call(a, { environment });
+					const text = yield* a.fs.readFileString(`${a.out}/env`);
+					return Object.fromEntries(
+						["GITHUB_STEP_SUMMARY", "GITHUB_ARTIFACTS", "GITHUB_ARTIFACTS_LIST", "GITHUB_OUTPUT"].map((name) => [
+							name,
+							lines(text)
+								.find((line) => line.startsWith(`${name}=`))
+								?.slice(name.length + 1) ?? "<absent>",
+						]),
+					);
+				}),
+			);
+
+		it.live("are the action's own, as in a run: step, and the output file is a throwaway one", () =>
+			Effect.gen(function* () {
+				const seen = yield* seenBy({
+					GITHUB_STEP_SUMMARY: "/job/step_summary",
+					GITHUB_ARTIFACTS: "/job/artifacts",
+					GITHUB_ARTIFACTS_LIST: "/job/artifacts_list",
+					GITHUB_OUTPUT: "/job/output",
+				});
+				assert.strictEqual(seen.GITHUB_STEP_SUMMARY, "/job/step_summary");
+				assert.strictEqual(seen.GITHUB_ARTIFACTS, "/job/artifacts");
+				assert.strictEqual(seen.GITHUB_ARTIFACTS_LIST, "/job/artifacts_list");
+				assert.notStrictEqual(seen.GITHUB_OUTPUT, "/job/output");
+				assert.include(seen.GITHUB_OUTPUT, "/silk/_install/");
+			}),
+		);
+
+		it.live("are absent, not a throwaway file, when the action has none", () =>
+			Effect.gen(function* () {
+				const seen = yield* seenBy({});
+				assert.strictEqual(seen.GITHUB_STEP_SUMMARY, "<absent>");
+				assert.strictEqual(seen.GITHUB_ARTIFACTS, "<absent>");
+				assert.strictEqual(seen.GITHUB_ARTIFACTS_LIST, "<absent>");
+				// The control: the other runner files are still the throwaway ones.
+				assert.include(seen.GITHUB_OUTPUT, "/silk/_install/");
+			}),
+		);
+	});
+
 	it.live("the pnpm setting is for pnpm alone: an npm and a bun install do not carry it", () =>
 		live(
 			Effect.gen(function* () {

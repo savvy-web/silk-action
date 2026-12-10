@@ -24,7 +24,9 @@
  * A probe never fails: how it ended is its answer ({@link Probe}), and
  * {@link checkVersion} rules on it, for every component alike. Nothing the child
  * printed leaves this module except the text of a report that ended inside the
- * limit.
+ * limit: not in an error, a log line or a span. The kit's `Run.collect` is a span whose exit holds the output of a
+ * signalled or failed child, so the call runs with tracing off (`Effect.withTracerEnabled(false)`), and its errors
+ * are reduced to a {@link Probe} by their kind alone.
  *
  * Imports nothing from `bot/`, `steps/` or `program.ts`.
  *
@@ -96,6 +98,10 @@ const spawnProbe = (file: string, env: WithheldEnv, cwd: string, limits: ProbeLi
 		killGrace: limits.killGrace,
 		maxOutputBytes: PROBE_LIMIT_BYTES,
 	}).pipe(
+		// `Run.collect` is a span, and a span ends with the run's exit: a signalled child's `CommandFailedError` holds what
+		// it printed, a non-zero one's result does. Tracing is off for the whole call (`TracerEnabled` is a reference, so
+		// the kit's own child spans inside it are off too), so no exporter an action wires can be handed that output.
+		Effect.withTracerEnabled(false),
 		Effect.map(
 			(output): Probe =>
 				output.exitCode === 0 ? { _tag: "Reported", text: output.stdout } : { _tag: "Failed", code: output.exitCode },
@@ -149,15 +155,16 @@ export const probeVersion = (
 	file: string,
 	options: ProbeOptions,
 ): Effect.Effect<Probe, never, ChildProcessSpawner.ChildProcessSpawner> =>
-	Effect.gen(function* () {
-		const { host, limits } = options;
-		const env = ChildEnv.withhold(options.environment, {
+	spawnProbe(
+		file,
+		ChildEnv.withhold(options.environment, {
 			...ChildEnv.actionAndStepPrivate,
-			platform: host.platform,
+			platform: options.host.platform,
 			prependPath: options.pathPrepends ?? [],
-		});
-		return yield* spawnProbe(file, env, options.cwd, limits);
-	});
+		}),
+		options.cwd,
+		options.limits,
+	);
 
 /**
  * Rules on how a probe ended: succeeds only when the binary reported the version asked for.

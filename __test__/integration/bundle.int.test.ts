@@ -1810,6 +1810,23 @@ describe("dist/ carries no heavy engine", () => {
 		});
 	}
 
+	// The version probe is `main`'s alone, and `@effected/commands` (its `Run.collect`) is imported by it and by
+	// nothing else. The kit's span names and its error tag survive minification as strings; the positive control is
+	// `main.js`, which holds them, and the installed package, which spells them.
+	for (const needle of ["effected.commands.Run.collect", "CommandFailedError"]) {
+		it(`carries ${needle} in main.js and not in post.js: the probe is not in post`, () => {
+			const [main, post] = bundles;
+			assert.include(main?.source, needle, `the needle is not in main.js, so its absence from post.js proves nothing`);
+			assert.notInclude(post?.source, needle, `${needle} reached dist/post.js`);
+			const installed = readFileSync(`${repoRoot}node_modules/@effected/commands/Run.js`, "utf8");
+			assert.include(
+				installed,
+				needle,
+				"the installed package no longer spells the needle, so its count proves nothing",
+			);
+		});
+	}
+
 	// `@effected/npm` resolves to two versions in this tree (0.38.1 for this repository and the kit, 0.38.0
 	// inside the development toolchain), and only one of them may reach the bundle. `InvalidPackageManagerPinError` is the class tag of
 	// the package's pin parser: it survives minification as one string per copy, and the control is that the

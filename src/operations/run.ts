@@ -37,14 +37,13 @@
  * @module operations/run
  */
 
-import { ChildSpawn } from "@effected/github-actions";
 import type { FileSystem } from "effect";
 import { Cause, Duration, Effect, Option, Path } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import type { RunOperation } from "../contract/plan.js";
 import { OperationResult } from "../contract/result.js";
 import { formatCommandLine } from "../format.js";
-import { SHARED_RUNNER_FILES, childOptions, mergeCommandEnvironment, platformOf } from "./child-env.js";
+import { childOptions, mergeCommandEnvironment, platformOf, throwawayRunnerFiles } from "./child-env.js";
 
 /** Where and with what one operation runs. */
 export interface OperationContext {
@@ -76,9 +75,7 @@ const execute = (operation: RunOperation, context: OperationContext) =>
 			const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 			// The files' directory is removed when this scope closes, after the child's own release (the last acquired is
 			// released first), so the process group is gone first; the kit's removal never decides how the work ended.
-			const files = yield* ChildSpawn.isolateRunnerFiles(path.join(context.tempDirectory, "silk", operation.id), {
-				share: SHARED_RUNNER_FILES,
-			});
+			const files = yield* throwawayRunnerFiles(path.join(context.tempDirectory, "silk", operation.id));
 			const command = ChildProcess.make(
 				"bash",
 				["--noprofile", "--norc", "-eo", "pipefail", "-c", operation.command],

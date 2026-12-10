@@ -15,7 +15,9 @@
  * This is hygiene, not a boundary: a process on the same runner, as the same
  * user, can read the action's environment by other means.
  *
- * Everything here is pure: no service, nothing read from the ambient process.
+ * `childOptions` and the rest are pure: no service, nothing read from the ambient process. `throwawayRunnerFiles` is the one
+ * effect here, the kit's `ChildSpawn.isolateRunnerFiles` with the one `share` list, so the two calls the kit needs it in
+ * cannot be applied apart.
  *
  * @module operations/child-env
  */
@@ -71,10 +73,11 @@ export const mergeCommandEnvironment = (
  * The job summary and the step's attestation subjects (`GITHUB_ARTIFACTS`, and `GITHUB_ARTIFACTS_LIST`, the read-only
  * view of those declared so far), so a command can add to the summary and to the subjects as a `run:` step can. The
  * kit's `ChildSpawn` withholds all three by default. The one list goes to both of the kit's calls: to
- * `ChildSpawn.isolateRunnerFiles`, which makes no stand-in for a shared name, and to {@link childOptions}, which hands
- * the child the action's own value of each, and none at all when the action has none.
+ * `ChildSpawn.isolateRunnerFiles` through {@link throwawayRunnerFiles}, which makes no stand-in for a shared name, and
+ * to {@link childOptions}, which hands the child the action's own value of each, and none at all when the action has
+ * none. An entry in `set` beats `share`, so a files overlay made without the list would silently replace the job's own.
  */
-export const SHARED_RUNNER_FILES: ReadonlyArray<RunnerFileName> = [
+const SHARED_RUNNER_FILES: ReadonlyArray<RunnerFileName> = [
 	"GITHUB_STEP_SUMMARY",
 	"GITHUB_ARTIFACTS",
 	"GITHUB_ARTIFACTS_LIST",
@@ -117,3 +120,15 @@ export const childOptions = (params: {
 		...(params.cwd === undefined ? {} : { cwd: params.cwd }),
 		...(params.killGrace === undefined ? {} : { killGrace: params.killGrace }),
 	});
+
+/**
+ * Throwaway runner files for one child, in a directory of their own under `directory`, and the `set` overlay that
+ * points the child at them: the kit's `ChildSpawn.isolateRunnerFiles` with {@link SHARED_RUNNER_FILES}.
+ *
+ * @remarks
+ * Pass the answer as `files` to {@link childOptions}, which names the same list. The directory is removed when the
+ * enclosing scope closes, after the child's own release if the child was spawned in that scope; the kit's removal is
+ * best-effort and never decides how the work ended.
+ */
+export const throwawayRunnerFiles = (directory: string) =>
+	ChildSpawn.isolateRunnerFiles(directory, { share: SHARED_RUNNER_FILES });

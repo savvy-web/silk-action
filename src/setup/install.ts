@@ -40,13 +40,12 @@
  * @module setup/install
  */
 
-import { ChildSpawn } from "@effected/github-actions";
 import { PackageManagerCache, PackageManagerPin } from "@effected/npm";
 import type { Duration, FileSystem } from "effect";
 import { Effect, Option, Path, Result } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import type { PackageManagerName, SetupInstall } from "../contract/setup.js";
-import { SHARED_RUNNER_FILES, childOptions } from "../operations/child-env.js";
+import { childOptions, throwawayRunnerFiles } from "../operations/child-env.js";
 import { SetupError } from "./error.js";
 import type { InstalledPackageManager } from "./package-manager.js";
 import type { InstalledRuntime } from "./runtimes.js";
@@ -149,10 +148,7 @@ export const installDependencies = (params: {
 			Effect.gen(function* () {
 				const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 				// Removed when this scope closes, after the child's own release; the kit's removal never decides the outcome.
-				const files = yield* ChildSpawn.isolateRunnerFiles(
-					path.join(params.tempDirectory, "silk", RUNNER_FILES_DIRECTORY),
-					{ share: SHARED_RUNNER_FILES },
-				);
+				const files = yield* throwawayRunnerFiles(path.join(params.tempDirectory, "silk", RUNNER_FILES_DIRECTORY));
 				const handle = yield* spawner.spawn(
 					ChildProcess.make(
 						executable,

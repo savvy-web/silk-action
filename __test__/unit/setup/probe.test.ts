@@ -1,7 +1,10 @@
 import { tmpdir } from "node:os";
+import { inspect } from "node:util";
 import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
-import { Cause, Duration, Effect, Exit, Option } from "effect";
+import { Run } from "@effected/commands";
+import { Cause, Duration, Effect, Exit, Fiber, FileSystem, Logger, Option, References, Tracer } from "effect";
+import { ChildProcess } from "effect/process";
 import type { Host } from "../../../src/setup/host.js";
 import type { Probe, ProbeLimits } from "../../../src/setup/probe.js";
 import { checkVersion, linesOf, probeVersion } from "../../../src/setup/probe.js";
@@ -147,4 +150,149 @@ describe("probeVersion", () => {
 			assert.deepStrictEqual(yield* probed("while :; do :; done", limits), { _tag: "TimedOut" });
 		}),
 	);
+
+	/**
+	 * Runs a staged script as the probe under a logger at level `All` and a tracer that records every span: its name,
+	 * attributes, events and how it ended. Answers the outcome and everything recorded, as text. Spans of every level
+	 * are kept, the kit's `Debug` ones included.
+	 */
+	const observed = (body: string, limits: ProbeLimits = LIMITS, run: typeof probeVersion = probeVersion) => {
+		const seen: Array<string> = [];
+		const tracer = Tracer.make({
+			span: (options) => {
+				const attributes = new Map<string, unknown>();
+				seen.push(`span ${options.name}`);
+				return {
+					_tag: "Span",
+					name: options.name,
+					spanId: "00",
+					traceId: "00",
+					parent: options.parent,
+					annotations: options.annotations,
+					status: { _tag: "Started", startTime: options.startTime },
+					attributes,
+					links: options.links,
+					sampled: options.sampled,
+					kind: options.kind,
+					end: (_end, exit) => {
+						seen.push(`end ${options.name} ${inspect(exit, { depth: null })}`);
+						if (Exit.isFailure(exit)) seen.push(`end ${options.name} ${Cause.pretty(exit.cause)}`);
+					},
+					attribute: (key, value) => {
+						attributes.set(key, value);
+						seen.push(`attribute ${options.name} ${key}=${inspect(value, { depth: null })}`);
+					},
+					event: (name, _time, eventAttributes) => {
+						seen.push(`event ${options.name} ${name} ${inspect(eventAttributes, { depth: null })}`);
+					},
+					addLinks: () => {},
+				};
+			},
+		});
+		const logs: Array<string> = [];
+		const recorder = Logger.make<unknown, void>(({ logLevel, message, cause }) => {
+			logs.push(
+				`${logLevel} ${inspect(message, { depth: null })} ${cause.reasons.length === 0 ? "" : Cause.pretty(cause)}`,
+			);
+		});
+		return Effect.scoped(
+			Effect.gen(function* () {
+				const staged = yield* stageRuntime("node", `#!/bin/sh\n${body}\n`);
+				const outcome = yield* run(`${staged.binDir}/node`, {
+					host: HOST,
+					environment: {},
+					cwd: tmpdir(),
+					limits,
+				}).pipe(
+					Effect.withTracer(tracer),
+					Effect.provide(Logger.layer([recorder])),
+					Effect.provideService(References.MinimumLogLevel, "All"),
+					Effect.provideService(References.MinimumTraceLevel, "All"),
+				);
+				return { outcome, seen: [...seen, ...logs].join("\n") };
+			}),
+		).pipe(Effect.provide(NodeServices.layer));
+	};
+
+	const MARKER = "MARKER-FROM-THE-CHILD";
+	const SHORT = { timeout: Duration.millis(400), killGrace: Duration.millis(200) };
+
+	for (const [label, body, limits, expected] of [
+		["a child that prints and is then ended by a signal", `printf '${MARKER}'; kill -KILL $$`, LIMITS, "Signaled"],
+		["a child that prints and exits non-zero", `printf '${MARKER}'; exit 7`, LIMITS, "Failed"],
+		["a child that prints past the cap, marker first", `printf '${MARKER}'; ${bytes(2000)}`, LIMITS, "TooLong"],
+		["a child that prints and then never answers", `printf '${MARKER}'; while :; do :; done`, SHORT, "TimedOut"],
+	] as const) {
+		it.live(`nothing ${label} printed reaches a log line or a span`, () =>
+			Effect.gen(function* () {
+				const { outcome, seen } = yield* observed(body, limits);
+				assert.strictEqual(outcome._tag, expected);
+				assert.notInclude(seen, MARKER);
+				// Tracing is off for the whole call, the kit's own child spans inside it included: no span at all.
+				assert.notInclude(seen, "span ");
+			}),
+		);
+	}
+
+	it.live("control: the recorder sees the kit's spans, a timed-out run's child span included", () =>
+		Effect.gen(function* () {
+			const kit: typeof probeVersion = (file) =>
+				Run.collect(ChildProcess.make(file, ["--version"], { stdin: "ignore", stderr: "ignore" }), {
+					maxOutputBytes: 1024,
+					timeout: SHORT.timeout,
+					killGrace: SHORT.killGrace,
+				}).pipe(Effect.ignore, Effect.as<Probe>({ _tag: "CouldNotRun" }));
+			const { seen } = yield* observed("while :; do :; done", SHORT, kit);
+			assert.include(seen, "span effected.commands.Run.collect");
+			assert.include(seen, "span effected.commands.deadline.stopChild");
+		}),
+	);
+
+	it.live(
+		"an interruption from outside ends a child that ignores SIGTERM within the kill grace",
+		() =>
+			Effect.scoped(
+				Effect.gen(function* () {
+					const fs = yield* FileSystem.FileSystem;
+					const marker = yield* fs.makeTempDirectoryScoped({ prefix: "silk-probe-interrupt-" });
+					const staged = yield* stageRuntime(
+						"node",
+						`#!/bin/sh\ntrap '' TERM\nprintf '%s' "$$" > '${marker}/pid'\nwhile :; do :; done\n`,
+					);
+					// The deadline is far away: only the interruption can end this probe, and the grace is what is under test.
+					const limits = { timeout: Duration.seconds(60), killGrace: Duration.millis(300) };
+					const fiber = yield* Effect.forkChild(
+						probeVersion(`${staged.binDir}/node`, { host: HOST, environment: {}, cwd: tmpdir(), limits }),
+					);
+					let pid = Number.NaN;
+					for (let attempt = 0; attempt < 200 && Number.isNaN(pid); attempt++) {
+						yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 25)));
+						const text = yield* fs.readFileString(`${marker}/pid`).pipe(Effect.orElseSucceed(() => ""));
+						pid = text === "" ? Number.NaN : Number(text);
+					}
+					assert.isFalse(Number.isNaN(pid), "the child never started");
+					const started = Date.now();
+					yield* Fiber.interrupt(fiber);
+					const elapsed = Date.now() - started;
+					for (let attempt = 0; attempt < 200 && isAlive(pid); attempt++) {
+						yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 25)));
+					}
+					const survived = isAlive(pid);
+					if (survived) process.kill(pid, "SIGKILL");
+					assert.isBelow(elapsed, 5_000, "the interruption waited on a child that ignores SIGTERM");
+					assert.isFalse(survived, "the probe was left running");
+				}),
+			).pipe(Effect.provide(NodeServices.layer)),
+		20_000,
+	);
 });
+
+/** Whether a process with this id is running. */
+const isAlive = (pid: number): boolean => {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+};
