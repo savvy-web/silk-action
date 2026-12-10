@@ -1,0 +1,299 @@
+{
+	"$schema": "http://json-schema.org/draft-07/schema#",
+	"$id": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+	"$ref": "#/$defs/PlanEncoded",
+	"$defs": {
+		"PlanCheckoutEncoded": {
+			"type": "object",
+			"properties": {
+				"ref": {
+					"type": "string",
+					"pattern": "^refs\\/.+",
+					"description": "A fully qualified ref: refs/heads/..., refs/tags/... or refs/pull/<n>/head."
+				},
+				"sha": {
+					"type": "string",
+					"pattern": "^[0-9a-f]{40}$",
+					"description": "The forty-hex-character commit the ref must resolve to. A ref that resolves elsewhere means the head moved and the run is stale."
+				},
+				"depth": {
+					"type": "integer",
+					"minimum": 0,
+					"maximum": 9007199254740991,
+					"allOf": [
+						{
+							"description": "Clone depth as an integer of 0 or more. 0 is full history. Defaults to 1."
+						}
+					]
+				}
+			},
+			"required": [
+				"ref",
+				"sha"
+			],
+			"additionalProperties": false,
+			"title": "Plan checkout",
+			"description": "The ref and commit to check out before the operations run."
+		},
+		"SetupRuntimeEncoded": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string",
+					"enum": [
+						"node",
+						"bun",
+						"deno"
+					],
+					"description": "A runtime to set up: node, bun or deno."
+				},
+				"version": {
+					"type": "string",
+					"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+					"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
+				}
+			},
+			"required": [
+				"name",
+				"version"
+			],
+			"additionalProperties": false,
+			"title": "Setup runtime",
+			"description": "A runtime to install at an exact version."
+		},
+		"SetupPackageManagerEncoded": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string",
+					"enum": [
+						"npm",
+						"pnpm",
+						"bun"
+					],
+					"description": "A package manager to set up: npm, pnpm or bun."
+				},
+				"version": {
+					"type": "string",
+					"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+					"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
+				},
+				"integrity": {
+					"type": "string",
+					"pattern": "^sha512\\.[0-9a-f]{128}$",
+					"description": "A sha512 integrity in corepack's form: sha512. and 128 lower-case hex characters, the text after the + in a packageManager field.",
+					"allOf": [
+						{
+							"description": "The integrity the downloaded package must have, checked when it is downloaded. A package manager already in the runner's tool cache counts only when the entry holds a record that it was verified against this integrity; otherwise it is downloaded again. For pnpm 12 it covers the package the plan names, and the native binary is checked against the registry's own record. Absent means the version alone pins the download and nothing is checked. A bun package manager takes none."
+						}
+					]
+				}
+			},
+			"required": [
+				"name",
+				"version"
+			],
+			"additionalProperties": false,
+			"title": "Setup package manager",
+			"description": "The package manager to install at an exact version. The major version of a pnpm is 12 or later and of an npm 11 or later, so a pre-release of that major is accepted here; bun has no floor. npm and pnpm need the node runtime in setup.runtimes, and bun needs the bun runtime at the same version. A bun takes no integrity, because it is the runtime and nothing is installed or checked for it."
+		},
+		"SetupInstallEncoded": {
+			"type": "object",
+			"properties": {
+				"mode": {
+					"type": "string",
+					"enum": [
+						"frozen",
+						"update"
+					],
+					"description": "frozen installs exactly what the lockfile says and fails when it is out of date. update may change the lockfile."
+				},
+				"ignoreScripts": {
+					"type": "boolean",
+					"description": "True skips the dependencies' lifecycle scripts."
+				}
+			},
+			"required": [
+				"mode",
+				"ignoreScripts"
+			],
+			"additionalProperties": false,
+			"title": "Setup install",
+			"description": "Install the project's dependencies with the package manager. Both fields are required."
+		},
+		"PlanSetupEncoded": {
+			"type": "object",
+			"properties": {
+				"runtimes": {
+					"type": "array",
+					"description": "The runtimes to install. At least one, and a name appears once.",
+					"minItems": 1,
+					"allOf": [
+						{
+							"description": "Left out means no runtime is set up."
+						}
+					],
+					"items": {
+						"$ref": "#/$defs/SetupRuntimeEncoded"
+					}
+				},
+				"packageManager": {
+					"$ref": "#/$defs/SetupPackageManagerEncoded"
+				},
+				"install": {
+					"$ref": "#/$defs/SetupInstallEncoded"
+				}
+			},
+			"additionalProperties": false,
+			"title": "Plan setup",
+			"description": "What to set up before the operations run, always in this order: runtimes, package manager, install. A part left out is not set up. Every version is exact. The action refuses a plan that breaks a rule between fields, which this document cannot state: setup names at least one part, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity."
+		},
+		"PlanCacheEncoded": {
+			"type": "object",
+			"properties": {
+				"write": {
+					"type": "string",
+					"pattern": "^[a-z0-9][a-z0-9._]{0,62}$",
+					"description": "A cache namespace: lower-case letters, digits, dots and underscores, 1 to 63 characters, starting with a letter or digit.",
+					"allOf": [
+						{
+							"description": "The namespace to save the install's cache under after a successful install. Left out means none is saved."
+						}
+					]
+				},
+				"read": {
+					"type": "array",
+					"description": "The namespaces to restore from, in order, when the cache is not found under write. At most 8, each once.",
+					"maxItems": 8,
+					"uniqueItems": true,
+					"items": {
+						"type": "string",
+						"pattern": "^[a-z0-9][a-z0-9._]{0,62}$",
+						"description": "A cache namespace: lower-case letters, digits, dots and underscores, 1 to 63 characters, starting with a letter or digit."
+					}
+				}
+			},
+			"required": [
+				"read"
+			],
+			"additionalProperties": false,
+			"title": "Plan cache",
+			"description": "The namespaces the dependency install's cache is written to and read from. Needs setup.install, and write or at least one read."
+		},
+		"RunOperationEncoded": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"type": "string",
+					"enum": [
+						"run"
+					],
+					"description": "The operation kind. Version 1 has only run."
+				},
+				"id": {
+					"type": "string",
+					"pattern": "^[a-z0-9][a-z0-9-]*$",
+					"description": "Identifies the operation in events and results. Unique within the plan."
+				},
+				"name": {
+					"type": "string",
+					"minLength": 1,
+					"description": "Display name, shown in the log and the job summary. Not empty."
+				},
+				"command": {
+					"type": "string",
+					"minLength": 1,
+					"description": "Run as bash --noprofile --norc -eo pipefail -c <command>."
+				},
+				"cwd": {
+					"type": "string",
+					"pattern": "^(?!\\/)(?![\\s\\S]*[\\n\\r\\u2028\\u2029])(?![\\s\\S]*(?:^|\\/)\\.\\.(?:\\/|$))",
+					"allOf": [
+						{
+							"description": "Working directory relative to the workspace. An absolute path, a .. segment or a line break is refused."
+						}
+					]
+				},
+				"env": {
+					"type": "object",
+					"additionalProperties": {
+						"type": "string"
+					},
+					"allOf": [
+						{
+							"description": "Variables added to the command's environment."
+						}
+					]
+				},
+				"timeoutSeconds": {
+					"type": "integer",
+					"minimum": 1,
+					"maximum": 9007199254740991,
+					"allOf": [
+						{
+							"description": "Seconds before the process tree is killed and the operation concludes timed_out."
+						}
+					]
+				}
+			},
+			"required": [
+				"kind",
+				"id",
+				"name",
+				"command"
+			],
+			"additionalProperties": false,
+			"title": "Run operation",
+			"description": "Runs one shell command in the workspace."
+		},
+		"PlanEncoded": {
+			"type": "object",
+			"properties": {
+				"$schema": {
+					"type": "string",
+					"enum": [
+						"https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json"
+					],
+					"description": "URL of the JSON Schema document that validates this plan."
+				},
+				"id": {
+					"type": "string",
+					"minLength": 1,
+					"description": "Identifies the plan. When the action was asked for a plan-id, it must equal it."
+				},
+				"checkout": {
+					"$ref": "#/$defs/PlanCheckoutEncoded"
+				},
+				"setup": {
+					"$ref": "#/$defs/PlanSetupEncoded"
+				},
+				"cache": {
+					"$ref": "#/$defs/PlanCacheEncoded"
+				},
+				"failFast": {
+					"type": "boolean",
+					"allOf": [
+						{
+							"description": "Default false: every operation runs even after an earlier one failed. True: the rest are reported skipped."
+						}
+					]
+				},
+				"operations": {
+					"type": "array",
+					"description": "The ordered operations, possibly none. Ids are unique within the plan.",
+					"items": {
+						"$ref": "#/$defs/RunOperationEncoded"
+					}
+				}
+			},
+			"required": [
+				"$schema",
+				"id",
+				"operations"
+			],
+			"additionalProperties": false,
+			"title": "Silk plan",
+			"description": "A plan for the silk-action executor: what to check out, what to set up, and the operations to run, in order."
+		}
+	}
+}

@@ -16,11 +16,12 @@
 				"lib/**/*.mts",
 				"src/**/*.ts",
 				"action.yml",
+				"effected.toml",
 				"README.md",
 				"LICENSE"
 			],
 			"outputLogs": "full",
-			"outputs": ["dist/**"]
+			"outputs": ["dist/**", ".github/actions/local/**"]
 		},
 		"schema:build": {
 			"cache": false,

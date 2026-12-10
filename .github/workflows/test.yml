@@ -2,7 +2,7 @@ name: Test
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
     branches: [main, changeset-release/main]
   workflow_dispatch:
@@ -48,7 +48,10 @@ jobs:
       - name: Test
         run: pnpm ci:test
 
-      - name: Validate action.yml against the built entries
+      # `effected action build --check`: validates effected.toml and action.yml,
+      # builds into a staging directory, and fails if the committed dist/ or
+      # .github/actions/local/ differs from that fresh build. Writes nothing.
+      - name: Validate the action config and the committed bundles
         run: pnpm validate
 
   dist-freshness:
@@ -93,7 +96,7 @@ jobs:
         with:
           install-deps: "true"
 
-      # `schemastore check` is the identical walk to `schemastore build` with no
+      # `effected schema check` is the identical walk to `effected schema build` with no
       # writes. It exits 1 when a build would write anything (a stale or missing
       # document), when a published label's contract drifted (bump the version,
       # never force), or when the ajv strict gate or structural lint fails —

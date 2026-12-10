@@ -1,0 +1,10 @@
+{
+	"name": "silk-install-pnpm-grown-fixture",
+	"version": "0.0.0",
+	"private": true,
+	"description": "The install-pnpm fixture with one more dependency, so its lockfile differs: for the cache-grow check in act-test.yml.",
+	"dependencies": {
+		"ms": "2.1.3",
+		"escape-string-regexp": "5.0.0"
+	}
+}

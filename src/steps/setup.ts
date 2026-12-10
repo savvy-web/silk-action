@@ -1,0 +1,323 @@
+/**
+ * Step: set up what the plan's operations run against.
+ *
+ * @remarks
+ * Failure posture: fail-the-job, the checkout's. A plan that asked for a
+ * runtime, a package manager or an install and cannot have it has nothing
+ * trustworthy to run, so the first component that fails ends the phase. The
+ * failure carries the report of what finished before it ({@link SetupStepError}),
+ * and the program publishes that report with the failed phase.
+ *
+ * The action owns the order: runtimes, then the package manager, then the
+ * install. The plan never states it. A part the plan leaves out is not set up.
+ *
+ * The runtimes component installs each runtime in plan order through
+ * `installRuntime` (`setup/runtimes.ts`): the tool cache first, a download on a
+ * miss, and a check that the binary reports the version asked for. The package
+ * manager follows through `installPackageManager` (`setup/package-manager.ts`),
+ * with the runtimes' directories on the `PATH` of its version check. The install
+ * runs last through `installDependencies` (`setup/install.ts`), in the workspace,
+ * with the setup directories in front of its `PATH`. A plan with a `cache` has the
+ * package manager's store restored first (`setup/dependency-cache.ts`) and the install
+ * told where the store is ({@link runSetup}); `post` saves it afterwards.
+ *
+ * **The cache degrades to a warning and never fails the phase.** A backend that cannot
+ * be reached, a lockfile that cannot be read, a `HOME` that is not set and state that
+ * cannot be written each log one warning, read as a miss, and the install runs as it
+ * would without a cache.
+ *
+ * A failure message is fixed text and the names and versions the plan gave; a
+ * host failure also carries the runner's own `RUNNER_OS` or `RUNNER_ARCH` text,
+ * or the name of the variable it could not read. It never carries a download
+ * body or a child process's output.
+ *
+ * @module steps/setup
+ */
+
+import type { PackageManagerInstaller, ToolInstaller } from "@effected/github-actions";
+import { ActionEnvironment, ActionState } from "@effected/github-actions";
+import type { FileSystem, Path } from "effect";
+import { Data, Effect, Option, Result } from "effect";
+import type { ChildProcessSpawner } from "effect/process";
+import type { RunResult } from "../contract/result.js";
+import type { PlanCache, PlanSetup, SetupInstall } from "../contract/setup.js";
+import { formatCacheProblem, formatCacheRestored, formatCacheStateUnsaved, formatCacheUnlocated } from "../format.js";
+import type { CacheOutcome } from "../setup/dependency-cache.js";
+import { DependencyCache, DependencyCacheState, storeDirectory, storeEnvironment } from "../setup/dependency-cache.js";
+import { SetupError } from "../setup/error.js";
+import type { Host } from "../setup/host.js";
+import { hostOf } from "../setup/host.js";
+import { installDependencies } from "../setup/install.js";
+import type { InstalledPackageManager } from "../setup/package-manager.js";
+import { installPackageManager } from "../setup/package-manager.js";
+import type { InstalledRuntime } from "../setup/runtimes.js";
+import { installRuntime } from "../setup/runtimes.js";
+import { STATE_KEYS } from "../state.js";
+
+/** What the setup phase finished: the report the result carries. */
+type SetupReport = NonNullable<RunResult["setup"]>;
+
+/** What a setup phase that finished hands on. */
+export interface SetupOutcome {
+	/** What was set up, for the result. */
+	readonly report: SetupReport;
+	/** Directories to put in front of a command's `PATH`, first wins: the package manager's, then each runtime's in plan order. */
+	readonly pathPrepends: ReadonlyArray<string>;
+	/**
+	 * Variables to add to a command's environment, under its own `env`: the store directory the install was told, in
+	 * every spelling the manager reads, so a `pnpm install` or `pnpm add` a command runs opens the store the install
+	 * wrote and the cache saves, not a second one. Empty for a plan whose install was told no store.
+	 */
+	readonly environment: Readonly<Record<string, string>>;
+}
+
+/**
+ * Raised when a setup component fails, with the report of what had finished
+ * before it.
+ *
+ * @remarks
+ * `message` is the cause's own, so the job fails with one sentence naming the
+ * component.
+ */
+export class SetupStepError extends Data.TaggedError("SetupStepError")<{
+	readonly cause: SetupError;
+	readonly report: SetupReport;
+}> {
+	/** The failed component's own message. */
+	override get message(): string {
+		return this.cause.message;
+	}
+}
+
+/** Where and for whom the setup runs. */
+export interface SetupContext {
+	/** The plan's repository on the runner: where the install runs. */
+	readonly workspace: string;
+	/**
+	 * A directory outside the plan's repository that a version check runs in, and that the install's throwaway
+	 * runner files go under: the runner's temp directory.
+	 */
+	readonly tempDirectory: string;
+	/** The plan's `cache` section, when it has one: the namespaces the install's store is restored from and saved under. */
+	readonly cache?: PlanCache;
+	/** The runner's machine. */
+	readonly host: Host;
+	/** The action's whole environment, read once by the caller from `ActionEnvironment`'s `all`. */
+	readonly environment: Readonly<Record<string, string>>;
+}
+
+/** What the cache did before the install: how it served it, the store directory the install is told, and the state `post` needs. */
+interface RestoredStore {
+	readonly outcome: CacheOutcome;
+	readonly store: string | undefined;
+	readonly state: Option.Option<DependencyCacheState>;
+}
+
+/** The report of a setup that finished nothing. */
+const NOTHING_FINISHED: SetupReport = { runtimes: [] };
+
+/**
+ * The host the runner is, from `RUNNER_ARCH` and the `RUNNER_OS` the caller already read.
+ *
+ * @remarks
+ * Only a plan with a `setup` section calls this, so a plan without one is not
+ * refused for its `RUNNER_ARCH` (the kit's tool installers read it optionally when
+ * the layer is built, whatever the plan, and never fail on it). An unreadable
+ * `RUNNER_ARCH` and an unsupported host both fail
+ * as `component: "host"`, with nothing finished.
+ */
+export const detectHost = (os: string): Effect.Effect<Host, SetupStepError, ActionEnvironment> =>
+	Effect.gen(function* () {
+		const environment = yield* ActionEnvironment;
+		const failed = (message: string) =>
+			new SetupStepError({ cause: new SetupError({ component: "host", message }), report: NOTHING_FINISHED });
+		const { arch } = yield* environment.pickRunner("arch").pipe(Effect.mapError((error) => failed(error.message)));
+		return yield* Result.match(hostOf(os, arch), {
+			onFailure: (message) => Effect.fail(failed(message)),
+			onSuccess: Effect.succeed,
+		});
+	});
+
+/**
+ * The directories that go in front of a command's `PATH`: the package
+ * manager's first, then each runtime's in the order given.
+ *
+ * @remarks
+ * The first directory wins a name collision, so a package manager's shims beat
+ * a runtime of the same name.
+ */
+export const pathPrependsOf = (directories: {
+	readonly packageManager?: string;
+	readonly runtimes: ReadonlyArray<string>;
+}): ReadonlyArray<string> => [
+	...(directories.packageManager === undefined ? [] : [directories.packageManager]),
+	...directories.runtimes,
+];
+
+/** The package manager once it is installed, with the integrity the plan gave for it. */
+interface PackageManagerState {
+	readonly installed: InstalledPackageManager;
+	readonly integrity: string | undefined;
+}
+
+/** The report of what finished: the runtimes, the package manager when it did (with the integrity the plan gave) and the install when it did. */
+const reportOf = (
+	installed: ReadonlyArray<InstalledRuntime>,
+	packageManager?: PackageManagerState,
+	install?: SetupInstall,
+	cache: CacheOutcome = "off",
+): SetupReport => ({
+	runtimes: installed.map(({ name, version }) => ({ name, version })),
+	...(packageManager === undefined
+		? {}
+		: {
+				packageManager: {
+					name: packageManager.installed.name,
+					version: packageManager.installed.version,
+					verified: packageManager.installed.verified,
+					...(packageManager.integrity === undefined ? {} : { integrity: packageManager.integrity }),
+				},
+			}),
+	...(install === undefined ? {} : { install: { mode: install.mode, ignoreScripts: install.ignoreScripts, cache } }),
+});
+
+/** Writes the state `post` saves from. A failure is one warning: without the state nothing is saved. */
+const saveState = (state: DependencyCacheState): Effect.Effect<void, never, ActionState> =>
+	Effect.flatMap(ActionState, (service) => service.save(STATE_KEYS.dependencyCache, state, DependencyCacheState)).pipe(
+		Effect.catch(() => Effect.logWarning(formatCacheStateUnsaved())),
+	);
+
+/**
+ * Restores the package manager's store before the install, logs how it went and leaves the state `post` needs.
+ *
+ * @remarks
+ * Never fails. The store directory is the kit's default for the manager, host and `HOME` from the action's
+ * environment (read through `ActionEnvironment` by the caller, never `process.env`); without a `HOME` it cannot be
+ * placed and the cache is skipped with one warning. The service's own problems (a backend, a lockfile) come back as
+ * data and are logged here, one warning, and read as a miss.
+ */
+const restoreStore = (
+	cache: PlanCache,
+	manager: InstalledPackageManager,
+	context: SetupContext,
+): Effect.Effect<RestoredStore, never, DependencyCache | ActionState> =>
+	Effect.gen(function* () {
+		const home = context.environment.HOME;
+		if (home === undefined || home === "") {
+			yield* Effect.logWarning(formatCacheUnlocated());
+			return { outcome: "miss", store: undefined, state: Option.none() };
+		}
+		const store = storeDirectory(manager.name, context.host, home);
+		const service = yield* DependencyCache;
+		const restored = yield* service.restore({
+			cache,
+			manager,
+			workspace: context.workspace,
+			host: context.host,
+			store,
+		});
+		yield* Option.match(restored.problem, {
+			onNone: () => Effect.logInfo(formatCacheRestored(restored)),
+			onSome: (problem) => Effect.logWarning(formatCacheProblem(problem)),
+		});
+		if (Option.isSome(restored.state)) yield* saveState(restored.state.value);
+		return { outcome: restored.outcome, store, state: restored.state };
+	});
+
+/**
+ * Sets up what the plan's `setup` section names, in the action's own order,
+ * and answers the report and the `PATH` directories.
+ *
+ * @remarks
+ * A component that fails ends the phase with a {@link SetupStepError} whose
+ * `report` is what finished before it. The runtimes install one at a time, in
+ * plan order, each probed with `context.environment` (the action's, with its
+ * inputs, state and credentials removed). The package manager follows, and its
+ * directory (none for `bun`, which is the runtime) goes first on `PATH`.
+ *
+ * The install runs last, through `installDependencies`, in `context.workspace`, with the
+ * directories this phase built in front of its `PATH`; the report then carries it, with how the
+ * cache served it (`off` for a plan with no `cache`). A failed install leaves it out of the report.
+ *
+ * A plan with a `cache` has the store restored just before the install ({@link restoreStore}), and
+ * the install is told the store directory. The state `post` saves from is written twice: after the
+ * restore with `installed` false, and again with it true once the install succeeded, so a run that
+ * failed or was cancelled in between saves nothing. A `cache` with no install (a plan that was not
+ * decoded) does nothing, since the cache belongs to the install.
+ */
+export const runSetup = (
+	setup: PlanSetup,
+	context: SetupContext,
+): Effect.Effect<
+	SetupOutcome,
+	SetupStepError,
+	| ToolInstaller
+	| PackageManagerInstaller
+	| DependencyCache
+	| ActionState
+	| ChildProcessSpawner.ChildProcessSpawner
+	| FileSystem.FileSystem
+	| Path.Path
+> =>
+	Effect.gen(function* () {
+		const installed: Array<InstalledRuntime> = [];
+		// The report is read when the error is made, so it holds what finished by then.
+		const stopped = (cause: SetupError, packageManager?: PackageManagerState) =>
+			new SetupStepError({ cause, report: reportOf(installed, packageManager) });
+		for (const runtime of setup.runtimes ?? []) {
+			installed.push(
+				yield* installRuntime(runtime, context.host, context.environment, context.tempDirectory).pipe(
+					Effect.mapError(stopped),
+				),
+			);
+		}
+		const wanted = setup.packageManager;
+		const manager: PackageManagerState | undefined =
+			wanted === undefined
+				? undefined
+				: {
+						installed: yield* installPackageManager(
+							wanted,
+							installed,
+							context.host,
+							context.environment,
+							context.tempDirectory,
+						).pipe(Effect.mapError(stopped)),
+						integrity: wanted.integrity,
+					};
+		const packageManagerDirectory = manager === undefined ? undefined : Option.getOrUndefined(manager.installed.binDir);
+		const pathPrepends = pathPrependsOf({
+			...(packageManagerDirectory === undefined ? {} : { packageManager: packageManagerDirectory }),
+			runtimes: installed.map(({ binDir }) => binDir),
+		});
+		if (setup.install !== undefined) {
+			if (manager === undefined) {
+				// The decoder refuses an install without a package manager; this is the invariant for a caller that did not decode.
+				return yield* Effect.fail(
+					stopped(new SetupError({ component: "install", message: "an install needs a package manager" })),
+				);
+			}
+			const restored =
+				context.cache === undefined ? undefined : yield* restoreStore(context.cache, manager.installed, context);
+			yield* installDependencies({
+				manager: manager.installed,
+				runtimes: installed,
+				install: setup.install,
+				workspace: context.workspace,
+				tempDirectory: context.tempDirectory,
+				environment: context.environment,
+				platform: context.host.platform,
+				pathPrepends,
+				...(restored?.store === undefined ? {} : { store: restored.store }),
+			}).pipe(Effect.mapError((cause) => stopped(cause, manager)));
+			if (restored !== undefined && Option.isSome(restored.state)) {
+				yield* saveState(new DependencyCacheState({ ...restored.state.value, installed: true }));
+			}
+			return {
+				report: reportOf(installed, manager, setup.install, restored?.outcome),
+				pathPrepends,
+				environment: restored?.store === undefined ? {} : storeEnvironment(manager.installed.name, restored.store),
+			};
+		}
+		return { report: reportOf(installed, manager, setup.install), pathPrepends, environment: {} };
+	});

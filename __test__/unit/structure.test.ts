@@ -1,5 +1,5 @@
 import { readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assert, describe, it } from "@effect/vitest";
 
@@ -20,6 +20,10 @@ const walk = (directory: string, keep: (name: string) => boolean): Array<string>
 	return found;
 };
 
+/** Every module specifier a source imports: `from "x"`, a side-effect `import "x"`, and `import("x")`. */
+const specifiersOf = (source: string): ReadonlyArray<string> =>
+	[...source.matchAll(/(?:\bfrom|\bimport)\s*\(?\s*["'`]([^"'`]+)["'`]/g)].map((match) => match[1] ?? "");
+
 /** The package name of an import specifier, or undefined for relative/builtin. */
 const packageOf = (specifier: string): string | undefined => {
 	if (specifier.startsWith(".") || specifier.startsWith("node:")) return undefined;
@@ -32,8 +36,8 @@ const importedPackages = (files: ReadonlyArray<string>): Set<string> => {
 	const packages = new Set<string>();
 	for (const file of files) {
 		const source = readFileSync(file, "utf8");
-		for (const match of source.matchAll(/from\s+"([^"]+)"|import\(\s*"([^"]+)"\s*\)/g)) {
-			const name = packageOf(match[1] ?? match[2] ?? "");
+		for (const specifier of specifiersOf(source)) {
+			const name = packageOf(specifier);
 			if (name !== undefined) packages.add(name);
 		}
 	}
@@ -87,6 +91,114 @@ describe("dependency honesty", () => {
 	});
 });
 
+/**
+ * Whether a specifier reaches octokit, directly or through `@effected/github`.
+ *
+ * @remarks
+ * `@effected/github-actions` and `@effected/github-commands` are different
+ * packages and must not match.
+ */
+const reachesOctokit = (specifier: string): boolean =>
+	specifier === "@effected/github" ||
+	specifier.startsWith("@effected/github/") ||
+	specifier === "octokit" ||
+	specifier.startsWith("octokit/") ||
+	specifier.startsWith("@octokit/");
+
+describe("engine confinement", () => {
+	it("recognises every import form of octokit and @effected/github, and only those (the control)", () => {
+		const forms = [
+			'import { ActionsOidc } from "@effected/github";',
+			'import type { Repo } from "@effected/github";',
+			'import "@effected/github/side-effect";',
+			'const lazy = await import("octokit");',
+			'export { request } from "@octokit/request";',
+			'import { Octokit } from "@octokit/core/types";',
+		];
+		for (const form of forms) {
+			assert.isTrue(specifiersOf(form).some(reachesOctokit), `missed: ${form}`);
+		}
+		const innocent = [
+			'import { Action } from "@effected/github-actions";',
+			'import { x } from "@effected/github-commands";',
+			'import { y } from "@effected/github-references";',
+			'import { z } from "octokit-like-name-that-is-not-octokit-slash";',
+		];
+		for (const form of innocent) {
+			assert.isFalse(specifiersOf(form).some(reachesOctokit), `false positive: ${form}`);
+		}
+	});
+
+	it("src/ imports neither @effected/github nor octokit", () => {
+		// Only a devDependency (the fake bot's) names them, so `dependencies`
+		// honesty cannot see a stray import. The bundle scan sees octokit only if
+		// the bundle keeps it, and a type-only or shaken import leaves no trace.
+		const sources = walk(join(repoRoot, "src"), (name) => name.endsWith(".ts"));
+		assert.isAbove(sources.length, 0, "found no sources to scan");
+		const all = sources.flatMap((file) =>
+			specifiersOf(readFileSync(file, "utf8")).map((specifier) => ({ file, specifier })),
+		);
+		// Control: the scan reads real imports, including the kit package whose name this one prefixes.
+		assert.isTrue(
+			all.some(({ specifier }) => specifier === "@effected/github-actions"),
+			"the scan found no imports in src/",
+		);
+		const offenders = all
+			.filter(({ specifier }) => reachesOctokit(specifier))
+			.map(({ file, specifier }) => `${file.slice(repoRoot.length)}: ${specifier}`);
+		assert.deepStrictEqual(offenders, []);
+	});
+});
+
+/**
+ * Whether a specifier reaches `@effected/runtimes` other than through its
+ * `/distribution` subpath.
+ *
+ * @remarks
+ * The package root holds the version resolvers, their HTTP client and release
+ * snapshots. The subpath is the pure table of where each runtime comes from, and
+ * it is all this action may bundle.
+ */
+const reachesRuntimesRoot = (specifier: string): boolean =>
+	specifier === "@effected/runtimes" ||
+	(specifier.startsWith("@effected/runtimes/") && specifier !== "@effected/runtimes/distribution");
+
+describe("runtimes confinement", () => {
+	it("recognises the root and every other subpath, and not the distribution subpath (the control)", () => {
+		for (const form of [
+			'import { NodeResolver } from "@effected/runtimes";',
+			'import type { Runtime } from "@effected/runtimes";',
+			'const lazy = await import("@effected/runtimes");',
+			'import "@effected/runtimes/package.json";',
+			'import { x } from "@effected/runtimes/internal/telemetry";',
+		]) {
+			assert.isTrue(specifiersOf(form).some(reachesRuntimesRoot), `missed: ${form}`);
+		}
+		for (const form of [
+			'import { RuntimeDistribution } from "@effected/runtimes/distribution";',
+			'import { y } from "@effected/runtimes-other";',
+		]) {
+			assert.isFalse(specifiersOf(form).some(reachesRuntimesRoot), `false positive: ${form}`);
+		}
+	});
+
+	it("src/ imports @effected/runtimes only through its distribution subpath", () => {
+		const sources = walk(join(repoRoot, "src"), (name) => name.endsWith(".ts"));
+		const all = sources.flatMap((file) =>
+			specifiersOf(readFileSync(file, "utf8")).map((specifier) => ({ file, specifier })),
+		);
+		// Control: the scan finds the import this rule is about.
+		assert.isTrue(
+			all.some(({ specifier }) => specifier === "@effected/runtimes/distribution"),
+			"the scan found no distribution import in src/",
+		);
+		const offenders = all
+			.filter(({ specifier }) => reachesRuntimesRoot(specifier))
+			.map(({ file, specifier }) => `${file.slice(repoRoot.length)}: ${specifier}`);
+		assert.deepStrictEqual(offenders, []);
+	});
+});
+
 describe("test harness", () => {
 	it("every test file runs on @effect/vitest", () => {
 		// A declared-but-never-imported harness is invisible without this: the
@@ -117,5 +229,140 @@ describe("test placement", () => {
 			misplaced.map((file) => file.slice(repoRoot.length)),
 			[],
 		);
+	});
+});
+
+/**
+ * Whether a specifier written in `src/contract/` reaches anything the contract may not import.
+ *
+ * @remarks
+ * The contract is meant to move to its own package unchanged, so it may import `effect` (and its subpaths),
+ * `@effected/schemastore` and files inside `src/contract/`. A relative specifier is resolved against
+ * `src/contract/` and must stay inside it: `./../operations/run.js` starts with `./` and leaves. Anything else
+ * that is not relative is a package outside the two, and `node:` builtins are refused.
+ */
+const leavesContract = (specifier: string): boolean => {
+	if (specifier.startsWith(".")) {
+		return !posix.normalize(posix.join("src/contract", specifier)).startsWith("src/contract/");
+	}
+	return !(
+		specifier === "effect" ||
+		specifier.startsWith("effect/") ||
+		specifier === "@effected/schemastore" ||
+		specifier.startsWith("@effected/schemastore/")
+	);
+};
+
+describe("contract purity", () => {
+	it("refuses every import that leaves src/contract, in every import form, and allows the rest (the control)", () => {
+		for (const form of [
+			'import { run } from "./../operations/run.js";',
+			'import { x } from "../format.js";',
+			'import { y } from "../contract/../setup/host.js";',
+			'import "node:fs";',
+			'import { readFileSync } from "node:fs";',
+			'const lazy = await import("@effected/github-actions");',
+			'export { z } from "../state.js";',
+			"import 'node:path';",
+		]) {
+			assert.isTrue(specifiersOf(form).some(leavesContract), `missed: ${form}`);
+		}
+		for (const form of [
+			'import { Schema } from "effect";',
+			'import { Result } from "effect/Result";',
+			'import { HostedSchema } from "@effected/schemastore";',
+			'import { NAMESPACE } from "./setup.js";',
+			'import type { Json } from "./nested/shape.js";',
+		]) {
+			assert.isFalse(specifiersOf(form).some(leavesContract), `false positive: ${form}`);
+		}
+	});
+
+	it("src/contract imports only effect, @effected/schemastore and files inside src/contract", () => {
+		const sources = walk(join(repoRoot, "src", "contract"), (name) => name.endsWith(".ts"));
+		assert.isAbove(sources.length, 0, "found no contract sources to check");
+		const found = sources.flatMap((file) =>
+			specifiersOf(readFileSync(file, "utf8")).map((specifier) => ({ file, specifier })),
+		);
+		// Control: the scan reads real imports of both kinds.
+		assert.isTrue(found.some(({ specifier }) => specifier === "effect"));
+		assert.isTrue(found.some(({ specifier }) => specifier.startsWith("./")));
+		const offenders = found
+			.filter(({ specifier }) => leavesContract(specifier))
+			.map(({ file, specifier }) => `${file.slice(repoRoot.length)}: ${specifier}`);
+		assert.deepStrictEqual(offenders, []);
+	});
+});
+
+/**
+ * Whether a specifier written in `src/setup/` reaches somewhere outside what setup may import.
+ *
+ * @remarks
+ * Setup is meant to move to a shared package, and what it imports from the action goes with it. So the rule is
+ * an allowlist over the RESOLVED path, not the spelling: the specifier is resolved against `src/setup/` and the
+ * result must be inside `src/setup/` or `src/contract/`, or be exactly `operations/child-env` or
+ * `operations/spawn` (the two modules setup shares with the operations). `./../bot/reporter.js` and
+ * `../contract/../steps/setup.js` resolve to `src/bot/` and `src/steps/` and are refused. A specifier that is
+ * not relative is a package, which the dependency-honesty test covers.
+ */
+const leavesSetup = (specifier: string): boolean => {
+	if (!specifier.startsWith(".")) return false;
+	const resolved = posix.normalize(posix.join("src/setup", specifier)).replace(/\.(?:js|ts)$/u, "");
+	const inside = resolved.startsWith("src/setup/") || resolved.startsWith("src/contract/");
+	return !(inside || resolved === "src/operations/child-env" || resolved === "src/operations/spawn");
+};
+
+describe("setup confinement", () => {
+	it("refuses every relative import outside the allowlist, and allows the allowlist (the control)", () => {
+		for (const bad of [
+			"../bot/reporter.js",
+			"../steps/operations.js",
+			"../program.js",
+			"../program",
+			"../format.js",
+			"../operations/run.js",
+			"../operations/child-env-extra.js",
+			"./../bot/reporter.js",
+			"../contract/../steps/setup.js",
+			"./../../src/steps/setup.js",
+			"../state.js",
+			"../schema/inputs.js",
+			"../../__test__/utils/runner.js",
+		]) {
+			assert.isTrue(leavesSetup(bad), bad);
+		}
+		for (const fine of [
+			"./host.js",
+			"./error.js",
+			"effect",
+			"@effected/github-actions",
+			"../contract/setup.js",
+			"../operations/child-env.js",
+			"../operations/spawn.js",
+		]) {
+			assert.isFalse(leavesSetup(fine), fine);
+		}
+	});
+
+	it("src/setup imports only src/setup, src/contract and the two shared operations modules", () => {
+		const sources = walk(join(repoRoot, "src", "setup"), (name) => name.endsWith(".ts"));
+		assert.isAbove(sources.length, 0, "found no setup sources to check");
+		const offenders: Array<string> = [];
+		for (const file of sources) {
+			for (const specifier of specifiersOf(readFileSync(file, "utf8"))) {
+				if (leavesSetup(specifier)) offenders.push(`${file.slice(repoRoot.length)}: ${specifier}`);
+			}
+		}
+		assert.deepStrictEqual(offenders, []);
+	});
+
+	it("the two shared operations modules import only packages and each other, so they move with setup", () => {
+		for (const name of ["child-env.ts", "spawn.ts"]) {
+			const file = join(repoRoot, "src", "operations", name);
+			const relative = specifiersOf(readFileSync(file, "utf8")).filter((specifier) => specifier.startsWith("."));
+			for (const specifier of relative) {
+				assert.match(specifier, /^\.\/(?:child-env|spawn)\.js$/u, `${name} imports ${specifier}`);
+			}
+		}
 	});
 });

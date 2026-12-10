@@ -1,8 +1,15 @@
 name: Local Test
 on:
+  push:
+    branches: [dev]
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      cancel-probe:
+        description: Also run the cancel-probe job. Cancel the run while it sleeps to see the action stop its command.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -18,66 +25,1225 @@ concurrency:
 #
 # The unit suite runs src/ and the bundle-truth integration test runs dist/
 # over a simulated runner; this is the only check that the built action runs
-# on a REAL one. Each `uses:` step also registers the action's post phase,
-# which the runner executes at the end of the job ("Post Run ..." in the log);
-# post never fails the workflow by design, so its duration line is read from
-# the log rather than asserted here.
+# on a REAL one. Plans are passed inline, so no bot is involved and the job
+# needs no `id-token` permission. Each `uses:` step also registers the action's
+# post phase, which the runner executes at the end of the job ("Post Run ..."
+# in the log); post never fails the workflow by design, so its duration line is
+# read from the log rather than asserted here.
 #
 # The bundle it runs is COMMITTED, and the Test workflow's dist-freshness gate
-# is what keeps it honest — this job would otherwise smoke-test whatever was
+# is what keeps it honest; this job would otherwise smoke-test whatever was
 # last committed rather than what src/ says today.
 jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # Only to get ./.github/actions/local. persist-credentials: false keeps
+      # the checkout's `extraheader` out of the git config; the default would
+      # leave one behind and fail the credentials check below for a reason that
+      # has nothing to do with this action.
       - uses: actions/checkout@v7
-
-      - name: Run the local action
-        id: demo
-        uses: ./.github/actions/local
         with:
-          name: act
-          emphatic: "true"
+          persist-credentials: false
 
-      - name: Run the local action as a rehearsal with guests
-        id: rehearsal
-        uses: ./.github/actions/local
-        with:
-          name: act
-          guests: |
-            - Ada
-            # a comment line, ignored
-            - Grace
-          dry-run: "true"
-
-      - name: Assert outputs
-        env:
-          GREETING: ${{ steps.demo.outputs.greeting }}
-          RESULT: ${{ steps.demo.outputs.result }}
-          REHEARSAL: ${{ steps.rehearsal.outputs.result }}
+      # `actions/checkout` left this exact commit in the workspace, so a plan that only
+      # looked at the workspace would pass whether or not its own checkout did anything.
+      # This step damages two tracked files first (one deleted, one changed), so that only
+      # a real checkout puts them back: the action's checkout cleans and resets the
+      # repository to the planned commit. Nothing in the job reads either file.
+      - name: Damage the workspace so that only a checkout repairs it
         run: |
-          test "$GREETING" = "Hello, act!"
-          # The structured output is JSON: assert on the parsed payload.
-          echo "$RESULT" | jq -e '.greeting == "Hello, act!"'
-          echo "$RESULT" | jq -e '.summaryWritten == true'
-          echo "$RESULT" | jq -e '.dryRun == false'
-          echo "$REHEARSAL" | jq -e '.greeting == "Hello, act, Ada and Grace."'
-          echo "$REHEARSAL" | jq -e '.summaryWritten == false and .dryRun == true'
+          rm LICENSE
+          echo "not in the commit" >> docs/README.md
+          if git diff --quiet HEAD; then echo "::error::the workspace was not damaged"; exit 1; fi
+
+      # The plan checks this commit out through the action, then proves the
+      # checkout repaired the damage above (the deleted file is back and the
+      # workspace matches HEAD), that HEAD is the planned commit, that a command
+      # cannot see the action's own credentials, and that all three commands
+      # succeed. `github.sha` and `github.ref` are substituted by the runner
+      # before the action reads the input: on a pull request they are the merge
+      # commit and its merge ref, which resolve to each other.
+      #
+      # The credentials command is only half live on this job: the workflow has
+      # no `id-token` permission, so `ACTIONS_ID_TOKEN_REQUEST_*` is never set
+      # and only the `INPUT_`, `STATE_` and `ACTIONS_RUNTIME_TOKEN` checks can
+      # fail. The OIDC variables are covered, with a control, by the bundle
+      # test (`bundle.int.test.ts`). Granting `id-token: write` only for this
+      # is not worth it.
+      - name: Run a plan that checks out this commit
+        id: pass
+        uses: ./.github/actions/local
+        with:
+          plan: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-pass",
+              "checkout": { "ref": "${{ github.ref }}", "sha": "${{ github.sha }}" },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "workspace",
+                  "name": "The checkout repaired the damaged workspace",
+                  "command": "test -f LICENSE && git diff --quiet HEAD"
+                },
+                {
+                  "kind": "run",
+                  "id": "commit",
+                  "name": "HEAD is the planned commit",
+                  "command": "test \"$(git rev-parse HEAD)\" = \"${{ github.sha }}\""
+                },
+                {
+                  "kind": "run",
+                  "id": "credentials",
+                  "name": "The action's credentials are withheld",
+                  "command": "if [ -n \"$(env | grep -E '^(INPUT_|STATE_|ACTIONS_RUNTIME_TOKEN=|ACTIONS_ID_TOKEN_REQUEST_)' || true)\" ]; then exit 1; fi"
+                }
+              ]
+            }
+
+      # A failing first operation must not stop the second: the job fails, and
+      # the result says so.
+      - name: Run a plan whose first command fails
+        id: fail
+        continue-on-error: true
+        uses: ./.github/actions/local
+        with:
+          plan: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-fail",
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "exits-three",
+                  "name": "Exit with status 3",
+                  "command": "exit 3"
+                },
+                {
+                  "kind": "run",
+                  "id": "still-runs",
+                  "name": "Runs after the failure",
+                  "command": "true"
+                }
+              ]
+            }
+
+      # The `result` output is JSON: assert on the parsed payload.
+      - name: Assert the results
+        env:
+          PASS_CONCLUSION: ${{ steps.pass.outputs.conclusion }}
+          PASS: ${{ steps.pass.outputs.result }}
+          FAIL_OUTCOME: ${{ steps.fail.outcome }}
+          FAIL_CONCLUSION: ${{ steps.fail.outputs.conclusion }}
+          FAIL: ${{ steps.fail.outputs.result }}
+          SHA: ${{ github.sha }}
+        run: |
+          test "$PASS_CONCLUSION" = "success"
+          echo "$PASS" | jq -e --arg sha "$SHA" '
+            .conclusion == "success"
+            and .checkout.sha == $sha
+            and (.operations | length) == 3
+            and all(.operations[]; .conclusion == "success")'
+
+          # continue-on-error hides the failure from the job, not from the step.
+          test "$FAIL_OUTCOME" = "failure"
+          test "$FAIL_CONCLUSION" = "failure"
+          echo "$FAIL" | jq -e '
+            .conclusion == "failure"
+            and (has("checkout") | not)
+            and (.operations | length) == 2
+            and .operations[0].exitCode == 3
+            and .operations[1].conclusion == "success"'
+
+      - name: Check that no git credentials were left behind
+        run: "! git config --get-regexp '^http\\..*\\.extraheader$'"
 
       # Validate each payload against the document it names in `$schema`, read
-      # from THIS checkout — so a payload naming a document nobody committed,
-      # or a committed document the payload no longer satisfies, fails here.
+      # from THIS checkout, so a payload naming a document nobody committed, or
+      # a committed document the payload no longer satisfies, fails here.
       - name: Validate the result payloads against the committed schema
         env:
-          RESULT: ${{ steps.demo.outputs.result }}
-          REHEARSAL: ${{ steps.rehearsal.outputs.result }}
+          PASS: ${{ steps.pass.outputs.result }}
+          FAIL: ${{ steps.fail.outputs.result }}
         run: |
-          for payload in "$RESULT" "$REHEARSAL"; do
-            url="$(echo "$payload" | jq -r '.["$schema"]')"
-            # https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path> -> <path>
-            document="$(echo "$url" | sed -E 's#^https://raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+/##')"
-            test -f "$document" || { echo "::error::\$schema names $url, but $document is not committed"; exit 1; }
-            echo "$payload" > "$RUNNER_TEMP/result.json"
-            pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
+          for payload in "$PASS" "$FAIL"; do
+            bash lib/scripts/validate-result.sh <<<"$payload"
           done
+
+      # The first run of the kit's archive path on a Linux runner: the tool cache
+      # first, a download on a miss, GNU tar for Node and unzip for Bun and Deno,
+      # and a check that each binary reports the version the plan asked for. No
+      # checkout and no token. Each command fails unless its runtime prints
+      # exactly the planned version, so a runtime that is merely on the PATH (the
+      # runner image carries its own Node) cannot pass. It comes after the first
+      # two plans on purpose: a download that fails here cannot mask their checks.
+      - name: Run a plan that sets up three runtimes
+        id: runtimes
+        uses: ./.github/actions/local
+        with:
+          plan: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-runtimes",
+              "setup": {
+                "runtimes": [
+                  { "name": "node", "version": "26.14.0" },
+                  { "name": "bun", "version": "1.4.5" },
+                  { "name": "deno", "version": "2.9.9" }
+                ]
+              },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "node",
+                  "name": "Node is the planned version",
+                  "command": "test \"$(node --version)\" = \"v26.14.0\""
+                },
+                {
+                  "kind": "run",
+                  "id": "bun",
+                  "name": "Bun is the planned version",
+                  "command": "test \"$(bun --version)\" = \"1.4.5\""
+                },
+                {
+                  "kind": "run",
+                  "id": "deno",
+                  "name": "Deno is the planned version",
+                  "command": "test \"$(deno --version | awk 'NR == 1 { print $2 }')\" = \"2.9.9\""
+                }
+              ]
+            }
+
+      - name: Assert the runtimes result
+        env:
+          RUNTIMES_CONCLUSION: ${{ steps.runtimes.outputs.conclusion }}
+          RUNTIMES: ${{ steps.runtimes.outputs.result }}
+        run: |
+          test "$RUNTIMES_CONCLUSION" = "success"
+          echo "$RUNTIMES" | jq -e '
+            .conclusion == "success"
+            and (.phases | map(.name + ":" + .conclusion)) == ["plan:success", "setup:success", "operations:success"]
+            and (.setup.runtimes | map(.name + " " + .version)) == ["node 26.14.0", "bun 1.4.5", "deno 2.9.9"]
+            and (.operations | length) == 3
+            and all(.operations[]; .conclusion == "success")'
+
+      - name: Validate the runtimes result payload against the committed schema
+        env:
+          RUNTIMES: ${{ steps.runtimes.outputs.result }}
+        run: |
+          bash lib/scripts/validate-result.sh <<<"$RUNTIMES"
+
+      # A checkout and a runtime in one plan: the order the action owns (the checkout, then the setup,
+      # then the operations) on a real runner. The first command proves the checkout repaired the
+      # damage done by the step before it and the second that HEAD is this commit. The third fails unless
+      # `node` prints exactly the planned version, which the runner image's own Node (a different version)
+      # cannot do. Node 26.14.0 is the version the step above installed, so this step finds it in the
+      # tool cache.
+      - name: Damage the workspace so that only a checkout repairs it
+        run: |
+          rm LICENSE
+          echo "not in the commit" >> docs/README.md
+          if git diff --quiet HEAD; then echo "::error::the workspace was not damaged"; exit 1; fi
+
+      - name: Run a plan that checks out this commit and sets up node
+        id: pinned
+        uses: ./.github/actions/local
+        with:
+          plan: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-pinned",
+              "checkout": { "ref": "${{ github.ref }}", "sha": "${{ github.sha }}" },
+              "setup": { "runtimes": [{ "name": "node", "version": "26.14.0" }] },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "workspace",
+                  "name": "The checkout repaired the damaged workspace",
+                  "command": "test -f LICENSE && git diff --quiet HEAD"
+                },
+                {
+                  "kind": "run",
+                  "id": "commit",
+                  "name": "HEAD is the planned commit",
+                  "command": "test \"$(git rev-parse HEAD)\" = \"${{ github.sha }}\""
+                },
+                {
+                  "kind": "run",
+                  "id": "node",
+                  "name": "Node is the planned version",
+                  "command": "test \"$(node --version)\" = \"v26.14.0\""
+                }
+              ]
+            }
+
+      - name: Assert the pinned plan result
+        env:
+          PINNED_CONCLUSION: ${{ steps.pinned.outputs.conclusion }}
+          PINNED: ${{ steps.pinned.outputs.result }}
+          SHA: ${{ github.sha }}
+        run: |
+          test "$PINNED_CONCLUSION" = "success"
+          echo "$PINNED" | jq -e --arg sha "$SHA" '
+            .conclusion == "success"
+            and (.phases | map(.name + ":" + .conclusion)) == ["plan:success", "checkout:success", "setup:success", "operations:success"]
+            and .checkout.sha == $sha
+            and (.setup.runtimes | map(.name + " " + .version)) == ["node 26.14.0"]
+            and (.operations | length) == 3
+            and all(.operations[]; .conclusion == "success")'
+
+      - name: Validate the pinned plan result payload against the committed schema
+        env:
+          PINNED: ${{ steps.pinned.outputs.result }}
+        run: |
+          bash lib/scripts/validate-result.sh <<<"$PINNED"
+
+      # The pinned plan is a second checkout with a token: the same check as above, again.
+      - name: Check that no git credentials were left behind by the second checkout
+        run: "! git config --get-regexp '^http\\..*\\.extraheader$'"
+
+      # The package manager, the kit's registry path: the tarball for pnpm and the native binary it
+      # overlays, then a check that the installed pnpm reports the planned version. The wrong-integrity
+      # plans run first so that the first contact with pnpm 12.10.1 is a plain fresh download. The order
+      # does not change what they show: a record never vouches for an integrity it does not hold, so a wrong
+      # integrity run after the right one is also a download again and ends in the same refusal. Nothing is
+      # cached when the integrity does not match. 128 zeros after `sha512.` is the right form (so the plan
+      # decodes) and the wrong digest.
+      #
+      # The integrity is checked against the package the plan names. For pnpm 12 the native binary the
+      # shim runs is checked against the registry's own record instead, which no plan integrity covers.
+      #
+      # Two steps run the same plan. The first (`uses:`) is how a workflow runs the action, and its
+      # outputs are asserted below. The second runs the bundle directly, because a step that merely
+      # fails proves nothing about why: it reads the log and fails unless setup was refused for the
+      # integrity the plan gave and for no other reason.
+      - name: Run a plan whose package manager integrity does not match
+        id: pnpm-bad
+        continue-on-error: true
+        uses: ./.github/actions/local
+        with:
+          plan: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-pnpm-bad-integrity",
+              "setup": {
+                "runtimes": [{ "name": "node", "version": "26.14.0" }],
+                "packageManager": {
+                  "name": "pnpm",
+                  "version": "12.10.1",
+                  "integrity": "sha512.00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                }
+              },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "never-runs",
+                  "name": "Skipped: setup failed",
+                  "command": "true"
+                }
+              ]
+            }
+
+      - name: Run the same plan directly and require the integrity as the reason
+        id: pnpm-bad-why
+        continue-on-error: true
+        env:
+          INPUT_PLAN: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-pnpm-bad-integrity",
+              "setup": {
+                "runtimes": [{ "name": "node", "version": "26.14.0" }],
+                "packageManager": {
+                  "name": "pnpm",
+                  "version": "12.10.1",
+                  "integrity": "sha512.00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                }
+              },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "never-runs",
+                  "name": "Skipped: setup failed",
+                  "command": "true"
+                }
+              ]
+            }
+        run: |
+          set +e
+          node .github/actions/local/dist/main.js > "$RUNNER_TEMP/bad-integrity.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/bad-integrity.log"
+          test "$status" -ne 0 || { echo "the action succeeded; it should have refused the integrity"; exit 1; }
+          # The message for the integrity the plan gave, and none of the other two integrity
+          # messages and no other failure: any other reason for the setup failure fails this step.
+          grep -F "the downloaded package does not match the integrity the plan gave (integrityMismatch)" "$RUNNER_TEMP/bad-integrity.log"
+          # (`! grep` would not do: bash -e ignores a negated command.)
+          for other in "the registry published" "could not be verified"; do
+            if grep -F "$other" "$RUNNER_TEMP/bad-integrity.log"; then
+              echo "::error::setup failed for another integrity reason: $other"
+              exit 1
+            fi
+          done
+
+      # The integrity is the one corepack records for pnpm 12.10.1: the sha512 `dist.integrity` the npm
+      # registry publishes for the package (`npm view pnpm@12.10.1 dist.integrity`, base64), written in
+      # corepack's `sha512.<hex>` form (the text after the `+` in a `packageManager` field). The
+      # install checks the downloaded package against it. The command fails unless `pnpm` is the one
+      # installed into the tool cache and prints exactly the planned version, so a pnpm already on the
+      # runner's PATH cannot pass.
+      - name: Run a plan that sets up node and pnpm
+        id: pnpm
+        uses: ./.github/actions/local
+        with:
+          plan: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-pnpm",
+              "setup": {
+                "runtimes": [{ "name": "node", "version": "26.14.0" }],
+                "packageManager": {
+                  "name": "pnpm",
+                  "version": "12.10.1",
+                  "integrity": "sha512.ba40a37eb1a370d60fea8c4cf1d364c13bcccef518e98ad2bcee954f539d38da37458e58261a3fa55e06523450ea0ffff9f497b135be41f2c15c1642bacace6c"
+                }
+              },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "pnpm",
+                  "name": "pnpm is the planned version, from the tool cache",
+                  "command": "test \"$(pnpm --version)\" = \"12.10.1\" && case \"$(command -v pnpm)\" in \"$RUNNER_TOOL_CACHE\"/*) ;; *) echo \"pnpm is not from the tool cache: $(command -v pnpm)\"; exit 1 ;; esac"
+                }
+              ]
+            }
+
+      # No integrity: the version alone pins the download and nothing is checked, so the result says
+      # `verified: false`. The kit prints no warning for it (a pin with no integrity is the normal case,
+      # and pnpm 12 writes none by default); the line is a debug one. npm is a different package from the
+      # pnpm above, so this is a real install with no integrity and not a tool-cache hit. The bundle runs
+      # directly so the log can be read: the step fails if a line says the pin was not verified, and the
+      # result's `verified` is asserted below. The entry this install writes has no integrity record,
+      # which the step after the next one depends on.
+      - name: Run a plan whose npm has no integrity
+        id: pnpm-bare
+        env:
+          INPUT_PLAN: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-npm-no-integrity",
+              "setup": {
+                "runtimes": [{ "name": "node", "version": "26.14.0" }],
+                "packageManager": { "name": "npm", "version": "12.2.3" }
+              },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "npm",
+                  "name": "npm is the planned version",
+                  "command": "test \"$(npm --version)\" = \"12.2.3\""
+                }
+              ]
+            }
+        run: |
+          set +e
+          node .github/actions/local/dist/main.js > "$RUNNER_TEMP/no-integrity.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/no-integrity.log"
+          test "$status" -eq 0
+          # (`! grep` would not do: bash -e ignores a negated command.)
+          if grep -F "carries no integrity hash" "$RUNNER_TEMP/no-integrity.log"; then
+            echo "::error::the kit printed a line about a pin with no integrity; it is a debug line only"
+            exit 1
+          fi
+
+      # The same pnpm plan again, with the same pin and integrity as "Run a plan that sets up node and
+      # pnpm": the entry that run put in the tool cache holds a record of the integrity, so this is a hit
+      # and nothing is downloaded, and the result says `verified: true`. The signals that it was a hit,
+      # none of them timing: the kit logs no "reinstalling it over" line (it logs one when a hit is
+      # refused), and the record file is the very file the first run wrote (same inode and modification
+      # time), where a download again replaces the whole entry. The record is a note of what was verified
+      # when the entry was installed, not a re-hash.
+      - name: Run the same pnpm plan again, a tool-cache hit
+        id: pnpm-hit
+        env:
+          INPUT_PLAN: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-pnpm-hit",
+              "setup": {
+                "runtimes": [{ "name": "node", "version": "26.14.0" }],
+                "packageManager": {
+                  "name": "pnpm",
+                  "version": "12.10.1",
+                  "integrity": "sha512.ba40a37eb1a370d60fea8c4cf1d364c13bcccef518e98ad2bcee954f539d38da37458e58261a3fa55e06523450ea0ffff9f497b135be41f2c15c1642bacace6c"
+                }
+              },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "pnpm",
+                  "name": "pnpm is the planned version, from the tool cache",
+                  "command": "test \"$(pnpm --version)\" = \"12.10.1\" && case \"$(command -v pnpm)\" in \"$RUNNER_TOOL_CACHE\"/*) ;; *) echo \"pnpm is not from the tool cache: $(command -v pnpm)\"; exit 1 ;; esac"
+                }
+              ]
+            }
+        run: |
+          record="$(find "$RUNNER_TOOL_CACHE/pnpm/12.10.1" -name .effected-integrity.json)"
+          test -n "$record" || { echo "::error::the first pnpm install left no integrity record"; exit 1; }
+          test "$(printf '%s\n' "$record" | wc -l)" -eq 1
+          before="$(stat -c '%i %Y' "$record")"
+          set +e
+          node .github/actions/local/dist/main.js > "$RUNNER_TEMP/pnpm-hit.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/pnpm-hit.log"
+          test "$status" -eq 0
+          test "$(stat -c '%i %Y' "$record")" = "$before" || { echo "::error::the record was rewritten: the entry was installed again"; exit 1; }
+          if grep -F "reinstalling it over" "$RUNNER_TEMP/pnpm-hit.log"; then
+            echo "::error::the kit refused the cached entry and installed it again"
+            exit 1
+          fi
+
+      # npm 12.2.3 is in the tool cache from "Run a plan whose npm has no integrity", which gave none, so
+      # the entry has no record of one. A plan that now names npm 12.2.3 WITH its real integrity (the
+      # sha512 `dist.integrity` the registry publishes, `npm view npm@12.2.3 dist.integrity`, base64,
+      # written in corepack's `sha512.<hex>` form) must not take that entry on its word: the kit logs that
+      # the entry holds no record and installs it again, the install checks the package against the
+      # integrity, and the result says `verified: true`. The entry then holds the record. Before and after
+      # are read from the entry itself; a record that is there before would make this a hit and the step
+      # fails.
+      - name: Run a plan that names the installed npm with its integrity
+        id: npm-record
+        env:
+          INPUT_PLAN: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-npm-integrity-no-record",
+              "setup": {
+                "runtimes": [{ "name": "node", "version": "26.14.0" }],
+                "packageManager": {
+                  "name": "npm",
+                  "version": "12.2.3",
+                  "integrity": "sha512.a2f98d4517bbe89bdca7513a88e78f43a1fd66be1730eaea81f69e18d86d46f3f75d29762e8fdaf42d4de7f8d194b2ebb2a09e9bfa268067591e96796baca7d5"
+                }
+              },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "npm",
+                  "name": "npm is the planned version",
+                  "command": "test \"$(npm --version)\" = \"12.2.3\""
+                }
+              ]
+            }
+        run: |
+          entry="$RUNNER_TOOL_CACHE/npm/12.2.3"
+          test -d "$entry" || { echo "::error::npm 12.2.3 is not in the tool cache; the earlier step did not install it"; exit 1; }
+          record="$(find "$entry" -name .effected-integrity.json)"
+          if [ -n "$record" ]; then
+            jq -e 'has("package") | not' "$record" || { echo "::error::the entry already holds a record of an integrity"; exit 1; }
+          fi
+          set +e
+          node .github/actions/local/dist/main.js > "$RUNNER_TEMP/npm-record.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/npm-record.log"
+          test "$status" -eq 0
+          grep -F "holds no record of the integrity this install was given; reinstalling it over" "$RUNNER_TEMP/npm-record.log"
+          record="$(find "$entry" -name .effected-integrity.json)"
+          test -n "$record" || { echo "::error::the install left no integrity record"; exit 1; }
+          jq -e --arg integrity "sha512.a2f98d4517bbe89bdca7513a88e78f43a1fd66be1730eaea81f69e18d86d46f3f75d29762e8fdaf42d4de7f8d194b2ebb2a09e9bfa268067591e96796baca7d5" '.package == $integrity' "$record"
+
+      - name: Assert the package manager results
+        env:
+          PNPM_CONCLUSION: ${{ steps.pnpm.outputs.conclusion }}
+          PNPM: ${{ steps.pnpm.outputs.result }}
+          BAD_OUTCOME: ${{ steps.pnpm-bad.outcome }}
+          BAD_CONCLUSION: ${{ steps.pnpm-bad.outputs.conclusion }}
+          BAD: ${{ steps.pnpm-bad.outputs.result }}
+          BAD_WHY_OUTCOME: ${{ steps.pnpm-bad-why.outcome }}
+          BARE_CONCLUSION: ${{ steps.pnpm-bare.outputs.conclusion }}
+          BARE: ${{ steps.pnpm-bare.outputs.result }}
+          HIT_CONCLUSION: ${{ steps.pnpm-hit.outputs.conclusion }}
+          HIT: ${{ steps.pnpm-hit.outputs.result }}
+          RECORD_CONCLUSION: ${{ steps.npm-record.outputs.conclusion }}
+          RECORD: ${{ steps.npm-record.outputs.result }}
+        run: |
+          test "$PNPM_CONCLUSION" = "success"
+          test "$BARE_CONCLUSION" = "success"
+          test "$HIT_CONCLUSION" = "success"
+          test "$RECORD_CONCLUSION" = "success"
+          # verified says whether anything was checked against the integrity the plan gave: no integrity
+          # is false, an integrity checked on a fresh download or matched by a record is true.
+          echo "$BARE" | jq -e '.setup.packageManager == { "name": "npm", "version": "12.2.3", "verified": false }'
+          echo "$HIT" | jq -e '
+            .conclusion == "success"
+            and .setup.packageManager == { "name": "pnpm", "version": "12.10.1", "integrity": "sha512.ba40a37eb1a370d60fea8c4cf1d364c13bcccef518e98ad2bcee954f539d38da37458e58261a3fa55e06523450ea0ffff9f497b135be41f2c15c1642bacace6c", "verified": true }' >/dev/null
+          echo "$RECORD" | jq -e '
+            .conclusion == "success"
+            and .setup.packageManager == { "name": "npm", "version": "12.2.3", "integrity": "sha512.a2f98d4517bbe89bdca7513a88e78f43a1fd66be1730eaea81f69e18d86d46f3f75d29762e8fdaf42d4de7f8d194b2ebb2a09e9bfa268067591e96796baca7d5", "verified": true }' >/dev/null
+          echo "$PNPM" | jq -e '
+            .conclusion == "success"
+            and (.phases | map(.name + ":" + .conclusion)) == ["plan:success", "setup:success", "operations:success"]
+            and .setup.packageManager == { "name": "pnpm", "version": "12.10.1", "integrity": "sha512.ba40a37eb1a370d60fea8c4cf1d364c13bcccef518e98ad2bcee954f539d38da37458e58261a3fa55e06523450ea0ffff9f497b135be41f2c15c1642bacace6c", "verified": true }
+            and (.setup.runtimes | map(.name + " " + .version)) == ["node 26.14.0"]
+            and all(.operations[]; .conclusion == "success")'
+
+          # continue-on-error hides the failure from the job, not from the step: the setup phase failed,
+          # the runtime finished before it, and no operation ran.
+          test "$BAD_OUTCOME" = "failure"
+          # The direct run is the one that read the log: it succeeds as a step only when setup was
+          # refused for the integrity the plan gave (its own failures are continue-on-error, so read
+          # its outcome, not the job's).
+          test "$BAD_WHY_OUTCOME" = "success"
+          test "$BAD_CONCLUSION" = "failure"
+          echo "$BAD" | jq -e '
+            .conclusion == "failure"
+            and (.phases | map(.name + ":" + .conclusion)) == ["plan:success", "setup:failure"]
+            and (.setup.runtimes | map(.name + " " + .version)) == ["node 26.14.0"]
+            and (.setup | has("packageManager") | not)
+            and all(.operations[]; .conclusion == "skipped")'
+
+      - name: Validate the package manager result payloads against the committed schema
+        env:
+          PNPM: ${{ steps.pnpm.outputs.result }}
+          BAD: ${{ steps.pnpm-bad.outputs.result }}
+          BARE: ${{ steps.pnpm-bare.outputs.result }}
+          HIT: ${{ steps.pnpm-hit.outputs.result }}
+          RECORD: ${{ steps.npm-record.outputs.result }}
+        run: |
+          for payload in "$PNPM" "$BAD" "$BARE" "$HIT" "$RECORD"; do
+            bash lib/scripts/validate-result.sh <<<"$payload"
+          done
+
+      # The dependency install, on a real runner with the real pnpm 12.10.1. The project is the small
+      # fixture in .github/fixtures/install-pnpm (one dependency, no lifecycle scripts, its own lockfile),
+      # copied under RUNNER_TEMP so the install writes nothing into this checkout. This repository's own
+      # lockfile is not installed here: it cannot install on a runner while the kit is linked.
+      #
+      # Both steps run the bundle directly because `uses:` runs it in the job's workspace, and the project
+      # to install is the copy. `GITHUB_WORKSPACE` is set on the command line: a step-level `env:` cannot
+      # override it. The operation fails unless the dependency resolves from the copy's `node_modules`.
+      - name: Run a plan that installs a project's dependencies
+        id: install
+        env:
+          INPUT_PLAN: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-install-pnpm",
+              "setup": {
+                "runtimes": [{ "name": "node", "version": "26.14.0" }],
+                "packageManager": {
+                  "name": "pnpm",
+                  "version": "12.10.1",
+                  "integrity": "sha512.ba40a37eb1a370d60fea8c4cf1d364c13bcccef518e98ad2bcee954f539d38da37458e58261a3fa55e06523450ea0ffff9f497b135be41f2c15c1642bacace6c"
+                },
+                "install": { "mode": "frozen", "ignoreScripts": true }
+              },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "resolves",
+                  "name": "The dependency resolves from node_modules",
+                  "command": "test \"$(node -p \"require('ms')(60000)\")\" = \"1m\" && case \"$(node -p \"require.resolve('ms')\")\" in \"$PWD\"/node_modules/*) ;; *) echo \"ms does not resolve from node_modules\"; exit 1 ;; esac"
+                }
+              ]
+            }
+        run: |
+          fixture="$RUNNER_TEMP/install-pnpm"
+          rm -rf "$fixture"
+          cp -R .github/fixtures/install-pnpm "$fixture"
+          GITHUB_WORKSPACE="$fixture" node .github/actions/local/dist/main.js
+
+      # The same plan over a project whose package.json the lockfile no longer matches: the frozen install
+      # must refuse it, the setup phase must fail with every operation skipped, and the step passes only
+      # when the log holds the install's message and pnpm's own reason for refusing the lockfile, so setup
+      # (or the install) failing for any other reason fails it.
+      - name: Run the same plan over a lockfile that is out of date
+        id: install-stale
+        env:
+          INPUT_PLAN: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-install-pnpm-stale",
+              "setup": {
+                "runtimes": [{ "name": "node", "version": "26.14.0" }],
+                "packageManager": {
+                  "name": "pnpm",
+                  "version": "12.10.1",
+                  "integrity": "sha512.ba40a37eb1a370d60fea8c4cf1d364c13bcccef518e98ad2bcee954f539d38da37458e58261a3fa55e06523450ea0ffff9f497b135be41f2c15c1642bacace6c"
+                },
+                "install": { "mode": "frozen", "ignoreScripts": true }
+              },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "resolves",
+                  "name": "The dependency resolves from node_modules",
+                  "command": "test \"$(node -p \"require('ms')(60000)\")\" = \"1m\" && case \"$(node -p \"require.resolve('ms')\")\" in \"$PWD\"/node_modules/*) ;; *) echo \"ms does not resolve from node_modules\"; exit 1 ;; esac"
+                }
+              ]
+            }
+        run: |
+          fixture="$RUNNER_TEMP/install-pnpm-stale"
+          rm -rf "$fixture"
+          cp -R .github/fixtures/install-pnpm "$fixture"
+          jq '.dependencies["is-number"] = "7.0.0"' "$fixture/package.json" > "$fixture/package.json.new"
+          mv "$fixture/package.json.new" "$fixture/package.json"
+          set +e
+          GITHUB_WORKSPACE="$fixture" node .github/actions/local/dist/main.js > "$RUNNER_TEMP/install-stale.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/install-stale.log"
+          test "$status" -ne 0 || { echo "the action succeeded; the frozen install should have refused the lockfile"; exit 1; }
+          grep -F "\`pnpm install --frozen-lockfile --ignore-scripts\` exited with exit code" "$RUNNER_TEMP/install-stale.log"
+          # pnpm's own reason for it: a registry, store or config failure would also exit non-zero.
+          grep -F "ERR_PNPM_OUTDATED_LOCKFILE" "$RUNNER_TEMP/install-stale.log"
+
+      # A project that pins ANOTHER pnpm (12.28.0, `devEngines.packageManager` with `onFail: "download"`) than
+      # the plan's. pnpm 12 would download that version and hand the install to it, so the pnpm the action
+      # installed and checked would not be the one that ran. The install sets `pnpm_config_pm_on_fail=error`,
+      # so pnpm 12.10.1 refuses: the step passes only when pnpm's own reason is in the log, pnpm 12.10.1 is the
+      # one that answered, and no 12.28.0 ran or was downloaded into pnpm's data directory.
+      - name: Run the same plan over a project that pins another pnpm
+        id: install-pin
+        env:
+          INPUT_PLAN: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-install-pnpm-pin",
+              "setup": {
+                "runtimes": [{ "name": "node", "version": "26.14.0" }],
+                "packageManager": {
+                  "name": "pnpm",
+                  "version": "12.10.1",
+                  "integrity": "sha512.ba40a37eb1a370d60fea8c4cf1d364c13bcccef518e98ad2bcee954f539d38da37458e58261a3fa55e06523450ea0ffff9f497b135be41f2c15c1642bacace6c"
+                },
+                "install": { "mode": "frozen", "ignoreScripts": true }
+              },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "resolves",
+                  "name": "The dependency resolves from node_modules",
+                  "command": "test \"$(node -p \"require('ms')(60000)\")\" = \"1m\""
+                }
+              ]
+            }
+        run: |
+          fixture="$RUNNER_TEMP/install-pnpm-pin"
+          rm -rf "$fixture"
+          cp -R .github/fixtures/install-pnpm "$fixture"
+          jq '.devEngines = { "packageManager": { "name": "pnpm", "version": "12.28.0", "onFail": "download" } }' "$fixture/package.json" > "$fixture/package.json.new"
+          mv "$fixture/package.json.new" "$fixture/package.json"
+          set +e
+          GITHUB_WORKSPACE="$fixture" node .github/actions/local/dist/main.js > "$RUNNER_TEMP/install-pin.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/install-pin.log"
+          test "$status" -ne 0 || { echo "the action succeeded; pnpm 12.10.1 should have refused the project's pin"; exit 1; }
+          grep -F "\`pnpm install --frozen-lockfile --ignore-scripts\` exited with exit code" "$RUNNER_TEMP/install-pin.log"
+          grep -F "ERR_PNPM_BAD_PM_VERSION" "$RUNNER_TEMP/install-pin.log"
+          grep -F "This project is configured to use 12.28.0 of pnpm" "$RUNNER_TEMP/install-pin.log"
+          grep -F "v12.10.1" "$RUNNER_TEMP/install-pin.log"
+          if grep -E "using pnpm v12\.28\.0" "$RUNNER_TEMP/install-pin.log"; then echo "pnpm 12.28.0 ran the install"; exit 1; fi
+          # A switched pnpm is downloaded into pnpm's own data directory (probed on 12.10.1: under
+          # `<data>/pnpm/package-manager-store/.../12.28.0`), never the tool cache. The directory must exist
+          # (the earlier steps ran pnpm 12.10.1 and put its store there), or the check below looks nowhere.
+          pnpm_data="${XDG_DATA_HOME:-$HOME/.local/share}/pnpm"
+          test -d "$pnpm_data" || { echo "pnpm's data directory $pnpm_data does not exist; the check below would look nowhere"; exit 1; }
+          if find "$pnpm_data" -path "*12.28.0*" | grep -q .; then echo "pnpm 12.28.0 was downloaded into $pnpm_data"; exit 1; fi
+
+      - name: Assert the install results
+        env:
+          INSTALL_CONCLUSION: ${{ steps.install.outputs.conclusion }}
+          INSTALL: ${{ steps.install.outputs.result }}
+          STALE_CONCLUSION: ${{ steps.install-stale.outputs.conclusion }}
+          STALE: ${{ steps.install-stale.outputs.result }}
+          PIN_CONCLUSION: ${{ steps.install-pin.outputs.conclusion }}
+          PIN: ${{ steps.install-pin.outputs.result }}
+        run: |
+          test "$INSTALL_CONCLUSION" = "success"
+          echo "$INSTALL" | jq -e '
+            .conclusion == "success"
+            and (.phases | map(.name + ":" + .conclusion)) == ["plan:success", "setup:success", "operations:success"]
+            and (.setup.runtimes | map(.name + " " + .version)) == ["node 26.14.0"]
+            and (.setup.packageManager | .name + " " + .version) == "pnpm 12.10.1"
+            and .setup.install == { "mode": "frozen", "ignoreScripts": true, "cache": "off" }
+            and all(.operations[]; .conclusion == "success")'
+
+          test "$STALE_CONCLUSION" = "failure"
+          echo "$STALE" | jq -e '
+            .conclusion == "failure"
+            and (.phases | map(.name + ":" + .conclusion)) == ["plan:success", "setup:failure"]
+            and (.setup.runtimes | map(.name + " " + .version)) == ["node 26.14.0"]
+            and (.setup.packageManager | .name + " " + .version) == "pnpm 12.10.1"
+            and (.setup | has("install") | not)
+            and all(.operations[]; .conclusion == "skipped")'
+
+          test "$PIN_CONCLUSION" = "failure"
+          echo "$PIN" | jq -e '
+            .conclusion == "failure"
+            and (.phases | map(.name + ":" + .conclusion)) == ["plan:success", "setup:failure"]
+            and (.setup.packageManager | .name + " " + .version) == "pnpm 12.10.1"
+            and (.setup | has("install") | not)
+            and all(.operations[]; .conclusion == "skipped")'
+
+      - name: Validate the install result payloads against the committed schema
+        env:
+          INSTALL: ${{ steps.install.outputs.result }}
+          STALE: ${{ steps.install-stale.outputs.result }}
+          PIN: ${{ steps.install-pin.outputs.result }}
+        run: |
+          for payload in "$INSTALL" "$STALE" "$PIN"; do
+            bash lib/scripts/validate-result.sh <<<"$payload"
+          done
+
+  # The dependency cache, on a real runner against the real Actions cache service: the one place the
+  # restore, the save in `post` and the service's own rules (entries are immutable, restore keys are
+  # prefixes) meet. The unit and bundle suites run the same code against doubles. Each job runs the bundle
+  # through `uses:` because the cache is reachable only from a `uses:` step, never from `run:`. The three
+  # jobs run in order under one namespace per run attempt, and the last job deletes what they saved.
+  # `act` has no cache service, so run `act -j test` locally; these jobs are for the runner.
+  #
+  # Re-run ALL jobs of this chain, never only the failed ones. The namespace carries the run attempt, so a
+  # re-run of one job looks under a namespace the earlier jobs never wrote to (and the first attempt's cleanup has
+  # deleted its entries anyway): `cache-restore` would see a miss and fail for a reason that is not a bug.
+
+  # Nothing is cached under this run's namespace: a miss, the install fills the store, and `post` saves it.
+  cache-save:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NAMESPACE: t${{ github.run_id }}a${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: action
+          persist-credentials: false
+
+      - name: Put the fixture project in the workspace
+        run: cp -R action/.github/fixtures/install-pnpm/. .
+
+      - name: Run a plan that installs with the cache
+        id: plan
+        uses: ./action/.github/actions/local
+        with:
+          plan: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-cache-save",
+              "setup": {
+                "runtimes": [{ "name": "node", "version": "26.14.0" }],
+                "packageManager": {
+                  "name": "pnpm",
+                  "version": "12.10.1",
+                  "integrity": "sha512.ba40a37eb1a370d60fea8c4cf1d364c13bcccef518e98ad2bcee954f539d38da37458e58261a3fa55e06523450ea0ffff9f497b135be41f2c15c1642bacace6c"
+                },
+                "install": { "mode": "frozen", "ignoreScripts": true }
+              },
+              "cache": { "write": "${{ env.NAMESPACE }}", "read": [] },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "resolves",
+                  "name": "The dependency resolves from node_modules",
+                  "command": "case \"$(node -p \"require.resolve('ms')\")\" in \"$PWD\"/node_modules/*) ;; *) echo \"ms does not resolve from node_modules\"; exit 1 ;; esac"
+                }
+              ]
+            }
+
+      - name: Assert the cache outcome is miss
+        env:
+          CONCLUSION: ${{ steps.plan.outputs.conclusion }}
+          RESULT: ${{ steps.plan.outputs.result }}
+        run: |
+          test "$CONCLUSION" = "success" || { echo "::error::expected conclusion success, got $CONCLUSION"; exit 1; }
+          got="$(echo "$RESULT" | jq -r '.setup.install.cache')"
+          test "$got" = "miss" || { echo "::error::expected setup.install.cache miss, got $got"; exit 1; }
+          echo "$RESULT" | jq -e '
+            (.phases | map(.name + ":" + .conclusion)) == ["plan:success", "setup:success", "operations:success"]
+            and (.setup.packageManager | .name + " " + .version) == "pnpm 12.10.1"
+            and .setup.install.mode == "frozen"' || { echo "::error::unexpected result: $RESULT"; exit 1; }
+
+      - name: Validate the result payload against the committed schema
+        env:
+          RESULT: ${{ steps.plan.outputs.result }}
+        run: |
+          bash action/lib/scripts/validate-result.sh action/ <<<"$RESULT"
+
+  # The same project: the store `cache-save` saved is found under the exact key (the same OS, architecture, pnpm version and lockfile).
+  cache-restore:
+    needs: cache-save
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NAMESPACE: t${{ github.run_id }}a${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: action
+          persist-credentials: false
+
+      - name: Put the fixture project in the workspace
+        run: cp -R action/.github/fixtures/install-pnpm/. .
+
+      - name: Run a plan that installs with the cache
+        id: plan
+        uses: ./action/.github/actions/local
+        with:
+          plan: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-cache-restore",
+              "setup": {
+                "runtimes": [{ "name": "node", "version": "26.14.0" }],
+                "packageManager": {
+                  "name": "pnpm",
+                  "version": "12.10.1",
+                  "integrity": "sha512.ba40a37eb1a370d60fea8c4cf1d364c13bcccef518e98ad2bcee954f539d38da37458e58261a3fa55e06523450ea0ffff9f497b135be41f2c15c1642bacace6c"
+                },
+                "install": { "mode": "frozen", "ignoreScripts": true }
+              },
+              "cache": { "write": "${{ env.NAMESPACE }}", "read": [] },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "resolves",
+                  "name": "The dependency resolves from node_modules",
+                  "command": "case \"$(node -p \"require.resolve('ms')\")\" in \"$PWD\"/node_modules/*) ;; *) echo \"ms does not resolve from node_modules\"; exit 1 ;; esac"
+                }
+              ]
+            }
+
+      - name: Assert the cache outcome is exact
+        env:
+          CONCLUSION: ${{ steps.plan.outputs.conclusion }}
+          RESULT: ${{ steps.plan.outputs.result }}
+        run: |
+          test "$CONCLUSION" = "success" || { echo "::error::expected conclusion success, got $CONCLUSION"; exit 1; }
+          got="$(echo "$RESULT" | jq -r '.setup.install.cache')"
+          test "$got" = "exact" || { echo "::error::expected setup.install.cache exact, got $got"; exit 1; }
+          echo "$RESULT" | jq -e '
+            (.phases | map(.name + ":" + .conclusion)) == ["plan:success", "setup:success", "operations:success"]
+            and (.setup.packageManager | .name + " " + .version) == "pnpm 12.10.1"
+            and .setup.install.mode == "frozen"' || { echo "::error::unexpected result: $RESULT"; exit 1; }
+
+      - name: Validate the result payload against the committed schema
+        env:
+          RESULT: ${{ steps.plan.outputs.result }}
+        run: |
+          bash action/lib/scripts/validate-result.sh action/ <<<"$RESULT"
+
+  # A project with one more dependency, so another lockfile and another key: the older store is restored through the restore key (partial), the install grows it, and `post` saves it under the new key.
+  cache-grow:
+    needs: cache-restore
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NAMESPACE: t${{ github.run_id }}a${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: action
+          persist-credentials: false
+
+      - name: Put the fixture project in the workspace
+        run: cp -R action/.github/fixtures/install-pnpm-grown/. .
+
+      - name: Run a plan that installs with the cache
+        id: plan
+        uses: ./action/.github/actions/local
+        with:
+          plan: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-cache-grow",
+              "setup": {
+                "runtimes": [{ "name": "node", "version": "26.14.0" }],
+                "packageManager": {
+                  "name": "pnpm",
+                  "version": "12.10.1",
+                  "integrity": "sha512.ba40a37eb1a370d60fea8c4cf1d364c13bcccef518e98ad2bcee954f539d38da37458e58261a3fa55e06523450ea0ffff9f497b135be41f2c15c1642bacace6c"
+                },
+                "install": { "mode": "frozen", "ignoreScripts": true }
+              },
+              "cache": { "write": "${{ env.NAMESPACE }}", "read": [] },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "resolves",
+                  "name": "The dependency resolves from node_modules",
+                  "command": "case \"$(node -p \"require.resolve('ms')\")\" in \"$PWD\"/node_modules/*) ;; *) echo \"ms does not resolve from node_modules\"; exit 1 ;; esac"
+                }
+              ]
+            }
+
+      - name: Assert the cache outcome is partial
+        env:
+          CONCLUSION: ${{ steps.plan.outputs.conclusion }}
+          RESULT: ${{ steps.plan.outputs.result }}
+        run: |
+          test "$CONCLUSION" = "success" || { echo "::error::expected conclusion success, got $CONCLUSION"; exit 1; }
+          got="$(echo "$RESULT" | jq -r '.setup.install.cache')"
+          test "$got" = "partial" || { echo "::error::expected setup.install.cache partial, got $got"; exit 1; }
+          echo "$RESULT" | jq -e '
+            (.phases | map(.name + ":" + .conclusion)) == ["plan:success", "setup:success", "operations:success"]
+            and (.setup.packageManager | .name + " " + .version) == "pnpm 12.10.1"
+            and .setup.install.mode == "frozen"' || { echo "::error::unexpected result: $RESULT"; exit 1; }
+
+      - name: Validate the result payload against the committed schema
+        env:
+          RESULT: ${{ steps.plan.outputs.result }}
+        run: |
+          bash action/lib/scripts/validate-result.sh action/ <<<"$RESULT"
+
+  # This repository itself, installed by a plan on a real runner: its config dependencies (the pnpm plugins), its
+  # catalogs and several hundred packages, where the cache jobs above install a fixture with one dependency. The
+  # plan is built from `package.json` (the node and pnpm versions are never written twice), checks out this commit,
+  # sets up that node and that pnpm, runs a frozen install with the scripts skipped and the cache on, and its
+  # commands read what that left behind. It runs through `uses:` because the cache service is reachable from
+  # nothing else.
+  #
+  # The repository is checked out at the workspace root, as the `test` job does, and not under `action/` as the
+  # cache jobs do: this plan has a `checkout`, and the kit's checkout empties a workspace that holds no git
+  # repository, `action/` and the bundle `post` runs from with it (the runner needs the action's `post.js` after the
+  # job's last step). Here the bundle is a tracked file, so the plan's own checkout puts it back.
+  #
+  # `actions/checkout` has already left the job's commit there, so a step damages the tree first (as the `test` job
+  # does) and the plan's first operation fails unless its own checkout repaired it. That operation runs after the
+  # install, so it also fails if a frozen install changed a tracked file, which it should not.
+  #
+  # Its cache namespace is `r<run id>a<attempt>`, apart from the chain's `t<run id>a<attempt>`, so `cache-verify`
+  # (which lists the `t` namespace) never counts its entry, and `cache-cleanup` deletes it after `post` has saved it.
+  # It is a miss every time: a fresh namespace for every run and attempt. What `post` decides is `cache-verify`'s to
+  # prove, not this job's.
+  install-repo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NAMESPACE: r${{ github.run_id }}a${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # `actions/checkout` left this exact commit in the workspace, so a plan that only looked at it would pass
+      # whether or not its own checkout did anything. Damage the tree so that only the plan's checkout repairs it, as
+      # the `test` job does: the plan's first operation fails unless `LICENSE` is back and nothing differs from `HEAD`.
+      - name: Damage the workspace so that only a checkout repairs it
+        run: |
+          rm LICENSE
+          echo "not in the commit" >> docs/README.md
+          if git diff --quiet HEAD; then echo "::error::the workspace was not damaged"; exit 1; fi
+
+      # The two `error` checks fail the step when `package.json` no longer has the shape the plan is built from (and
+      # a missing key reads as an empty version), so a change to it fails here by name and not as a plan decode error.
+      - name: Build the plan from package.json
+        id: build
+        run: |
+          plan="$(jq -c -e --arg sha "$GITHUB_SHA" --arg ref "$GITHUB_REF" --arg namespace "$NAMESPACE" '
+            (.devEngines.runtime[0].version // "") as $node
+            | (.devEngines.packageManager.version // "") as $pnpm
+            | if .devEngines.runtime[0].name != "node" or ($node | type) != "string" or $node == ""
+                then error("devEngines.runtime[0] is not a node with a version") else . end
+            | if .devEngines.packageManager.name != "pnpm" or ($pnpm | type) != "string" or $pnpm == ""
+                then error("devEngines.packageManager is not a pnpm with a version") else . end
+            | {
+                "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+                id: "local-test-install-repo",
+                checkout: { ref: $ref, sha: $sha },
+                setup: {
+                  runtimes: [{ name: "node", version: $node }],
+                  packageManager: { name: "pnpm", version: $pnpm },
+                  install: { mode: "frozen", ignoreScripts: true }
+                },
+                cache: { write: $namespace, read: [$namespace] },
+                operations: [
+                  { kind: "run", id: "workspace", name: "The checkout repaired the damaged workspace",
+                    command: "test -f LICENSE && git diff --quiet HEAD" },
+                  { kind: "run", id: "node", name: "Node is the planned version",
+                    command: "test \"$(node --version)\" = \"v\($node)\"" },
+                  { kind: "run", id: "pnpm", name: "pnpm is the planned version",
+                    command: "test \"$(pnpm --version)\" = \"\($pnpm)\"" },
+                  { kind: "run", id: "vitest", name: "The install left vitest in node_modules",
+                    command: "test -x node_modules/.bin/vitest" },
+                  { kind: "run", id: "commit", name: "HEAD is the planned commit",
+                    command: "test \"$(git rev-parse HEAD)\" = \"\($sha)\"" }
+                ]
+              }' package.json)"
+          node="$(jq -r '.devEngines.runtime[0].version' package.json)"
+          pnpm="$(jq -r '.devEngines.packageManager.version' package.json)"
+          echo "node $node, pnpm $pnpm, namespace $NAMESPACE"
+          {
+            echo "plan=$plan"
+            echo "node=$node"
+            echo "pnpm=$pnpm"
+          } >>"$GITHUB_OUTPUT"
+
+      - name: Run a plan that installs this repository
+        id: plan
+        uses: ./.github/actions/local
+        with:
+          plan: ${{ steps.build.outputs.plan }}
+
+      - name: Assert the install result
+        env:
+          CONCLUSION: ${{ steps.plan.outputs.conclusion }}
+          RESULT: ${{ steps.plan.outputs.result }}
+          NODE: ${{ steps.build.outputs.node }}
+          PNPM: ${{ steps.build.outputs.pnpm }}
+        run: |
+          check() {
+            test "$2" = "$3" || { echo "::error::$1: expected $2, got $3"; exit 1; }
+            echo "$1: $3"
+          }
+          check "conclusion" "success" "$CONCLUSION"
+          check "phases" "plan:success checkout:success setup:success operations:success" \
+            "$(echo "$RESULT" | jq -r '.phases | map(.name + ":" + .conclusion) | join(" ")')"
+          check "runtimes" "node $NODE" "$(echo "$RESULT" | jq -r '.setup.runtimes | map(.name + " " + .version) | join(" ")')"
+          check "package manager" "pnpm $PNPM" "$(echo "$RESULT" | jq -r '.setup.packageManager | .name + " " + .version')"
+          check "verified" "false" "$(echo "$RESULT" | jq -c '.setup.packageManager.verified')"
+          check "install" '{"cache":"miss","ignoreScripts":true,"mode":"frozen"}' "$(echo "$RESULT" | jq -cS '.setup.install')"
+          check "operations" "workspace:success node:success pnpm:success vitest:success commit:success" \
+            "$(echo "$RESULT" | jq -r '.operations | map(.id + ":" + .conclusion) | join(" ")')"
+
+      - name: Validate the result payload against the committed schema
+        env:
+          RESULT: ${{ steps.plan.outputs.result }}
+        run: |
+          bash lib/scripts/validate-result.sh <<<"$RESULT"
+
+      - name: Check that no git credentials were left behind by the plan's checkout
+        run: "! git config --get-regexp '^http\\..*\\.extraheader$'"
+
+  # `post` saves after a job's last step, so what it did can only be read from a later job, and two different
+  # things prove two different facts:
+  #
+  # - The post lines in the jobs' logs say what `post` decided. `cache-save` and `cache-grow` must say the store is
+  #   cached, and `cache-restore` must say it did NOT save, because the restore was exact. That is the only signal
+  #   for the exact-hit skip: a second save of the same key would be answered 409 by the service and the kit would
+  #   turn that into a silent success, so no count could tell it from a skip.
+  # - The entry count proves what the service holds: exactly two, the one `cache-save` made and the one `cache-grow`
+  #   added (so the grown lockfile saved under a new key, and the restore through the restore key worked).
+  #
+  # `actions: read` is the only permission: the job logs and the cache list are all it reads.
+  cache-verify:
+    needs: cache-grow
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    env:
+      NAMESPACE: t${{ github.run_id }}a${{ github.run_attempt }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: The post steps said what the cache did
+        run: |
+          jobs="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" --paginate --jq '.jobs[] | [.name, .id] | @tsv')"
+          # The message goes to stderr: this runs inside `$(...)`, whose stdout is the log and nothing else. A job's
+          # log can lag its completion, so the fetch is tried three times. `--allow-escape-sequences` is there because
+          # a job log always holds terminal escapes, and `gh api` refuses to print a response that does without it.
+          logof() {
+            id="$(printf '%s\n' "$jobs" | awk -F'\t' -v name="$1" '$1 == name { print $2 }')"
+            test -n "$id" || { echo "::error::no job named $1 in this run" >&2; return 1; }
+            for attempt in 1 2 3; do
+              gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" && return 0
+              echo "::warning::could not fetch the log of $1 (attempt $attempt of 3)" >&2
+              sleep 5
+            done
+            echo "::error::could not fetch the log of $1 after three attempts" >&2
+            return 1
+          }
+          written='Dependency cache: wrote the store under '
+          exists='Dependency cache: not written, an entry already exists under '
+          skipped='Dependency cache: not saved, the store was restored exactly'
+
+          # A miss and a partial hit both end in a write: the key is new in this run's namespace.
+          for job in cache-save cache-grow; do
+            log="$(logof "$job")"
+            line="$(printf '%s\n' "$log" | grep -F "$written" || true)"
+            echo "$job post said: ${line:-<no such line>}"
+            test -n "$line" || { echo "::error::expected the post step of $job to say it wrote the store, it did not"; exit 1; }
+            other="$(printf '%s\n' "$log" | grep -F -e "$exists" -e "$skipped" || true)"
+            test -z "$other" || { echo "::error::$job wrote the store and also said: $other"; exit 1; }
+          done
+
+          # An exact hit saves nothing, and says so, and says neither of the other two.
+          log="$(logof cache-restore)"
+          line="$(printf '%s\n' "$log" | grep -F "$skipped" || true)"
+          echo "cache-restore post said: ${line:-<no such line>}"
+          test -n "$line" || { echo "::error::expected the post step of cache-restore to say it saved nothing because the restore was exact, it did not"; exit 1; }
+          other="$(printf '%s\n' "$log" | grep -F -e "$written" -e "$exists" || true)"
+          test -z "$other" || { echo "::error::cache-restore saved a store after an exact hit: $other"; exit 1; }
+
+      - name: The run's namespace holds exactly two entries
+        run: |
+          keys="$(gh cache list --repo "$GITHUB_REPOSITORY" --key "$NAMESPACE-store-linux-x64-pnpm@12.10.1-" --limit 100 --json key --jq '.[].key' | sort)"
+          echo "entries under $NAMESPACE:"
+          echo "$keys"
+          count="$(printf '%s\n' "$keys" | grep -c . || true)"
+          test "$count" = "2" || { echo "::error::expected 2 cache entries under $NAMESPACE, got $count"; exit 1; }
+
+  # Deletes what the cache jobs saved, whether they passed or not. `actions: write` is on this job alone. A pull
+  # request from a fork gets a read-only token whatever `permissions:` asks, so the delete would be refused and
+  # the run would go red for it: the job is skipped there, and the entries expire on their own.
+  cache-cleanup:
+    if: ${{ always() && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) }}
+    needs: [cache-save, cache-restore, cache-grow, cache-verify, install-repo]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    env:
+      NAMESPACE: t${{ github.run_id }}a${{ github.run_attempt }}
+      REPO_NAMESPACE: r${{ github.run_id }}a${{ github.run_attempt }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # The chain's namespace and `install-repo`'s, each as an exact prefix: the trailing `-` keeps one attempt's
+      # entries from matching another's. Each namespace and the number of entries deleted under it are printed, so
+      # a run shows whether `post` saved; the count is not asserted, because a failed save is a warning by design.
+      - name: Delete the run's cache entries
+        run: |
+          for namespace in "$NAMESPACE" "$REPO_NAMESPACE"; do
+            ids="$(gh cache list --repo "$GITHUB_REPOSITORY" --key "$namespace-" --limit 100 --json id --jq '.[].id')"
+            count=0
+            for id in $ids; do
+              gh cache delete "$id" --repo "$GITHUB_REPOSITORY"
+              count=$((count + 1))
+            done
+            echo "$namespace: deleted $count cache entries"
+          done
+
+  # A manual probe: dispatch with `cancel-probe` on, then cancel the run to see the action stop its command.
+  # It is expected to be cancelled, and never runs on push or pull_request.
+  cancel-probe:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.cancel-probe }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Run a plan that sleeps until it is cancelled
+        uses: ./.github/actions/local
+        with:
+          plan: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "cancel-probe",
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "sleep",
+                  "name": "Sleep for ten minutes",
+                  "command": "sleep 600"
+                }
+              ]
+            }

@@ -1,43 +1,176 @@
-# github-action-template
+# silk-action
 
-A working template for building GitHub Marketplace actions on the [@effected](https://github.com/spencerbeggs/effected) Effect v4 kit, bundled by [@savvy-web/github-action-builder](https://github.com/savvy-web/github-action-builder).
+A GitHub Action that carries out a plan on a runner. The Savvy Web bot dispatches a workflow with a plan id. The action fetches the plan from the bot, optionally checks out the plan's commit, sets up what the plan names (runtimes, a package manager, the dependency install and its cache), runs the plan's shell commands in order, and reports the results back to the bot. It runs on the [@effected](https://github.com/spencerbeggs/effected) Effect v4 kit.
 
-The shipped action is a small, fully-tested demo — it greets, appends a job summary panel, publishes typed outputs, and reports its duration from the `post` phase. Its point is the structure: schema-mirrored inputs and outputs, one module per step with a decided failure posture, a single rendering surface, cross-phase state that provably survives the runner boundary, committed bundles with a freshness gate, and a test suite that asserts on the log stream and on the repo's own structure.
+**This action is unreleased.** There is no tag, and the contract (the plan, the events and the result) can still change. Until the first release, reference it by commit.
 
-## Quick start
+## How it runs
 
-Use this repository as a template, then:
+1. **Plan.** The action asks the bot for the plan with a GitHub Actions OIDC token, or reads a plan passed inline.
+2. **Checkout.** If the plan has a `checkout`, the action checks out that ref at that exact commit. If the ref no longer points at the commit, the checkout fails.
+3. **Setup.** If the plan has a `setup`, the action installs its runtimes, its package manager and its dependencies, and restores the dependency cache first when the plan has a `cache`. See [Setup](#setup).
+4. **Operations.** Each operation runs as `bash --noprofile --norc -eo pipefail -c <command>`, in order. A failed operation does not stop the later ones unless the plan sets `failFast`.
+5. **Report.** The action writes the job summary, sets the `result` output, and posts a `run-finished` event to the bot. The job fails if any phase or operation failed.
 
-```sh
-pnpm install
-pnpm test
-pnpm build
-```
+The action also posts an `operation-started` and an `operation-finished` event around each operation, so the bot can update a check while the run is still going. Events and results carry ids, conclusions, exit codes and durations, and the names, versions and closed words of what setup did (the runtimes, the package manager, the install's mode and how its cache was restored). No command output is sent to the bot.
 
-Read [docs/01-getting-started.md](./docs/01-getting-started.md) for the skeleton tour and the growth path, [docs/02-github-app-auth.md](./docs/02-github-app-auth.md) when your action needs GitHub App credentials, and [docs/03-bundler-notes.md](./docs/03-bundler-notes.md) before touching the bundler options.
+An operation is close to a `run:` step, but not the same:
 
-## Try it
+- Each operation gets its own empty `GITHUB_OUTPUT`, `GITHUB_ENV`, `GITHUB_PATH` and `GITHUB_STATE` files, and nothing written to them reaches the next operation. An operation that sets `PATH` or a variable for a later one has no effect: put commands that depend on each other in one operation. `GITHUB_STEP_SUMMARY`, `GITHUB_ARTIFACTS` and `GITHUB_ARTIFACTS_LIST` are the job's own, as in a `run:` step, so a command can add to the job summary and to the step's attestation subjects.
+- When the command exits, anything it left running in its process group is stopped with `SIGTERM`, then `SIGKILL` 5 seconds later if it ignores that.
+- A cancelled run sends the bot nothing further, so an `operation-started` can stand with no `operation-finished`.
+
+## The caller workflow
+
+A client repository dispatches this from `silk.yml`:
 
 ```yaml
-- uses: savvy-web/github-action-template@main
-  id: greet
-  with:
-    name: world
-    emphatic: "true"
-- run: |
-    echo "${{ steps.greet.outputs.greeting }}"
-    echo '${{ steps.greet.outputs.result }}' | jq -r .summaryWritten
+name: silk
+run-name: ${{ inputs.plan-id }}
+on:
+  workflow_dispatch:
+    inputs:
+      plan-id:
+        description: Plan id assigned by the Savvy Web App
+        required: true
+        type: string
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: savvy-web/silk-action@<tag>
+        with:
+          plan-id: ${{ inputs.plan-id }}
+          api-url: <the bot's origin>
 ```
 
-Once you have made this template your own, that `uses:` becomes your repository and your release tag.
+The job is given no secrets. `contents: read` is for the checkout. `id-token: write` is for the plan request and the events: without it the action cannot get a token and the job fails. Replace `<tag>` with a commit until a release exists.
 
-Inputs: `name`, `guests` (a list), `emphatic`, `write-summary`, `dry-run`. Outputs: `greeting` (a scalar) and `result` (a structured JSON payload). All declared — with their defaults — in [action.yml](./action.yml), which the code mirrors under test.
+## Inputs
 
-The `result` payload is a published contract, not an ad-hoc blob: it is generated from an Effect Schema into a committed, versioned JSON Schema document under [schemas/](./schemas), every payload names that document in its own `$schema` field, and `pnpm schema:check` fails CI if the committed document ever falls behind the schema. See [docs/04-output-schema.md](./docs/04-output-schema.md).
+Set exactly one of `plan-id` and `plan`.
+
+| Input | Required | Default | Description |
+| --- | --- | --- | --- |
+| `plan-id` | no | | The plan to fetch from the bot. Exactly one of `plan-id` and `plan` is set. |
+| `plan` | no | | A whole plan, inline, as JSON. For this repository's own tests, local runs, and a manual run when the bot is unreachable. Nothing is fetched and nothing is reported to a bot. |
+| `api-url` | no | | The bot's origin. Required with `plan-id`. Must be https; plain http is accepted only for localhost, 127.0.0.1 and [::1]. Ignored with `plan`. |
+| `token` | no | `${{ github.token }}` | Token for the checkout. |
+
+## Outputs
+
+| Output | Description |
+| --- | --- |
+| `conclusion` | success or failure. |
+| `result` | The run result document, as JSON. Validated by the versioned document the payload names in its own `$schema` field (`schemas/<version>/silk-result-<version>.json`); generated from the same Effect Schema the action encodes it through. |
+
+## An inline plan
+
+With `plan`, nothing is fetched from the bot and nothing is posted to it, so the job needs no `id-token` permission. This repository's own `Local Test` workflow does this.
+
+```yaml
+- uses: savvy-web/silk-action@<tag>
+  id: silk
+  with:
+    plan: |
+      {
+        "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+        "id": "example",
+        "checkout": { "ref": "${{ github.ref }}", "sha": "${{ github.sha }}" },
+        "operations": [
+          { "kind": "run", "id": "test", "name": "Tests", "command": "pnpm test" }
+        ]
+      }
+- name: List the operations
+  env:
+    RESULT: ${{ steps.silk.outputs.result }}
+  run: |
+    echo "$RESULT" | jq -r '.operations[] | "\(.id): \(.conclusion)"'
+```
+
+The `conclusion` output is `success` or `failure`. The `result` output is the whole run result as JSON, including each operation's id, conclusion and exit code. Pass `result` to a script through `env:`, as above, never by writing `${{ steps.silk.outputs.result }}` into the script text: the payload holds values the plan chose, and a quote in one would break the script.
+
+A plan is strict JSON: an unknown key anywhere is an error. Every field is described in [the contract](./docs/04-contract.md).
+
+To try a plan on your own machine, build the action and run it from a file. The commands run for real, in an empty temporary workspace.
+
+```sh
+pnpm build
+pnpm local --plan-file ./my-plan.json
+```
+
+## Setup
+
+A plan can ask the action to set up what its commands need, after the checkout and before the first command. Every part is optional and every version is exact. There is no detection and no `auto`: a plan that does not name a runtime does not get one.
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+  "id": "example",
+  "checkout": { "ref": "refs/heads/main", "sha": "9f2c1e0b6c8d4a7f9e3b5d1c2a4f6e8b0d9c7a51" },
+  "setup": {
+    "runtimes": [{ "name": "node", "version": "24.11.0" }],
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.10.1",
+      "integrity": "sha512.ba40a37eb1a370d60fea8c4cf1d364c13bcccef518e98ad2bcee954f539d38da37458e58261a3fa55e06523450ea0ffff9f497b135be41f2c15c1642bacace6c"
+    },
+    "install": { "mode": "frozen", "ignoreScripts": true }
+  },
+  "cache": { "write": "deps", "read": ["deps"] },
+  "operations": [{ "kind": "run", "id": "test", "name": "Tests", "command": "pnpm test" }]
+}
+```
+
+The action always works in the same order: the runtimes, then the package manager, then the install. The plan cannot change it.
+
+- **Runtimes.** `node`, `bun` and `deno`, each at an exact version, installed one at a time. The runner's tool cache is used first and a download is the fallback. After either, the action runs the binary with `--version` and fails unless it prints the version the plan asked for.
+- **Package manager.** `npm`, `pnpm` or `bun`. The major version of `pnpm` must be 12 or later and of `npm` 11 or later, so a pre-release of that major is accepted and left to the installer. `npm` and `pnpm` need the `node` runtime in the same plan. `bun` is a runtime too, so it needs the `bun` runtime at the same version, installs nothing of its own and takes no integrity (the plan is refused if it gives one). The runner's own copy of `npm` is never used.
+- **Install.** `mode` is `frozen` (the lockfile must agree, or the install fails) or `update`. `ignoreScripts` says whether the dependencies' lifecycle scripts run. The action picks the command from a fixed table and runs the package manager it installed, never one the repository or the runner has on `PATH`. A `pnpm` install also refuses to hand itself to another `pnpm` version named in the repository.
+- **Cache.** `cache` belongs to the install and needs one. It stores the package manager's own store directory, never `node_modules`. The store is restored before the install and saved after the job, only when `write` names a namespace, the install succeeded, the restore did not fail and was not an exact hit, and the store directory is not empty. `read` lists the namespaces to restore from when nothing is found under `write`. A cache problem is one warning and a miss, and never fails the run. The cache service is reachable only from a `uses:` step.
+
+The directories of the package manager and the runtimes go in front of `PATH` for the install and for every command. Setup does not write `GITHUB_PATH`, so a later step of the workflow does not see them.
+
+The result's `setup` section lists what was set up, by name and version. For the package manager it also has `verified`. When the plan gives an `integrity` (the text after the `+` in a `packageManager` field, `sha512.` and 128 hex characters), the download is checked against it, and `verified` is `true` only when that check happened. A copy found in the runner's tool cache counts only if a record beside it says it was verified against the same integrity. That record is a note made at install time, not a new hash of the files. A plan with no integrity is not an error: the version alone pins the download and `verified` is `false`. For `pnpm` 12 the integrity covers the package the plan names. The native binary it runs is checked against the registry's own record.
+
+Setup fails the job, skips every operation and still reports. Every way it can fail, with what the result and the log say, is in [the contract](./docs/04-contract.md#setup).
+
+What setup does not do:
+
+- It does not detect anything or read `devEngines` or `packageManager` from the repository. The versions come from the plan.
+- It does not check the runtimes' downloads against a checksum. The version a binary reports is the only check on a runtime, and it is not a defence against a hostile download.
+- It does not repair a tool-cache entry that reports another version. For a runtime, every later run that finds the entry fails until it is deleted. For a package manager, a plan that gives an integrity the entry has no record of downloads it again, and any other plan fails the same way. This concerns a runner whose tool cache persists, such as a self-hosted one: a hosted runner starts each job with a fresh cache apart from the entries its image carries.
+- It does not support Windows runners. The whole action refuses one. Setup supports Linux and macOS, on `X64` and `ARM64`.
+- It does not set up Biome, BATS or kcov, and it does not cache Turbo.
+
+## Trust
+
+A command's environment has the action's own inputs, state and credentials removed. This is hygiene, not a sandbox: a process on the same runner, as the same user, can read the action's environment by other means.
+
+A command's output goes to the runner unchanged. Workflow commands it prints, such as annotations and masks, take effect, as they do in a `run:` step.
+
+The `post` step saves the install's store from the state the `main` step recorded. A command's output is unfiltered, so a command can print `::save-state`, and a command can find the step's state file, so the state `post` reads is not secret. `post` therefore saves only a state of the shape `main` writes: one directory, the package manager's own store for this runner and `HOME`, under a store key for this runner's operating system and architecture and one of `npm`, `pnpm` or `bun`. Anything else is one warning and nothing is saved, and `post` does not fail the job. This stops an accident and the cheapest forgery. It is not a boundary. A plan's commands are trusted: code that runs in the job can reach the cache service with the job's own credentials, whatever this action withholds or checks. Cache namespaces keep plans that cooperate apart. They do not protect one plan's cache from another plan's commands.
+
+Running a plan means trusting the plan and the repository it runs in.
+
+## The contract
+
+The plan, the events and the run result are published as JSON Schema documents under [`schemas/`](./schemas), generated from the Effect Schemas in `src/contract/`. Every payload names its document in `$schema`. [docs/04-contract.md](./docs/04-contract.md) covers the three documents, the routes and headers the bot serves, and the versioning rule.
 
 ## Development
 
-Claude Code users get the [effected plugin](https://github.com/spencerbeggs/effected) enabled by default; its skills carry the kit's API depth and the action-building playbook. `CLAUDE.md`, `src/CLAUDE.md` and `__test__/CLAUDE.md` document this repo's own conventions.
+`pnpm install`, then:
+
+```sh
+pnpm test       # unit and integration; the integration suite runs the committed dist/
+pnpm build      # typecheck, regenerate the schemas, bundle into dist/
+pnpm validate   # fail if the committed bundles are stale
+```
+
+`CLAUDE.md`, `src/CLAUDE.md` and `__test__/CLAUDE.md` document this repository's conventions. The design record is a local spec, `docs/superpowers/specs/2026-12-08-silk-action-executor-design.md`, which is not committed. [docs/README.md](./docs/README.md) indexes the rest.
 
 ## License
 
