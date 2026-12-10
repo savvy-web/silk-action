@@ -72,7 +72,8 @@ export type InstallAnswer = StagedManager | PackageManagerInstallerError;
 
 /**
  * A `PackageManagerInstaller` whose `install` records the pin and options and
- * answers `answer(pin)`. Used with `ambient` it answers the runner's own copy.
+ * answers `answer(pin)`. Used with `ambient` it answers the runner's own copy. It never runs an option's `verify`
+ * (nothing in `src/` passes one): extend it before `src/` adopts `verify`.
  */
 export const recordingManagerInstaller = (
 	calls: Array<InstallCall>,

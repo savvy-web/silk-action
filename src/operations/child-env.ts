@@ -92,8 +92,9 @@ const SHARED_RUNNER_FILES: ReadonlyArray<RunnerFileName> = [
  * casing, as the kit's overlay does; elsewhere a differently cased name is another variable and shares nothing.
  */
 const sharedFor = (extra: Readonly<Record<string, string>>, platform: string): ReadonlyArray<RunnerFileName> => {
-	const set = new Set(Object.keys(extra).map((name) => (platform === "win32" ? name.toUpperCase() : name)));
-	return SHARED_RUNNER_FILES.filter((name) => !set.has(platform === "win32" ? name.toUpperCase() : name));
+	const fold = (name: string): string => (platform === "win32" ? name.toUpperCase() : name);
+	const set = new Set(Object.keys(extra).map(fold));
+	return SHARED_RUNNER_FILES.filter((name) => !set.has(fold(name)));
 };
 
 /**

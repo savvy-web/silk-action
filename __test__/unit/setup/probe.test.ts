@@ -2,12 +2,10 @@ import { tmpdir } from "node:os";
 import { inspect } from "node:util";
 import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
-import { Run } from "@effected/commands";
 import { Cause, Duration, Effect, Exit, Fiber, FileSystem, Logger, Option, References, Tracer } from "effect";
-import { ChildProcess } from "effect/process";
 import type { Host } from "../../../src/setup/host.js";
 import type { Probe, ProbeLimits } from "../../../src/setup/probe.js";
-import { checkVersion, linesOf, probeVersion } from "../../../src/setup/probe.js";
+import { checkVersion, collectVersion, linesOf, probeVersion } from "../../../src/setup/probe.js";
 import { stageRuntime } from "../../utils/runtimes.js";
 
 const LIMITS: ProbeLimits = { timeout: Duration.seconds(30), killGrace: Duration.seconds(2) };
@@ -260,19 +258,13 @@ describe("probeVersion", () => {
 		);
 	}
 
-	/** The kit's own call, with no guard around it: what the probe would be without `Effect.withTracerEnabled(false)`. */
-	const unguarded =
-		(limits: ProbeLimits): typeof probeVersion =>
-		(file) =>
-			Run.collect(ChildProcess.make(file, ["--version"], { stdin: "ignore", stderr: "ignore" }), {
-				maxOutputBytes: 1024,
-				timeout: limits.timeout,
-				killGrace: limits.killGrace,
-			}).pipe(Effect.ignore, Effect.as<Probe>({ _tag: "CouldNotRun" }));
+	/** The probe's own call, with no guard around it: what the probe would be without `Effect.withTracerEnabled(false)`. */
+	const unguarded: typeof probeVersion = (file, options) =>
+		collectVersion(file, options).pipe(Effect.ignore, Effect.as<Probe>({ _tag: "CouldNotRun" }));
 
 	it.live("control: the recorder sees the kit's spans, a timed-out run's child span included", () =>
 		Effect.gen(function* () {
-			const { seen } = yield* observed("while :; do :; done", SHORT, unguarded(SHORT));
+			const { seen } = yield* observed("while :; do :; done", SHORT, unguarded);
 			assert.include(seen, "span effected.commands.Run.collect");
 			assert.include(seen, "span effected.commands.deadline.stopChild");
 		}),
@@ -301,7 +293,7 @@ describe("probeVersion", () => {
 			`unguarded, the kit's span exit for ${label} holds its output only in: ${leaking.join(", ") || "nothing"}`,
 			() =>
 				Effect.gen(function* () {
-					const { records } = yield* observed(body, limits, unguarded(limits));
+					const { records } = yield* observed(body, limits, unguarded);
 					assert.isTrue(
 						records.some((record) => record.kind === "span" && record.span === "effected.commands.Run.collect"),
 						"the kit's span is recorded",

@@ -45,6 +45,7 @@
  * @module setup/bats
  */
 
+import type { ToolInstallerError } from "@effected/github-actions";
 import { ToolInstaller } from "@effected/github-actions";
 import type { Option } from "effect";
 import { Effect, FileSystem, Path } from "effect";
@@ -172,13 +173,12 @@ const installLibrary = (
 		const installer = yield* ToolInstaller;
 		const fs = yield* FileSystem.FileSystem;
 		const path = yield* Path.Path;
+		const refused = Effect.mapError((error: ToolInstallerError) => failed(installerFailed(name, version, host, error)));
 		const { directory } = yield* installer
 			.provisionArchive({ tool: name, version, ...libraryArchive(name, version) })
-			.pipe(Effect.mapError((error) => failed(installerFailed(name, version, host, error))));
+			.pipe(refused);
 		const target = path.join(root, name);
-		yield* installer
-			.place(directory, target)
-			.pipe(Effect.mapError((error) => failed(installerFailed(name, version, host, error))));
+		yield* installer.place(directory, target).pipe(refused);
 		if (name === "bats-mock") {
 			yield* Effect.gen(function* () {
 				const loader = path.join(target, "load.bash");

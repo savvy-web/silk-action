@@ -105,8 +105,10 @@ export interface FileProvisioning {
  * A `provisionFile` member that records its options and answers `answer(options)`.
  *
  * @remarks
- * The kit's member is generic (`<E, R>`, for the `verify` a call may carry), and a double has no `verify` to run, so
- * `E` and `R` are `never` and the answer is the plain function; it is assignable to the generic member as it is.
+ * The kit's member is generic (`<E, R>`, for the `verify` a call may carry). This double never runs a call's `verify`
+ * and always answers `hit: false` and `replaced: false`: nothing in `src/` passes `verify`, so that is exact today, but
+ * a suite on this double would pass without a check ever running. It must be extended (run `verify` on a hit and on
+ * the fresh install, answer `replaced`) before `src/` adopts `verify`.
  */
 const recordingFile =
 	(calls: Array<ProvisionFileCall>, answer: FileProvisioning["answer"]): ToolInstallerShape["provisionFile"] =>
@@ -125,7 +127,9 @@ const recordingFile =
  * @remarks
  * The kit's member is two generic overloads (a call that names a `binary` answers it typed present, a call that names
  * only `requires` answers `undefined`). One function cannot be both without a cast, and the answer's `binary` follows
- * the call's, so the overloads are stated once here, as a function declaration whose signatures are the kit's.
+ * the call's, so the overloads are stated once here, as a function declaration whose signatures are the kit's. Like
+ * {@link recordingFile} it never runs a call's `verify` and answers `hit: false`, `replaced: false`: extend it before
+ * `src/` adopts `verify`.
  */
 const recordingArchive = (
 	calls: Array<ProvisionCall>,

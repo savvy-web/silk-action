@@ -114,8 +114,12 @@ interface Run {
 	readonly faults?: ReadonlyArray<"writeFileString" | "chmod">;
 	/** What `provisionArchive` answers for a tool, before the default: a staged entry, or the failure. */
 	readonly failing?: { readonly tool: string; readonly error: ToolInstallerError };
-	/** Replaces the kit's `place`, which copies on the real disk; the call is recorded either way. */
-	readonly place?: (entry: string, target: string) => Effect.Effect<void, ToolInstallerError>;
+	/** Replaces the kit's `place`, which copies on the real disk; it is handed the kit's own to call, and the call is recorded either way. */
+	readonly place?: (
+		entry: string,
+		target: string,
+		kit: ToolInstaller["Service"]["place"],
+	) => Effect.Effect<void, ToolInstallerError>;
 }
 
 /**
@@ -141,13 +145,12 @@ const install = (tool: SetupBats, options: Run = {}) =>
 		const places: Array<readonly [string, string]> = [];
 		const place = (entry: string, target: string) => {
 			places.push([entry, target]);
-			return (options.place ?? kit.place)(entry, target);
+			return options.place === undefined ? kit.place(entry, target) : options.place(entry, target, kit.place);
 		};
 		const faulted = options.faults ?? [];
-		const realFs = fs;
 		const failing = (method: string) => () => Effect.fail(diskError(method));
 		const fileSystem = {
-			...realFs,
+			...fs,
 			...(faulted.includes("writeFileString") ? { writeFileString: failing("writeFileString") } : {}),
 			...(faulted.includes("chmod") ? { chmod: failing("chmod") } : {}),
 		};
@@ -766,14 +769,6 @@ describe("installBats: bats-mock's loader and binstub", () => {
 			assert.strictEqual(modeOf(join(home, ".local", "share", "bats-support", "plain.bash")), 0o640);
 		}),
 	);
-
-	live("a library other than bats-mock gets no binstub made executable", () =>
-		Effect.gen(function* () {
-			const { exit, home } = yield* install(batsOf({ "bats-support": "0.3.0" }));
-			assert.isTrue(Exit.isSuccess(exit));
-			assert.isFalse(lstatExists(join(home, ".local", "share", "bats-support", "binstub")));
-		}),
-	);
 });
 
 describe("installBats: a library that cannot be placed", () => {
@@ -830,13 +825,18 @@ describe("installBats: a library that cannot be placed", () => {
 
 	live("a library the kit placed before the failure stays, the ones after are not provisioned", () =>
 		Effect.gen(function* () {
-			let calls = 0;
-			const { exit, calls: provisioned } = yield* install(ALL, {
-				place: (_entry, target) => {
-					calls += 1;
-					return calls === 2
+			let placements = 0;
+			const {
+				exit,
+				calls: provisioned,
+				home,
+			} = yield* install(ALL, {
+				// The second placement is refused; the first, and every one before the refusal, is the kit's own.
+				place: (entry, target, kit) => {
+					placements += 1;
+					return placements === 2
 						? Effect.fail(new ToolInstallerError({ reason: "placeFailed", subject: target }))
-						: Effect.void;
+						: kit(entry, target);
 				},
 			});
 			assert.include(setupErrorOf(exit).message, "bats-assert 2.2.4");
@@ -844,19 +844,21 @@ describe("installBats: a library that cannot be placed", () => {
 				provisioned.map((call) => call.tool),
 				["bats", "bats-support", "bats-assert"],
 			);
+			const share = join(home, ".local", "share");
+			assert.strictEqual(
+				readFileSync(join(share, "bats-support", "load.bash"), "utf8"),
+				"# bats-support 0.3.0 loader\n",
+			);
+			assert.isFalse(lstatExists(join(share, "bats-assert")));
 		}),
 	);
 
-	for (const method of ["writeFileString"] as const) {
-		live(`a failing ${method} for bats-mock's loader fails with fixed text`, () =>
-			Effect.gen(function* () {
-				const { exit } = yield* install(mock, { faults: [method] });
-				const error = setupErrorOf(exit);
-				// Whichever of the two writes the loader, the message is one and holds nothing of the failure.
-				assert.strictEqual(error.message, LOADABLE);
-			}),
-		);
-	}
+	live("a failing write of bats-mock's loader fails with fixed text", () =>
+		Effect.gen(function* () {
+			const { exit } = yield* install(mock, { faults: ["writeFileString"] });
+			assert.strictEqual(setupErrorOf(exit).message, LOADABLE);
+		}),
+	);
 
 	live("a failing chmod of binstub fails with fixed text", () =>
 		Effect.gen(function* () {

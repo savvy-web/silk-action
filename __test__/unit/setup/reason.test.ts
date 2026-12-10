@@ -131,8 +131,10 @@ describe("installerFailed over the kit's real ToolInstaller", () => {
 		({ close }) => Effect.promise(close),
 	);
 
-	/** Runs `provision` against the real installer, over a tool cache and temp directory of its own. */
-	const provisioned = <A, E>(provision: (installer: ToolInstaller["Service"], origin: string) => Effect.Effect<A, E>) =>
+	/** Runs `provision` against the real installer, over a tool cache and temp directory of its own (`root`, removed after). */
+	const provisioned = <A, E>(
+		provision: (installer: ToolInstaller["Service"], origin: string, root: string) => Effect.Effect<A, E>,
+	) =>
 		Effect.scoped(
 			Effect.gen(function* () {
 				const { origin } = yield* server;
@@ -155,7 +157,7 @@ describe("installerFailed over the kit's real ToolInstaller", () => {
 				return yield* Effect.exit(
 					Effect.gen(function* () {
 						const installer = yield* ToolInstaller;
-						return yield* provision(installer, origin);
+						return yield* provision(installer, origin, root);
 					}).pipe(Effect.provide(layer)),
 				);
 			}),
@@ -224,8 +226,12 @@ describe("installerFailed over the kit's real ToolInstaller", () => {
 
 	it.live("a placeFailed the real installer raises: the line names the target and nothing the file system said", () =>
 		Effect.gen(function* () {
-			const target = join(tmpdir(), "silk-place-target", "bats-support");
-			const exit = yield* provisioned((installer) => installer.place(join(tmpdir(), "silk-no-such-entry"), target));
+			// The target is under the run's own scoped directory, which is removed after: nothing is left in the temp directory.
+			let target = "";
+			const exit = yield* provisioned((installer, _origin, root) => {
+				target = join(root, "share", "bats-support");
+				return installer.place(join(root, "no-such-entry"), target);
+			});
 			const error = errorOf(exit);
 			assert.strictEqual(error.reason, "placeFailed");
 			assert.strictEqual(
