@@ -17,6 +17,8 @@ import type {
 	ToolInstallerShape,
 	ToolInstallerTestEntry,
 	ToolInstallerTestOverrides,
+	ToolInstallerTestProvisionArchive,
+	ToolInstallerTestProvisionFile,
 } from "@effected/github-actions";
 import { ToolInstaller, ToolInstallerError } from "@effected/github-actions";
 import { Effect, FileSystem, Layer } from "effect";
@@ -83,10 +85,6 @@ export type ProvisionCall = Omit<ProvisionArchiveOptions, "verify">;
 /** One `provisionFile` call a recording installer saw (without `verify`, for the same reason as {@link ProvisionCall}). */
 export type ProvisionFileCall = Omit<ProvisionFileOptions, "verify">;
 
-/** The two members a recording installer overrides, as the kit's double takes them: plain functions. */
-type ProvisionFileMember = NonNullable<ToolInstallerTestOverrides["provisionFile"]>;
-type ProvisionArchiveMember = NonNullable<ToolInstallerTestOverrides["provisionArchive"]>;
-
 /** What a recording installer answers a call with: a staged tool, or the error to fail with. */
 export type ProvisionAnswer = StagedTool | ToolInstallerError;
 
@@ -105,7 +103,7 @@ export interface FileProvisioning {
  * that needs a hit answers one with a seeded tool cache (`seededToolCache`), where the double's own model does.
  */
 const recordingFile =
-	(calls: Array<ProvisionFileCall>, answer: FileProvisioning["answer"]): ProvisionFileMember =>
+	(calls: Array<ProvisionFileCall>, answer: FileProvisioning["answer"]): ToolInstallerTestProvisionFile =>
 	(options) =>
 		Effect.suspend(() => {
 			calls.push(options);
@@ -123,7 +121,10 @@ const recordingFile =
  * A plain function, like {@link recordingFile}: the kit's double runs `verify` and sets `replaced`.
  */
 const recordingArchive =
-	(calls: Array<ProvisionCall>, answer: (options: ProvisionCall) => ProvisionAnswer): ProvisionArchiveMember =>
+	(
+		calls: Array<ProvisionCall>,
+		answer: (options: ProvisionCall) => ProvisionAnswer,
+	): ToolInstallerTestProvisionArchive =>
 	(options) =>
 		Effect.suspend(() => {
 			calls.push(options);
@@ -154,6 +155,20 @@ export const recordingInstaller = (
 		...(files === undefined ? {} : { provisionFile: recordingFile(files.calls, files.answer) }),
 		...(place === undefined ? {} : { place }),
 	});
+
+/**
+ * {@link recordingInstaller} over the kit's `ToolInstaller.recording`, for a suite that asserts which `place` calls were
+ * made or refused: `places()` is every call with its entry, target and exit, whatever answered it (the `place` handed in
+ * included, which replaces the double's model-checked one and is still recorded).
+ */
+export const recordingPlacingInstaller = (
+	calls: Array<ProvisionCall>,
+	answer: (options: ProvisionCall) => ProvisionAnswer,
+	place: ToolInstallerShape["place"],
+) => {
+	const recording = ToolInstaller.recording({ provisionArchive: recordingArchive(calls, answer), place });
+	return { layer: recording.layer, places: recording.calls };
+};
 
 /**
  * A staged single-binary tool: a temp directory (removed with the scope) holding `<directory>/<name>`, executable,

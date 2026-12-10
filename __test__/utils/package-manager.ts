@@ -13,7 +13,7 @@
  * handed (as text) and its options.
  */
 
-import type { PackageManagerInstallOptions, PackageManagerInstallerTestEntry } from "@effected/github-actions";
+import type { PackageManagerInstallerTestEntry, PackageManagerInstallerTestInstall } from "@effected/github-actions";
 import {
 	CachedPackageManager,
 	PackageManagerInstaller,
@@ -64,7 +64,7 @@ export const stageManager = (name: PackageManagerName, script: string) =>
 export interface InstallCall {
 	/** The pin as text: `<name>@<version>` and `+<integrity>` when it carries one. */
 	readonly pin: string;
-	readonly options: Omit<PackageManagerInstallOptions, "verify"> | undefined;
+	readonly options: Parameters<PackageManagerInstallerTestInstall>[1];
 }
 
 /** What `install` answers: a staged manager, or the kit's failure. */
@@ -81,7 +81,7 @@ export const recordingManagerInstaller = (
 	answer: (pin: PackageManagerPin) => InstallAnswer,
 ): Layer.Layer<PackageManagerInstaller> =>
 	PackageManagerInstaller.layerTest({
-		install: (pin, options) =>
+		install: ((pin, options) =>
 			Effect.suspend(() => {
 				calls.push({ pin: pin.toString(), options });
 				const result = answer(pin);
@@ -97,7 +97,7 @@ export const recordingManagerInstaller = (
 								verified: result.verified ?? false,
 							}),
 						);
-			}),
+			})) satisfies PackageManagerInstallerTestInstall,
 	});
 
 /**

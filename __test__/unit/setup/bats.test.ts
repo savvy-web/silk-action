@@ -27,6 +27,7 @@ import {
 	printing,
 	printingRaw,
 	recordingInstaller,
+	recordingPlacingInstaller,
 	seededToolCache,
 	stageBats,
 	stageLibrary,
@@ -142,11 +143,19 @@ const install = (tool: SetupBats, options: Run = {}) =>
 		const disk = yield* seededToolCache([]);
 		const kit = yield* ToolInstaller.pipe(Effect.provide(disk.layer));
 		const calls: Array<ProvisionCall> = [];
-		const places: Array<readonly [string, string]> = [];
-		const place = (entry: string, target: string) => {
-			places.push([entry, target]);
-			return options.place === undefined ? kit.place(entry, target) : options.place(entry, target, kit.place);
-		};
+		const place = (entry: string, target: string) =>
+			options.place === undefined ? kit.place(entry, target) : options.place(entry, target, kit.place);
+		// The kit's recording double lists every `place` call with its outcome, the refused and the overridden included.
+		const recorded = recordingPlacingInstaller(
+			calls,
+			(call) =>
+				options.failing?.tool === call.tool
+					? options.failing.error
+					: call.tool === "bats"
+						? core
+						: (libraries[call.tool] as StagedTool),
+			place,
+		);
 		const faulted = options.faults ?? [];
 		const failing = (method: string) => () => Effect.fail(diskError(method));
 		const fileSystem = {
@@ -159,24 +168,9 @@ const install = (tool: SetupBats, options: Run = {}) =>
 				host: LINUX,
 				environment: options.environment?.(home) ?? { HOME: home },
 				tempDirectory: CWD,
-			}).pipe(
-				Effect.provide(
-					recordingInstaller(
-						calls,
-						(call) =>
-							options.failing?.tool === call.tool
-								? options.failing.error
-								: call.tool === "bats"
-									? core
-									: (libraries[call.tool] as StagedTool),
-						undefined,
-						place,
-					),
-				),
-				Effect.provideService(FileSystem.FileSystem, fileSystem),
-			),
+			}).pipe(Effect.provide(recorded.layer), Effect.provideService(FileSystem.FileSystem, fileSystem)),
 		);
-		return { exit, calls, places, core, home, libraries };
+		return { exit, calls, places: recorded.places(), core, home, libraries };
 	});
 
 describe("installBats: what is provisioned", () => {
@@ -542,7 +536,7 @@ describe("installBats: where the libraries go", () => {
 			assert.strictEqual(installedOf(exit).environment.BATS_LIB_PATH, join(home, ".local", "share"));
 			// The kit is asked to put the entry at exactly that target.
 			assert.deepStrictEqual(
-				places.map(([, target]) => target),
+				places.map((call) => call.target),
 				[join(home, ".local", "share", "bats-support")],
 			);
 		}),
@@ -872,6 +866,7 @@ describe("installBats: a library that cannot be placed", () => {
 			const {
 				exit,
 				calls: provisioned,
+				places,
 				home,
 			} = yield* install(ALL, {
 				// The second placement is refused; the first, and every one before the refusal, is the kit's own.
@@ -888,6 +883,14 @@ describe("installBats: a library that cannot be placed", () => {
 				["bats", "bats-support", "bats-assert"],
 			);
 			const share = join(home, ".local", "share");
+			// The kit's recording lists the refused call too: the second placement was asked for and failed, and nothing followed.
+			assert.deepStrictEqual(
+				places.map((call) => [call.target, Exit.isSuccess(call.exit)]),
+				[
+					[join(share, "bats-support"), true],
+					[join(share, "bats-assert"), false],
+				],
+			);
 			assert.strictEqual(
 				readFileSync(join(share, "bats-support", "load.bash"), "utf8"),
 				"# bats-support 0.3.0 loader\n",
