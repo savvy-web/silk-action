@@ -122,9 +122,12 @@ export const formatCacheProblem = (problem: CacheProblem): string => {
 export const formatCacheUnlocated = (): string =>
 	"Dependency cache: skipped, the store directory cannot be placed because HOME is not set. The install runs without it.";
 
-/** The warning for state `post` could not be given: without it nothing is saved. */
+/**
+ * The warning for state `post` saves from that could not be written. The state is written after the restore and
+ * again after the install, so whether the store is saved depends on which write failed: it may not be.
+ */
 export const formatCacheStateUnsaved = (): string =>
-	"Dependency cache: the state the post step saves from could not be written, so the store will not be saved.";
+	"Dependency cache: the state the post step saves from could not be written, so the store may not be saved.";
 
 /** Why a save did nothing, as the line `post` logs. */
 const NOT_SAVED: Readonly<Record<Extract<CacheSaved, { readonly _tag: "Skipped" }>["reason"], string>> = {

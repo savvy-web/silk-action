@@ -1,6 +1,6 @@
 # silk-action
 
-A GitHub Action that carries out a plan on a runner. The Savvy Web bot dispatches a workflow with a plan id. The action fetches the plan from the bot, optionally checks out the plan's commit, runs the plan's shell commands in order, and reports the results back to the bot. It runs on the [@effected](https://github.com/spencerbeggs/effected) Effect v4 kit.
+A GitHub Action that carries out a plan on a runner. The Savvy Web bot dispatches a workflow with a plan id. The action fetches the plan from the bot, optionally checks out the plan's commit, sets up what the plan names (runtimes, a package manager, the dependency install and its cache), runs the plan's shell commands in order, and reports the results back to the bot. It runs on the [@effected](https://github.com/spencerbeggs/effected) Effect v4 kit.
 
 **This action is unreleased.** There is no tag, and the contract (the plan, the events and the result) can still change. Until the first release, reference it by commit.
 
@@ -128,9 +128,9 @@ A plan can ask the action to set up what its commands need, after the checkout a
 The action always works in the same order: the runtimes, then the package manager, then the install. The plan cannot change it.
 
 - **Runtimes.** `node`, `bun` and `deno`, each at an exact version, installed one at a time. The runner's tool cache is used first and a download is the fallback. After either, the action runs the binary with `--version` and fails unless it prints the version the plan asked for.
-- **Package manager.** `npm`, `pnpm` or `bun`. `pnpm` must be version 12 or later and `npm` version 11 or later. `npm` and `pnpm` need the `node` runtime in the same plan. `bun` is a runtime too, so it needs the `bun` runtime at the same version and installs nothing of its own. The runner's own copy of `npm` is never used.
+- **Package manager.** `npm`, `pnpm` or `bun`. The major version of `pnpm` must be 12 or later and of `npm` 11 or later, so a pre-release of that major is accepted and left to the installer. `npm` and `pnpm` need the `node` runtime in the same plan. `bun` is a runtime too, so it needs the `bun` runtime at the same version, installs nothing of its own and takes no integrity (the plan is refused if it gives one). The runner's own copy of `npm` is never used.
 - **Install.** `mode` is `frozen` (the lockfile must agree, or the install fails) or `update`. `ignoreScripts` says whether the dependencies' lifecycle scripts run. The action picks the command from a fixed table and runs the package manager it installed, never one the repository or the runner has on `PATH`. A `pnpm` install also refuses to hand itself to another `pnpm` version named in the repository.
-- **Cache.** `cache` belongs to the install and needs one. It stores the package manager's own store directory, never `node_modules`. The store is restored before the install and saved after the job, only after a successful install that did not start from an exact hit, and only when `write` names a namespace. `read` lists the namespaces to restore from when nothing is found under `write`. A cache problem is one warning and a miss, and never fails the run. The cache service is reachable only from a `uses:` step.
+- **Cache.** `cache` belongs to the install and needs one. It stores the package manager's own store directory, never `node_modules`. The store is restored before the install and saved after the job, only when `write` names a namespace, the install succeeded, the restore did not fail and was not an exact hit, and the store directory is not empty. `read` lists the namespaces to restore from when nothing is found under `write`. A cache problem is one warning and a miss, and never fails the run. The cache service is reachable only from a `uses:` step.
 
 The directories of the package manager and the runtimes go in front of `PATH` for the install and for every command. Setup does not write `GITHUB_PATH`, so a later step of the workflow does not see them.
 
@@ -142,7 +142,7 @@ What setup does not do:
 
 - It does not detect anything or read `devEngines` or `packageManager` from the repository. The versions come from the plan.
 - It does not check the runtimes' downloads against a checksum. The version a binary reports is the only check on a runtime, and it is not a defence against a hostile download.
-- It does not repair a tool-cache entry that reports another version. The setup fails, and so does every later run that finds the entry, until the entry is deleted.
+- It does not repair a tool-cache entry that reports another version. For a runtime, every later run that finds the entry fails until it is deleted. For a package manager, a plan that gives an integrity the entry has no record of downloads it again, and any other plan fails the same way. This concerns a runner whose tool cache persists, such as a self-hosted one: a hosted runner starts each job with a fresh cache apart from the entries its image carries.
 - It does not support Windows runners. The whole action refuses one. Setup supports Linux and macOS, on `X64` and `ARM64`.
 - It does not set up Biome, BATS or kcov, and it does not cache Turbo.
 

@@ -109,12 +109,12 @@ export class SetupPackageManager extends Schema.Class<SetupPackageManager>("Setu
 		version: ExactVersion,
 		integrity: Schema.optionalKey(Integrity).annotateKey({
 			description:
-				"The integrity the downloaded package must have, checked when it is downloaded. A package manager already in the runner's tool cache counts only when the entry holds a record that it was verified against this integrity; otherwise it is downloaded again. For pnpm 12 it covers the package the plan names, and the native binary is checked against the registry's own record. Absent means the version alone pins the download and nothing is checked.",
+				"The integrity the downloaded package must have, checked when it is downloaded. A package manager already in the runner's tool cache counts only when the entry holds a record that it was verified against this integrity; otherwise it is downloaded again. For pnpm 12 it covers the package the plan names, and the native binary is checked against the registry's own record. Absent means the version alone pins the download and nothing is checked. A bun package manager takes none.",
 		}),
 	}).annotate({
 		title: "Setup package manager",
 		description:
-			"The package manager to install at an exact version. A pnpm is version 12 or later and an npm version 11 or later; bun has no floor. npm and pnpm need the node runtime in setup.runtimes, and bun needs the bun runtime at the same version.",
+			"The package manager to install at an exact version. The major version of a pnpm is 12 or later and of an npm 11 or later, so a pre-release of that major is accepted here; bun has no floor. npm and pnpm need the node runtime in setup.runtimes, and bun needs the bun runtime at the same version. A bun takes no integrity, because it is the runtime and nothing is installed or checked for it.",
 	}),
 ) {}
 
@@ -148,9 +148,15 @@ const belowFloor = (packageManager: SetupPackageManager | undefined): string | u
 	if (packageManager === undefined || packageManager.name === "bun") return undefined;
 	const floor = MAJOR_FLOORS[packageManager.name];
 	return Number(packageManager.version.split(".")[0]) < floor
-		? `${packageManager.name} ${packageManager.version} is not supported: the package manager installer supports ${packageManager.name} ${floor} or later`
+		? `${packageManager.name} ${packageManager.version} is not supported: the package manager installer supports ${packageManager.name} from major version ${floor}`
 		: undefined;
 };
+
+/** Why a package manager's integrity is refused, or `undefined` when it is not: `bun` is the runtime, so nothing is installed and nothing can be checked. */
+const unusableIntegrity = (packageManager: SetupPackageManager | undefined): string | undefined =>
+	packageManager?.name === "bun" && packageManager.integrity !== undefined
+		? "a bun package manager takes no integrity: it is the runtime, nothing is installed and nothing can be checked"
+		: undefined;
 
 /** What the install needs from the runtimes: node for npm and pnpm, the same bun for bun. */
 const packageManagerNeed = (setup: {
@@ -203,7 +209,7 @@ export class PlanSetup extends Schema.Class<PlanSetup>("PlanSetup")(
 		.annotate({
 			title: "Plan setup",
 			description:
-				"What to set up before the operations run, always in this order: runtimes, package manager, install. A part left out is not set up. Every version is exact. The action refuses a plan that breaks a rule between fields, which this document cannot state: setup names at least one part, an install needs a packageManager, a pnpm package manager is version 12 or later and an npm one version 11 or later, an npm or pnpm package manager needs the node runtime, and a bun package manager needs the bun runtime at the same version.",
+				"What to set up before the operations run, always in this order: runtimes, package manager, install. A part left out is not set up. Every version is exact. The action refuses a plan that breaks a rule between fields, which this document cannot state: setup names at least one part, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity.",
 		})
 		.check(
 			Schema.makeFilter(
@@ -214,11 +220,13 @@ export class PlanSetup extends Schema.Class<PlanSetup>("PlanSetup")(
 					if (setup.install !== undefined && setup.packageManager === undefined) {
 						return "install needs a packageManager";
 					}
-					return belowFloor(setup.packageManager) ?? packageManagerNeed(setup);
+					return (
+						belowFloor(setup.packageManager) ?? packageManagerNeed(setup) ?? unusableIntegrity(setup.packageManager)
+					);
 				},
 				{
 					description:
-						"Setup names something. An install needs a package manager. A pnpm package manager is version 12 or later and an npm one version 11 or later. An npm or pnpm package manager needs the node runtime. A bun package manager needs the bun runtime at the same version.",
+						"Setup names something. An install needs a package manager. A pnpm package manager has major version 12 or later and an npm one major version 11 or later. An npm or pnpm package manager needs the node runtime. A bun package manager needs the bun runtime at the same version and takes no integrity.",
 				},
 			),
 		),

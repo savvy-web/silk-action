@@ -603,7 +603,7 @@ describe("runSetup", () => {
 				Effect.gen(function* () {
 					const { exit, lines, written } = yield* run(() => answer("miss"), { stateFails: true });
 					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
-					assert.isTrue(lines.some((line) => line.level === "Warn" && line.message.includes("will not be saved")));
+					assert.isTrue(lines.some((line) => line.level === "Warn" && line.message.includes("may not be saved")));
 					assert.strictEqual(written.installed, "wrote");
 				}),
 			);

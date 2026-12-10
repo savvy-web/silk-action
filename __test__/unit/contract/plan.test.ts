@@ -216,6 +216,14 @@ describe("setup and cache", () => {
 			[[key("setup")]],
 		],
 		[
+			"a bun package manager with an integrity",
+			withSetup({
+				runtimes: [{ name: "bun", version: "1.3.0" }],
+				packageManager: { name: "bun", version: "1.3.0", integrity: `sha512.${"a".repeat(128)}` },
+			}),
+			[[key("setup")]],
+		],
+		[
 			"two runtimes of one name",
 			withSetup({
 				runtimes: [
@@ -416,14 +424,49 @@ describe("package manager version floors", () => {
 		}),
 	);
 
+	it.effect("an integrity is refused for bun, which installs nothing, and says why", () =>
+		Effect.gen(function* () {
+			const integrity = `sha512.${"a".repeat(128)}`;
+			const bun = (packageManager: Record<string, string>): Json => ({
+				...valid,
+				setup: { runtimes: [{ name: "bun", version: "1.3.0" }], packageManager },
+			});
+			const refused = yield* message(bun({ name: "bun", version: "1.3.0", integrity }));
+			assert.include(refused, "a bun package manager takes no integrity");
+			// The controls: bun without one, and npm and pnpm with one, decode.
+			const plain = yield* decodePlan(bun({ name: "bun", version: "1.3.0" }));
+			assert.isUndefined(plain.setup?.packageManager?.integrity);
+			for (const [name, version] of [
+				["pnpm", "12.10.1"],
+				["npm", "11.0.0"],
+			] as const) {
+				const plan = yield* decodePlan({
+					...valid,
+					setup: {
+						runtimes: [{ name: "node", version: "24.11.0" }],
+						packageManager: { name, version, integrity },
+					},
+				});
+				assert.strictEqual(plan.setup?.packageManager?.integrity, integrity);
+			}
+		}),
+	);
+
+	it.effect("a pre-release of the floor's major decodes: the rule is on the major number", () =>
+		Effect.gen(function* () {
+			yield* decodePlan(withManager("pnpm", "12.0.0-rc.1"));
+			yield* decodePlan(withManager("npm", "11.0.0-beta.1"));
+		}),
+	);
+
 	it.effect("says the manager, the version given and the floor, in its own words", () =>
 		Effect.gen(function* () {
 			const pnpm = yield* message(withManager("pnpm", "11.29.0"));
 			assert.include(pnpm, "pnpm 11.29.0");
-			assert.include(pnpm, "pnpm 12 or later");
+			assert.include(pnpm, "pnpm from major version 12");
 			const npm = yield* message(withManager("npm", "10.9.9"));
 			assert.include(npm, "npm 10.9.9");
-			assert.include(npm, "npm 11 or later");
+			assert.include(npm, "npm from major version 11");
 		}),
 	);
 

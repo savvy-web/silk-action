@@ -514,7 +514,7 @@ describe("the dependency cache lines", () => {
 		assert.include(formatCacheUnlocated(), "HOME is not set");
 	});
 
-	it("state that could not be written says the store will not be saved", () => {
-		assert.include(formatCacheStateUnsaved(), "will not be saved");
+	it("state that could not be written says the store may not be saved", () => {
+		assert.include(formatCacheStateUnsaved(), "may not be saved");
 	});
 });

@@ -14,7 +14,7 @@
  *    cache entry first and downloads only on a miss. A hit counts only when the
  *    binary is a regular file inside the entry, so a cache entry without it is
  *    installed again. The tool name is the runtime's name. No `sha256` is
- *    passed: runtime downloads are not checksum-verified in this build (an
+ *    passed: runtime downloads are not checksum-verified (an
  *    owner decision), and the version probe below is the only check on what
  *    came down.
  * 3. **Probe.** `<binDir>/<binary> --version` runs by absolute path in a neutral directory (`setup/probe.ts`: the
@@ -60,7 +60,7 @@ export interface InstalledRuntime {
  * The kit's `reason` for a failed provision, as the message names it: the literal and nothing else the error holds.
  *
  * @remarks
- * No `sha256` is passed (runtime downloads are not checksum-verified in this build), so the two integrity reasons
+ * No `sha256` is passed (runtime downloads are not checksum-verified), so the two integrity reasons
  * cannot be raised today. The switch has no default, so a reason the kit adds fails to compile here and is decided
  * on, not printed unexamined.
  */
