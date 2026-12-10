@@ -1608,8 +1608,8 @@ describe("dist/ carries no heavy engine", () => {
 		});
 	}
 
-	// `@effected/npm` resolves to two versions in this tree (0.38.0 and 0.38.1, an upstream issue a release
-	// fixes), and only one of them may reach the bundle. `InvalidPackageManagerPinError` is the class tag of
+	// `@effected/npm` resolves to two versions in this tree (0.38.1 for this repository and the kit, 0.38.0
+	// inside the development toolchain), and only one of them may reach the bundle. `InvalidPackageManagerPinError` is the class tag of
 	// the package's pin parser: it survives minification as one string per copy, and the control is that the
 	// installed source of each copy holds it, so a second copy in `main.js` would make the count two.
 	it("carries one copy of @effected/npm: its pin parser's tag appears once in main.js and never in post.js", () => {
