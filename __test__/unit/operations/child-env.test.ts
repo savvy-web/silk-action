@@ -1,7 +1,9 @@
+import { tmpdir } from "node:os";
+import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
 import { ChildEnv, ChildSpawn } from "@effected/github-actions";
-import { Duration } from "effect";
-import { childOptions, mergeCommandEnvironment, platformOf } from "../../../src/operations/child-env.js";
+import { Duration, Effect } from "effect";
+import { isolatedChild, mergeCommandEnvironment, platformOf } from "../../../src/operations/child-env.js";
 
 /** A small runner environment: what every case starts from. */
 const base: Readonly<Record<string, string>> = {
@@ -11,152 +13,177 @@ const base: Readonly<Record<string, string>> = {
 	GITHUB_STEP_SUMMARY: "/runner/_temp/_runner_file_commands/step_summary_1",
 };
 
-/** The operation's own runner files. */
-const files: Readonly<Record<string, string>> = {
-	GITHUB_OUTPUT: "/runner/_temp/silk/op/output",
-	GITHUB_ENV: "/runner/_temp/silk/op/env",
-	GITHUB_PATH: "/runner/_temp/silk/op/path",
-	GITHUB_STATE: "/runner/_temp/silk/op/state",
-};
+/** The four runner files a child gets throwaway stand-ins for. */
+const STAND_INS = ["GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH", "GITHUB_STATE"] as const;
+
+/** The three the job's own are shared for. */
+const SHARED = ["GITHUB_STEP_SUMMARY", "GITHUB_ARTIFACTS", "GITHUB_ARTIFACTS_LIST"] as const;
+
+type Params = Parameters<typeof isolatedChild>[1];
+
+/**
+ * `isolatedChild` over a real directory: the kit makes the throwaway files and removes them when the scope closes, so
+ * a case reads `files` (their paths) and `options` and nothing else.
+ */
+const isolate = (params: Partial<Params> & Pick<Params, "base">) =>
+	Effect.scoped(isolatedChild(tmpdir(), { platform: "linux", extra: {}, pathPrepends: [], ...params })).pipe(
+		Effect.provide(NodeServices.layer),
+	);
 
 const build = (
 	extraBase: Readonly<Record<string, string>> = {},
 	extra: Readonly<Record<string, string>> = {},
 	pathPrepends: ReadonlyArray<string> = [],
-) => childOptions({ base: { ...base, ...extraBase }, platform: "linux", files, extra, pathPrepends });
+) => isolate({ base: { ...base, ...extraBase }, extra, pathPrepends });
 
-describe("childOptions", () => {
-	it("removes the runtime and OIDC credentials", () => {
-		const credentials = Object.fromEntries(ChildEnv.actionPrivate.names.map((name) => [name, `value-of-${name}`]));
-		assert.isAbove(ChildEnv.actionPrivate.names.length, 0);
-		const { env } = build(credentials);
-		for (const name of ChildEnv.actionPrivate.names) {
-			assert.notProperty(env, name);
-		}
-	});
+describe("isolatedChild", () => {
+	it.effect("removes the runtime and OIDC credentials", () =>
+		Effect.gen(function* () {
+			const credentials = Object.fromEntries(ChildEnv.actionPrivate.names.map((name) => [name, `value-of-${name}`]));
+			assert.isAbove(ChildEnv.actionPrivate.names.length, 0);
+			const { env } = (yield* build(credentials)).options;
+			for (const name of ChildEnv.actionPrivate.names) {
+				assert.notProperty(env, name);
+			}
+		}),
+	);
 
-	it("removes every input, declared or not", () => {
-		const { env } = build({ "INPUT_PLAN-ID": "pln_1", INPUT_TOKEN: "ghs_secret", INPUT_SOMETHING_ELSE: "x" });
-		assert.deepStrictEqual(
-			Object.keys(env).filter((key) => key.startsWith("INPUT_")),
-			[],
-		);
-	});
+	it.effect("removes every input, declared or not", () =>
+		Effect.gen(function* () {
+			const { env } = (yield* build({ "INPUT_PLAN-ID": "pln_1", INPUT_TOKEN: "ghs_secret", INPUT_SOMETHING_ELSE: "x" }))
+				.options;
+			assert.deepStrictEqual(
+				Object.keys(env).filter((key) => key.startsWith("INPUT_")),
+				[],
+			);
+		}),
+	);
 
-	it("removes saved state", () => {
-		const { env } = build({ STATE_startTime: "1765238400000" });
-		assert.deepStrictEqual(
-			Object.keys(env).filter((key) => key.startsWith("STATE_")),
-			[],
-		);
-	});
+	it.effect("removes saved state", () =>
+		Effect.gen(function* () {
+			const { env } = (yield* build({ STATE_startTime: "1765238400000" })).options;
+			assert.deepStrictEqual(
+				Object.keys(env).filter((key) => key.startsWith("STATE_")),
+				[],
+			);
+		}),
+	);
 
-	it("carries everything else, the job summary file included", () => {
-		const { env } = build();
-		assert.strictEqual(env.PATH, base.PATH);
-		assert.strictEqual(env.HOME, base.HOME);
-		assert.strictEqual(env.GITHUB_REPOSITORY, base.GITHUB_REPOSITORY);
-		assert.strictEqual(env.GITHUB_STEP_SUMMARY, base.GITHUB_STEP_SUMMARY);
-	});
+	it.effect("carries everything else, the job summary file included", () =>
+		Effect.gen(function* () {
+			const { env } = (yield* build()).options;
+			assert.strictEqual(env.PATH, base.PATH);
+			assert.strictEqual(env.HOME, base.HOME);
+			assert.strictEqual(env.GITHUB_REPOSITORY, base.GITHUB_REPOSITORY);
+			assert.strictEqual(env.GITHUB_STEP_SUMMARY, base.GITHUB_STEP_SUMMARY);
+		}),
+	);
 
-	it("carries a variable the workflow itself supplied", () => {
-		const { env } = build({ NPM_TOKEN: "x" });
-		assert.strictEqual(env.NPM_TOKEN, "x");
-	});
+	it.effect("carries a variable the workflow itself supplied", () =>
+		Effect.gen(function* () {
+			const { env } = (yield* build({ NPM_TOKEN: "x" })).options;
+			assert.strictEqual(env.NPM_TOKEN, "x");
+		}),
+	);
 
-	it("points the runner files at the operation's own", () => {
-		const { env } = build({
-			GITHUB_OUTPUT: "/runner/action/output",
-			GITHUB_ENV: "/runner/action/env",
-			GITHUB_PATH: "/runner/action/path",
-			GITHUB_STATE: "/runner/action/state",
-		});
-		assert.strictEqual(env.GITHUB_OUTPUT, files.GITHUB_OUTPUT);
-		assert.strictEqual(env.GITHUB_ENV, files.GITHUB_ENV);
-		assert.strictEqual(env.GITHUB_PATH, files.GITHUB_PATH);
-		assert.strictEqual(env.GITHUB_STATE, files.GITHUB_STATE);
-	});
+	it.effect("points the runner files at the operation's own", () =>
+		Effect.gen(function* () {
+			const { files, options } = yield* build({
+				GITHUB_OUTPUT: "/runner/action/output",
+				GITHUB_ENV: "/runner/action/env",
+				GITHUB_PATH: "/runner/action/path",
+				GITHUB_STATE: "/runner/action/state",
+			});
+			assert.sameMembers(Object.keys(files), [...STAND_INS]);
+			for (const name of STAND_INS) {
+				assert.strictEqual(options.env[name], files[name], name);
+				assert.notInclude(options.env[name], "/runner/action/");
+			}
+		}),
+	);
 
-	it("lets the plan's env win", () => {
-		const { env } = build({ CI: "true" }, { CI: "1", GITHUB_ENV: "/x" });
-		assert.strictEqual(env.CI, "1");
-		assert.strictEqual(env.GITHUB_ENV, "/x");
-	});
+	it.effect("lets the plan's env win", () =>
+		Effect.gen(function* () {
+			const { env } = (yield* build({ CI: "true" }, { CI: "1", GITHUB_ENV: "/x" })).options;
+			assert.strictEqual(env.CI, "1");
+			assert.strictEqual(env.GITHUB_ENV, "/x");
+		}),
+	);
 
-	it("does not extend the parent environment", () => {
-		const result = build();
-		assert.strictEqual(result.extendEnv, false);
-	});
+	it.effect("does not extend the parent environment", () =>
+		Effect.gen(function* () {
+			assert.strictEqual((yield* build()).options.extendEnv, false);
+		}),
+	);
 
-	it("replaces a differently cased variable on Windows instead of adding a second", () => {
-		const { env } = childOptions({
-			base: { Path: "C:\\a" },
-			platform: "win32",
-			files,
-			extra: { PATH: "C:\\b" },
-			pathPrepends: [],
-		});
-		const spellings = Object.keys(env).filter((key) => /^path$/i.test(key));
-		assert.deepStrictEqual(spellings, ["Path"]);
-		assert.strictEqual(env.Path, "C:\\b");
-	});
+	it.effect("replaces a differently cased variable on Windows instead of adding a second", () =>
+		Effect.gen(function* () {
+			const { env } = (yield* isolate({ base: { Path: "C:\\a" }, platform: "win32", extra: { PATH: "C:\\b" } }))
+				.options;
+			const spellings = Object.keys(env).filter((key) => /^path$/i.test(key));
+			assert.deepStrictEqual(spellings, ["Path"]);
+			assert.strictEqual(env.Path, "C:\\b");
+		}),
+	);
 
-	it("keeps names that differ only in case apart off Windows", () => {
-		const { env } = childOptions({
-			base: { Path: "/a" },
-			platform: "linux",
-			files,
-			extra: { PATH: "/b" },
-			pathPrepends: [],
-		});
-		assert.strictEqual(env.Path, "/a");
-		assert.strictEqual(env.PATH, "/b");
-	});
+	it.effect("keeps names that differ only in case apart off Windows", () =>
+		Effect.gen(function* () {
+			const { env } = (yield* isolate({ base: { Path: "/a" }, extra: { PATH: "/b" } })).options;
+			assert.strictEqual(env.Path, "/a");
+			assert.strictEqual(env.PATH, "/b");
+		}),
+	);
 
-	it("lets the plan re-grant a name withheld from the action's own environment", () => {
-		const { env } = build({ INPUT_FOO: "from-action", INPUT_BAR: "y" }, { INPUT_FOO: "from-plan" });
-		assert.strictEqual(env.INPUT_FOO, "from-plan");
-		assert.notProperty(env, "INPUT_BAR");
-	});
+	it.effect("lets the plan re-grant a name withheld from the action's own environment", () =>
+		Effect.gen(function* () {
+			const { env } = (yield* build({ INPUT_FOO: "from-action", INPUT_BAR: "y" }, { INPUT_FOO: "from-plan" })).options;
+			assert.strictEqual(env.INPUT_FOO, "from-plan");
+			assert.notProperty(env, "INPUT_BAR");
+		}),
+	);
 });
 
-describe("childOptions PATH", () => {
-	it("puts the prepends, in order, in front of the base PATH", () => {
-		const { env } = build({ PATH: "/usr/bin" }, {}, ["/a", "/b"]);
-		assert.strictEqual(env.PATH, "/a:/b:/usr/bin");
-	});
+describe("isolatedChild PATH", () => {
+	it.effect("puts the prepends, in order, in front of the base PATH", () =>
+		Effect.gen(function* () {
+			const { env } = (yield* build({ PATH: "/usr/bin" }, {}, ["/a", "/b"])).options;
+			assert.strictEqual(env.PATH, "/a:/b:/usr/bin");
+		}),
+	);
 
-	it("lets an operation's own PATH replace the prepended one", () => {
-		const { env } = build({ PATH: "/usr/bin" }, { PATH: "/x" }, ["/a", "/b"]);
-		assert.strictEqual(env.PATH, "/x");
-	});
+	it.effect("lets an operation's own PATH replace the prepended one", () =>
+		Effect.gen(function* () {
+			const { env } = (yield* build({ PATH: "/usr/bin" }, { PATH: "/x" }, ["/a", "/b"])).options;
+			assert.strictEqual(env.PATH, "/x");
+		}),
+	);
 
-	it("leaves PATH exactly as it was when there are no prepends", () => {
-		assert.strictEqual(build({ PATH: "/usr/bin" }).env.PATH, "/usr/bin");
-	});
+	it.effect("leaves PATH exactly as it was when there are no prepends", () =>
+		Effect.gen(function* () {
+			assert.strictEqual((yield* build({ PATH: "/usr/bin" })).options.env.PATH, "/usr/bin");
+		}),
+	);
 
-	it("leaves PATH absent when there are no prepends and no base PATH", () => {
-		const { PATH: _omitted, ...withoutPath } = base;
-		const { env } = childOptions({ base: withoutPath, platform: "linux", files, extra: {}, pathPrepends: [] });
-		assert.notProperty(env, "PATH");
-	});
+	it.effect("leaves PATH absent when there are no prepends and no base PATH", () =>
+		Effect.gen(function* () {
+			const { PATH: _omitted, ...withoutPath } = base;
+			const { env } = (yield* isolate({ base: withoutPath })).options;
+			assert.notProperty(env, "PATH");
+		}),
+	);
 
-	it("gives only the prepends when the base has no PATH", () => {
-		const { PATH: _omitted, ...withoutPath } = base;
-		const { env } = childOptions({
-			base: withoutPath,
-			platform: "linux",
-			files,
-			extra: {},
-			pathPrepends: ["/a", "/b"],
-		});
-		assert.strictEqual(env.PATH, "/a:/b");
-	});
+	it.effect("gives only the prepends when the base has no PATH", () =>
+		Effect.gen(function* () {
+			const { PATH: _omitted, ...withoutPath } = base;
+			const { env } = (yield* isolate({ base: withoutPath, pathPrepends: ["/a", "/b"] })).options;
+			assert.strictEqual(env.PATH, "/a:/b");
+		}),
+	);
 });
 
-describe("childOptions: the environment is what the action's own withholding gave", () => {
+describe("isolatedChild: the environment is what the action's own withholding gave", () => {
 	// Before round 7 this module built the environment itself (`ChildEnv.withhold` over `actionPrivate`, with four
-	// runner files of its own). It is now the kit's `ChildSpawn.options`, which withholds every runner file, so the
+	// runner files of its own). It is now the kit's `ChildSpawn.isolated`, which withholds every runner file, so the
 	// job's summary and attestation files are given back. The old formula is spelled out here as the reference.
 	const everyRunnerFile = Object.fromEntries(ChildEnv.runnerFiles.map((name) => [name, `/job/${name}`]));
 	const rich = {
@@ -169,11 +196,13 @@ describe("childOptions: the environment is what the action's own withholding gav
 		"INPUT_PLAN-ID": "pln_1",
 		STATE_key: "v",
 	};
-	// What `ChildSpawn.isolateRunnerFiles` answers when it is given `SHARED_RUNNER_FILES`: the four others only.
-	const stand = files;
 	const extra = { CI: "1", PNPM_CONFIG_STORE_DIR: "/store" };
 
-	const reference = (base: Readonly<Record<string, string>>, prepends: ReadonlyArray<string>) => {
+	const reference = (
+		files: Readonly<Record<string, string>>,
+		base: Readonly<Record<string, string>>,
+		prepends: ReadonlyArray<string>,
+	) => {
 		const [first, ...rest] = prepends;
 		return ChildEnv.withhold(base, {
 			...ChildEnv.actionPrivate,
@@ -186,74 +215,120 @@ describe("childOptions: the environment is what the action's own withholding gav
 		});
 	};
 
-	it("is the same environment, byte for byte, with and without prepends", () => {
-		for (const prepends of [[], ["/a", "/b"]]) {
-			const now = childOptions({ base: rich, platform: "linux", files: stand, extra, pathPrepends: prepends });
-			assert.deepStrictEqual(now.env, reference(rich, prepends).env);
-			assert.strictEqual(now.extendEnv, false);
-		}
-	});
+	it.effect("is the same environment, byte for byte, with and without prepends", () =>
+		Effect.gen(function* () {
+			for (const prepends of [[], ["/a", "/b"]]) {
+				const { files, options } = yield* isolate({ base: rich, extra, pathPrepends: prepends });
+				assert.deepStrictEqual(options.env, reference(files, rich, prepends).env);
+				assert.strictEqual(options.extendEnv, false);
+			}
+		}),
+	);
 
-	it("shares the job's summary and attestation files and replaces the four others", () => {
-		const { env } = childOptions({ base: rich, platform: "linux", files: stand, extra: {}, pathPrepends: [] });
-		for (const name of ["GITHUB_STEP_SUMMARY", "GITHUB_ARTIFACTS", "GITHUB_ARTIFACTS_LIST"]) {
-			assert.strictEqual(env[name], `/job/${name}`, name);
-		}
-		for (const name of ["GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH", "GITHUB_STATE"]) {
-			assert.strictEqual(env[name], files[name], name);
-		}
-	});
+	it.effect("shares the job's summary and attestation files and replaces the four others", () =>
+		Effect.gen(function* () {
+			const { files, options } = yield* isolate({ base: rich });
+			for (const name of SHARED) {
+				assert.strictEqual(options.env[name], `/job/${name}`, name);
+				assert.notProperty(files, name);
+			}
+			for (const name of STAND_INS) {
+				assert.strictEqual(options.env[name], files[name], name);
+				assert.notStrictEqual(options.env[name], `/job/${name}`, name);
+			}
+		}),
+	);
 
-	it("leaves a shared file absent when the action has none, rather than leaving the stand-in", () => {
-		const { env } = childOptions({
-			base: { PATH: "/usr/bin" },
-			platform: "linux",
-			files: stand,
-			extra: {},
-			pathPrepends: [],
-		});
-		for (const name of ["GITHUB_STEP_SUMMARY", "GITHUB_ARTIFACTS", "GITHUB_ARTIFACTS_LIST"]) {
-			assert.notProperty(env, name);
-		}
-	});
+	it.effect("leaves a shared file absent when the action has none, rather than leaving the stand-in", () =>
+		Effect.gen(function* () {
+			const { env } = (yield* isolate({ base: { PATH: "/usr/bin" } })).options;
+			for (const name of SHARED) {
+				assert.notProperty(env, name);
+			}
+		}),
+	);
 
-	it("lets an operation re-grant any of them, the shared ones included", () => {
-		const { env } = childOptions({
-			base: rich,
-			platform: "linux",
-			files: stand,
-			extra: { GITHUB_STEP_SUMMARY: "/own/summary" },
-			pathPrepends: [],
-		});
-		assert.strictEqual(env.GITHUB_STEP_SUMMARY, "/own/summary");
-	});
+	it.effect("lets an operation re-grant any of them, the shared ones included", () =>
+		Effect.gen(function* () {
+			const { env } = (yield* isolate({ base: rich, extra: { GITHUB_STEP_SUMMARY: "/own/summary" } })).options;
+			assert.strictEqual(env.GITHUB_STEP_SUMMARY, "/own/summary");
+		}),
+	);
+
+	// In the kit a shared name is the step's own whatever `set` says, so the operation's name is left out of the list.
+	it.effect("gives an operation that sets one of them its own value and the others the job's", () =>
+		Effect.gen(function* () {
+			for (const own of SHARED) {
+				const { env } = (yield* isolate({ base: rich, extra: { [own]: `/own/${own}` } })).options;
+				for (const name of SHARED) {
+					assert.strictEqual(env[name], name === own ? `/own/${own}` : `/job/${name}`, `${own} set, ${name}`);
+				}
+			}
+		}),
+	);
+
+	it.effect("gives an operation that sets none of them the job's own, all three", () =>
+		Effect.gen(function* () {
+			const { env } = (yield* isolate({ base: rich, extra: { OTHER: "x" } })).options;
+			for (const name of SHARED) {
+				assert.strictEqual(env[name], `/job/${name}`, name);
+			}
+		}),
+	);
+
+	it.effect("gives an operation that sets one of them its own value even when the action has none", () =>
+		Effect.gen(function* () {
+			const { env } = (yield* isolate({ base: { PATH: "/usr/bin" }, extra: { GITHUB_STEP_SUMMARY: "/own" } })).options;
+			assert.strictEqual(env.GITHUB_STEP_SUMMARY, "/own");
+			assert.notProperty(env, "GITHUB_ARTIFACTS");
+		}),
+	);
+
+	it.effect("matches a shared name in any casing on Windows, and only exactly elsewhere", () =>
+		Effect.gen(function* () {
+			const win = (yield* isolate({ base: rich, platform: "win32", extra: { github_step_summary: "/own" } })).options;
+			assert.strictEqual(win.env.GITHUB_STEP_SUMMARY, "/own");
+			assert.strictEqual(win.env.GITHUB_ARTIFACTS, "/job/GITHUB_ARTIFACTS");
+			const linux = (yield* isolate({ base: rich, extra: { github_step_summary: "/own" } })).options;
+			assert.strictEqual(linux.env.GITHUB_STEP_SUMMARY, "/job/GITHUB_STEP_SUMMARY");
+			assert.strictEqual(linux.env.github_step_summary, "/own");
+		}),
+	);
 });
 
-describe("childOptions: the spawn options", () => {
-	const make = (over: Partial<Parameters<typeof childOptions>[0]> = {}) =>
-		childOptions({ base: { PATH: "/usr/bin" }, platform: "linux", files, extra: {}, pathPrepends: [], ...over });
-	const graceOf = (options: ReturnType<typeof childOptions>) => Duration.fromInputUnsafe(options.forceKillAfter);
+describe("isolatedChild: the spawn options", () => {
+	const make = (over: Partial<Params> = {}) => isolate({ base: { PATH: "/usr/bin" }, ...over });
+	const graceOf = (options: { readonly forceKillAfter: Duration.Input }) =>
+		Duration.fromInputUnsafe(options.forceKillAfter);
 
-	it("ignores stdin, inherits stdout and stderr, keeps the parent's environment out and force-kills after five seconds", () => {
-		const options = make({ cwd: "/work" });
-		assert.strictEqual(options.stdin, "ignore");
-		assert.strictEqual(options.stdout, "inherit");
-		assert.strictEqual(options.stderr, "inherit");
-		assert.strictEqual(options.cwd, "/work");
-		assert.strictEqual(options.extendEnv, false);
-		assert.isTrue(Duration.equals(graceOf(options), Duration.seconds(5)));
-		assert.isTrue(Duration.equals(Duration.fromInputUnsafe(ChildSpawn.defaultKillGrace), Duration.seconds(5)));
-	});
+	it.effect(
+		"ignores stdin, inherits stdout and stderr, keeps the parent's environment out and force-kills after five seconds",
+		() =>
+			Effect.gen(function* () {
+				const { options } = yield* make({ cwd: "/work" });
+				assert.strictEqual(options.stdin, "ignore");
+				assert.strictEqual(options.stdout, "inherit");
+				assert.strictEqual(options.stderr, "inherit");
+				assert.strictEqual(options.cwd, "/work");
+				assert.strictEqual(options.extendEnv, false);
+				assert.isTrue(Duration.equals(graceOf(options), Duration.seconds(5)));
+				assert.isTrue(Duration.equals(Duration.fromInputUnsafe(ChildSpawn.defaultKillGrace), Duration.seconds(5)));
+			}),
+	);
 
-	it("takes a shorter grace when it is given one, and a cwd only when it is given one", () => {
-		const options = make({ killGrace: Duration.millis(300) });
-		assert.isTrue(Duration.equals(graceOf(options), Duration.millis(300)));
-		assert.notProperty(options, "cwd");
-	});
+	it.effect("takes a shorter grace when it is given one, and a cwd only when it is given one", () =>
+		Effect.gen(function* () {
+			const { options } = yield* make({ killGrace: Duration.millis(300) });
+			assert.isTrue(Duration.equals(graceOf(options), Duration.millis(300)));
+			assert.notProperty(options, "cwd");
+		}),
+	);
 
-	it("leaves detached unset, so the child has a process group of its own on POSIX", () => {
-		assert.notProperty(make(), "detached");
-	});
+	it.effect("leaves detached unset, so the child has a process group of its own on POSIX", () =>
+		Effect.gen(function* () {
+			assert.notProperty((yield* make()).options, "detached");
+		}),
+	);
 });
 
 describe("platformOf", () => {
@@ -338,9 +413,14 @@ describe("mergeCommandEnvironment: the BATS variables", () => {
 		});
 	});
 
-	it("reaches the command's environment, over a base that already holds the name", () => {
-		const { env } = build({ BATS_LIB_PATH: "/runner/own" }, mergeCommandEnvironment(bats, { BATS_PATH: "/own/bats" }));
-		assert.strictEqual(env.BATS_LIB_PATH, bats.BATS_LIB_PATH);
-		assert.strictEqual(env.BATS_PATH, "/own/bats");
-	});
+	it.effect("reaches the command's environment, over a base that already holds the name", () =>
+		Effect.gen(function* () {
+			const { env } = (yield* build(
+				{ BATS_LIB_PATH: "/runner/own" },
+				mergeCommandEnvironment(bats, { BATS_PATH: "/own/bats" }),
+			)).options;
+			assert.strictEqual(env.BATS_LIB_PATH, bats.BATS_LIB_PATH);
+			assert.strictEqual(env.BATS_PATH, "/own/bats");
+		}),
+	);
 });

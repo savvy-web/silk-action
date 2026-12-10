@@ -15,14 +15,13 @@
  * This is hygiene, not a boundary: a process on the same runner, as the same
  * user, can read the action's environment by other means.
  *
- * `childOptions` and the rest are pure: no service, nothing read from the ambient process. `throwawayRunnerFiles` is the one
- * effect here, the kit's `ChildSpawn.isolateRunnerFiles` with the one `share` list, so the two calls the kit needs it in
- * cannot be applied apart.
+ * Everything here is pure (no service, nothing read from the ambient process) but `isolatedChild`, which makes the
+ * throwaway runner files: the kit's `ChildSpawn.isolated`, so the files and the options come from one `share` list.
  *
  * @module operations/child-env
  */
 
-import type { ChildSpawnCommandOptions, RunnerFileName } from "@effected/github-actions";
+import type { RunnerFileName } from "@effected/github-actions";
 import { ChildSpawn } from "@effected/github-actions";
 import type { Duration } from "effect";
 
@@ -72,10 +71,8 @@ export const mergeCommandEnvironment = (
  * @remarks
  * The job summary and the step's attestation subjects (`GITHUB_ARTIFACTS`, and `GITHUB_ARTIFACTS_LIST`, the read-only
  * view of those declared so far), so a command can add to the summary and to the subjects as a `run:` step can. The
- * kit's `ChildSpawn` withholds all three by default. The one list goes to both of the kit's calls: to
- * `ChildSpawn.isolateRunnerFiles` through {@link throwawayRunnerFiles}, which makes no stand-in for a shared name, and
- * to {@link childOptions}, which hands the child the action's own value of each, and none at all when the action has
- * none. An entry in `set` beats `share`, so a files overlay made without the list would silently replace the job's own.
+ * kit's `ChildSpawn` withholds all three by default. A name the operation itself sets is left out of the list for
+ * that spawn ({@link sharedFor}): in the kit a shared name is the step's own whatever `set` says.
  */
 const SHARED_RUNNER_FILES: ReadonlyArray<RunnerFileName> = [
 	"GITHUB_STEP_SUMMARY",
@@ -84,51 +81,61 @@ const SHARED_RUNNER_FILES: ReadonlyArray<RunnerFileName> = [
 ];
 
 /**
- * What a child is spawned with: its whole environment and the kit's action defaults for the rest.
+ * The runner files to share with a child that is given `extra` as its own entries: the job's summary and attestation
+ * files, less any name `extra` sets.
  *
  * @remarks
- * The kit's `ChildSpawn.options` over `base` without `ChildEnv.actionAndStepPrivate`'s variables, then in the kit's
- * order: `PATH` with `pathPrepends` in front of it (the setup phase's directories, first wins; none leaves `PATH` as it
- * was, absent included; the kit's `prependBasePath`), the job's own summary and attestation files
- * ({@link SHARED_RUNNER_FILES}), then `files` (`ChildSpawn.isolateRunnerFiles`' answer, made with the same share list)
- * and `extra` (what setup added with the operation's own `env` laid over it, see {@link mergeCommandEnvironment}) as
- * `set`, on top. A `PATH` in `extra` replaces the prepended one whole, by design. An operation's entries win over
- * everything else, the runner files included: the plan is the bot's statement of what to run, and an entry in `set`
- * may re-grant a withheld name, so an operation's `env` can too. On `win32` the overlay matches a name in any casing
- * and writes it under the spelling `base` already holds, so an operation's `PATH` replaces `Path` rather than sitting
- * beside it; elsewhere a differently-cased name `base` holds stays.
- *
- * The answer is a whole `ChildProcess` options value: `extendEnv: false` (the parent's own block stays out), stdin
- * ignored, stdout and stderr inherited, `forceKillAfter` at `killGrace` (five seconds when none is given), the
- * process group of its own the spawner makes on POSIX, and `cwd` when one is given.
+ * The plan is the bot's statement of what to run, so an operation's own `env` wins over everything, a shared runner
+ * file included. In the kit's `ChildSpawn` an entry in `set` for a shared name is overridden by the step's own value,
+ * so the name has to be left out of the list: it then gets a throwaway stand-in (or stays withheld, as the
+ * attestation list does), and the operation's entry replaces that through `set`. On `win32` a name matches in any
+ * casing, as the kit's overlay does; elsewhere a differently cased name is another variable and shares nothing.
  */
-export const childOptions = (params: {
-	readonly base: Readonly<Record<string, string>>;
-	readonly platform: string;
-	readonly files: Readonly<Record<string, string>>;
-	readonly extra: Readonly<Record<string, string>>;
-	readonly pathPrepends: ReadonlyArray<string>;
-	readonly cwd?: string;
-	readonly killGrace?: Duration.Input;
-}): ChildSpawnCommandOptions =>
-	ChildSpawn.options({
+const sharedFor = (extra: Readonly<Record<string, string>>, platform: string): ReadonlyArray<RunnerFileName> => {
+	const set = new Set(Object.keys(extra).map((name) => (platform === "win32" ? name.toUpperCase() : name)));
+	return SHARED_RUNNER_FILES.filter((name) => !set.has(platform === "win32" ? name.toUpperCase() : name));
+};
+
+/**
+ * What a child is spawned with, and the throwaway runner files it writes instead of the step's own: the kit's
+ * `ChildSpawn.isolated`, made from one `share` list so the files and the environment cannot be paired apart.
+ *
+ * @remarks
+ * The files go in a directory of their own under `directory`, removed when the enclosing scope closes (after the
+ * child's own release, if the child was spawned in that scope); the kit's removal is best-effort and never decides
+ * how the work ended. The options are the kit's `ChildSpawn.options` over `base` without
+ * `ChildEnv.actionAndStepPrivate`'s variables, then in the kit's order: `PATH` with `pathPrepends` in front of it (the
+ * setup phase's directories, first wins; none leaves `PATH` as it was, absent included; the kit's `prependBasePath`),
+ * the throwaway files, `extra` (what setup added with the operation's own `env` laid over it, see
+ * {@link mergeCommandEnvironment}) as `set`, then the job's own summary and attestation files ({@link sharedFor}). A
+ * `PATH` in `extra` replaces the prepended one whole, by design. An operation's entries win over everything else, the
+ * runner files included: the plan is the bot's statement of what to run, and an entry in `set` may re-grant a
+ * withheld name, so an operation's `env` can too. On `win32` the overlay matches a name in any casing and writes it
+ * under the spelling `base` already holds, so an operation's `PATH` replaces `Path` rather than sitting beside it;
+ * elsewhere a differently-cased name `base` holds stays.
+ *
+ * The `options` are a whole `ChildProcess` options value: `extendEnv: false` (the parent's own block stays out), stdin
+ * ignored, stdout and stderr inherited, `forceKillAfter` at `killGrace` (five seconds when none is given), the
+ * process group of its own the spawner makes on POSIX, and `cwd` when one is given. `files` maps each replaced
+ * runner file's variable to its throwaway file's path.
+ */
+export const isolatedChild = (
+	directory: string,
+	params: {
+		readonly base: Readonly<Record<string, string>>;
+		readonly platform: string;
+		readonly extra: Readonly<Record<string, string>>;
+		readonly pathPrepends: ReadonlyArray<string>;
+		readonly cwd?: string;
+		readonly killGrace?: Duration.Input;
+	},
+) =>
+	ChildSpawn.isolated(directory, {
 		base: params.base,
 		platform: params.platform,
 		prependBasePath: params.pathPrepends,
-		share: SHARED_RUNNER_FILES,
-		set: { ...params.files, ...params.extra },
+		share: sharedFor(params.extra, params.platform),
+		set: params.extra,
 		...(params.cwd === undefined ? {} : { cwd: params.cwd }),
 		...(params.killGrace === undefined ? {} : { killGrace: params.killGrace }),
 	});
-
-/**
- * Throwaway runner files for one child, in a directory of their own under `directory`, and the `set` overlay that
- * points the child at them: the kit's `ChildSpawn.isolateRunnerFiles` with {@link SHARED_RUNNER_FILES}.
- *
- * @remarks
- * Pass the answer as `files` to {@link childOptions}, which names the same list. The directory is removed when the
- * enclosing scope closes, after the child's own release if the child was spawned in that scope; the kit's removal is
- * best-effort and never decides how the work ended.
- */
-export const throwawayRunnerFiles = (directory: string) =>
-	ChildSpawn.isolateRunnerFiles(directory, { share: SHARED_RUNNER_FILES });

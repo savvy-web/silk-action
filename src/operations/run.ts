@@ -14,7 +14,7 @@
  * The command runs as `bash --noprofile --norc -eo pipefail -c <command>`,
  * what a workflow `run:` step with `shell: bash` runs, in its own process group
  * (the spawner's default on POSIX). Its environment is built by
- * {@link childOptions}, with its own throwaway runner files in a directory of
+ * {@link isolatedChild}, with its own throwaway runner files in a directory of
  * its own under `<tempDirectory>/silk/<id>/` that the end of the operation removes.
  *
  * **Output is inherited, and therefore unfiltered.** The command writes
@@ -43,7 +43,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import type { RunOperation } from "../contract/plan.js";
 import { OperationResult } from "../contract/result.js";
 import { formatCommandLine } from "../format.js";
-import { childOptions, mergeCommandEnvironment, platformOf, throwawayRunnerFiles } from "./child-env.js";
+import { isolatedChild, mergeCommandEnvironment, platformOf } from "./child-env.js";
 
 /** Where and with what one operation runs. */
 export interface OperationContext {
@@ -75,18 +75,17 @@ const execute = (operation: RunOperation, context: OperationContext) =>
 			const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 			// The files' directory is removed when this scope closes, after the child's own release (the last acquired is
 			// released first), so the process group is gone first; the kit's removal never decides how the work ended.
-			const files = yield* throwawayRunnerFiles(path.join(context.tempDirectory, "silk", operation.id));
+			const { options } = yield* isolatedChild(path.join(context.tempDirectory, "silk", operation.id), {
+				base: context.environment,
+				platform: platformOf(context.os),
+				extra: mergeCommandEnvironment(context.setupEnvironment, operation.env),
+				pathPrepends: context.pathPrepends,
+				cwd: path.resolve(context.workspace, operation.cwd ?? "."),
+			});
 			const command = ChildProcess.make(
 				"bash",
 				["--noprofile", "--norc", "-eo", "pipefail", "-c", operation.command],
-				childOptions({
-					base: context.environment,
-					platform: platformOf(context.os),
-					files,
-					extra: mergeCommandEnvironment(context.setupEnvironment, operation.env),
-					pathPrepends: context.pathPrepends,
-					cwd: path.resolve(context.workspace, operation.cwd ?? "."),
-				}),
+				options,
 			);
 			yield* Effect.logInfo(formatCommandLine(operation.command));
 			const handle = yield* spawner.spawn(command);

@@ -45,7 +45,7 @@
  * **What a failure says.** Every message is fixed text plus the plan's name
  * and version and the kit's own `PackageManagerInstaller.show` line for the
  * error: the reason and the pin, the artifact an integrity failure names, the
- * subject quoted (a URL without its userinfo, query and fragment, as an integrity failure's always is, or a path as a cache failure's or an extraction's is) and the
+ * subject quoted (a URL without its userinfo, query and fragment, as a download's, an integrity failure's and an extraction's always is, or, for a cache failure, the tool's name or a path inside the tool-cache entry being written, never a temporary path) and the
  * expected and actual digests where it has them. It never carries the `cause`
  * or a child's output: `show` leaves the first out and no child runs. An
  * integrity failure also says in words which integrity it is about, chosen

@@ -151,17 +151,26 @@ describe("probeVersion", () => {
 		}),
 	);
 
+	/** One thing the recorder saw: what kind it was, the span it belongs to and its text. */
+	interface Seen {
+		readonly kind: string;
+		readonly span: string;
+		readonly text: string;
+	}
+
 	/**
 	 * Runs a staged script as the probe under a logger at level `All` and a tracer that records every span: its name,
-	 * attributes, events and how it ended. Answers the outcome and everything recorded, as text. Spans of every level
-	 * are kept, the kit's `Debug` ones included.
+	 * attributes, events and how it ended, the exit rendered every way an exporter could (the object as `util.inspect`
+	 * shows it, a failure's `Cause.pretty`, `String`, `message` and `JSON.stringify`, and a success's value as JSON).
+	 * Answers the outcome and everything recorded, as `records` and as one text. Spans of every level are kept, the
+	 * kit's `Debug` ones included.
 	 */
 	const observed = (body: string, limits: ProbeLimits = LIMITS, run: typeof probeVersion = probeVersion) => {
-		const seen: Array<string> = [];
+		const records: Array<Seen> = [];
 		const tracer = Tracer.make({
 			span: (options) => {
 				const attributes = new Map<string, unknown>();
-				seen.push(`span ${options.name}`);
+				records.push({ kind: "span", span: options.name, text: options.name });
 				return {
 					_tag: "Span",
 					name: options.name,
@@ -175,15 +184,31 @@ describe("probeVersion", () => {
 					sampled: options.sampled,
 					kind: options.kind,
 					end: (_end, exit) => {
-						seen.push(`end ${options.name} ${inspect(exit, { depth: null })}`);
-						if (Exit.isFailure(exit)) seen.push(`end ${options.name} ${Cause.pretty(exit.cause)}`);
+						const note = (kind: string, text: string) => records.push({ kind, span: options.name, text });
+						note("exit-inspect", inspect(exit, { depth: null }));
+						if (Exit.isSuccess(exit)) {
+							note("exit-value", JSON.stringify(exit.value));
+							return;
+						}
+						note("exit-pretty", Cause.pretty(exit.cause));
+						for (const reason of exit.cause.reasons) {
+							if (Cause.isFailReason(reason)) {
+								note("exit-string", String(reason.error));
+								note("exit-message", reason.error instanceof Error ? reason.error.message : "");
+								note("exit-json", JSON.stringify(reason.error));
+							}
+						}
 					},
 					attribute: (key, value) => {
 						attributes.set(key, value);
-						seen.push(`attribute ${options.name} ${key}=${inspect(value, { depth: null })}`);
+						records.push({ kind: "attribute", span: options.name, text: `${key}=${inspect(value, { depth: null })}` });
 					},
 					event: (name, _time, eventAttributes) => {
-						seen.push(`event ${options.name} ${name} ${inspect(eventAttributes, { depth: null })}`);
+						records.push({
+							kind: "event",
+							span: options.name,
+							text: `${name} ${inspect(eventAttributes, { depth: null })}`,
+						});
 					},
 					addLinks: () => {},
 				};
@@ -209,7 +234,8 @@ describe("probeVersion", () => {
 					Effect.provideService(References.MinimumLogLevel, "All"),
 					Effect.provideService(References.MinimumTraceLevel, "All"),
 				);
-				return { outcome, seen: [...seen, ...logs].join("\n") };
+				const seen = [...records.map((record) => `${record.kind} ${record.span} ${record.text}`), ...logs].join("\n");
+				return { outcome, seen, records };
 			}),
 		).pipe(Effect.provide(NodeServices.layer));
 	};
@@ -234,19 +260,69 @@ describe("probeVersion", () => {
 		);
 	}
 
+	/** The kit's own call, with no guard around it: what the probe would be without `Effect.withTracerEnabled(false)`. */
+	const unguarded =
+		(limits: ProbeLimits): typeof probeVersion =>
+		(file) =>
+			Run.collect(ChildProcess.make(file, ["--version"], { stdin: "ignore", stderr: "ignore" }), {
+				maxOutputBytes: 1024,
+				timeout: limits.timeout,
+				killGrace: limits.killGrace,
+			}).pipe(Effect.ignore, Effect.as<Probe>({ _tag: "CouldNotRun" }));
+
 	it.live("control: the recorder sees the kit's spans, a timed-out run's child span included", () =>
 		Effect.gen(function* () {
-			const kit: typeof probeVersion = (file) =>
-				Run.collect(ChildProcess.make(file, ["--version"], { stdin: "ignore", stderr: "ignore" }), {
-					maxOutputBytes: 1024,
-					timeout: SHORT.timeout,
-					killGrace: SHORT.killGrace,
-				}).pipe(Effect.ignore, Effect.as<Probe>({ _tag: "CouldNotRun" }));
-			const { seen } = yield* observed("while :; do :; done", SHORT, kit);
+			const { seen } = yield* observed("while :; do :; done", SHORT, unguarded(SHORT));
 			assert.include(seen, "span effected.commands.Run.collect");
 			assert.include(seen, "span effected.commands.deadline.stopChild");
 		}),
 	);
+
+	/**
+	 * Why the guard stays. The kit's `Run.collect` is a span, recorded here with the guard off, and its exit no longer
+	 * puts a child's output in the failure's `message`, `String` or `Cause.pretty` (round 9). Two renderings an exporter
+	 * could still produce hold it, though: a failure's own fields (`CommandFailedError.stdout`, which `JSON.stringify` and
+	 * `util.inspect` show) and a success's value (a non-zero exit is a result, and it carries `stdout`). So the listed
+	 * kinds, and no others, hold the marker. When the kit stops carrying the output on a span's exit, this fails on the
+	 * kinds that no longer leak: that is the moment the guard can go.
+	 */
+	for (const [label, body, limits, leaking] of [
+		[
+			"a child that prints and is then ended by a signal",
+			`printf '${MARKER}'; kill -KILL $$`,
+			LIMITS,
+			["exit-inspect", "exit-json"],
+		],
+		["a child that prints and exits non-zero", `printf '${MARKER}'; exit 7`, LIMITS, ["exit-inspect", "exit-value"]],
+		["a child that prints past the cap, marker first", `printf '${MARKER}'; ${bytes(2000)}`, LIMITS, []],
+		["a child that prints and then never answers", `printf '${MARKER}'; while :; do :; done`, SHORT, []],
+	] as const) {
+		it.live(
+			`unguarded, the kit's span exit for ${label} holds its output only in: ${leaking.join(", ") || "nothing"}`,
+			() =>
+				Effect.gen(function* () {
+					const { records } = yield* observed(body, limits, unguarded(limits));
+					assert.isTrue(
+						records.some((record) => record.kind === "span" && record.span === "effected.commands.Run.collect"),
+						"the kit's span is recorded",
+					);
+					const holding = [
+						...new Set(records.filter((record) => record.text.includes(MARKER)).map((record) => record.kind)),
+					];
+					assert.deepStrictEqual(holding.sort(), [...leaking].sort());
+					// The three renderings a message, a log line or an exporter's exception event is made from are clean for all four.
+					for (const kind of ["exit-message", "exit-pretty", "exit-string"]) {
+						assert.notInclude(
+							records
+								.filter((record) => record.kind === kind)
+								.map((record) => record.text)
+								.join("\n"),
+							MARKER,
+						);
+					}
+				}),
+		);
+	}
 
 	it.live(
 		"an interruption from outside ends a child that ignores SIGTERM within the kill grace",

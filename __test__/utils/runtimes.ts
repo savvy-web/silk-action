@@ -49,6 +49,16 @@ export const versionLines = (name: RuntimeName, version: string): ReadonlyArray<
 export const versionScript = (name: RuntimeName, version: string): string => printing(...versionLines(name, version));
 
 /**
+ * What a staged tool is: where its entry is and the directory holding its executable. The kit's `ProvisionedFile`
+ * also carries the binary's path, whether the call hit the cache and whether it replaced an entry; a double fills
+ * those in from the call, so a staged answer is only the two directories.
+ */
+export interface StagedTool {
+	readonly directory: string;
+	readonly binDir: string;
+}
+
+/**
  * A staged runtime: a temp directory (removed with the scope) holding
  * `<directory>/bin/<name>`, executable, with `script` as its content.
  */
@@ -60,30 +70,92 @@ export const stageRuntime = (name: RuntimeName, script: string) =>
 		yield* fs.makeDirectory(binDir);
 		yield* fs.writeFileString(`${binDir}/${name}`, script, { mode: 0o755 });
 		yield* fs.chmod(`${binDir}/${name}`, 0o755);
-		return { directory, binDir } satisfies ProvisionedFile;
+		return { directory, binDir } satisfies StagedTool;
 	});
 
-/** One call a recording installer saw. */
-export type ProvisionCall = ProvisionArchiveOptions;
+/**
+ * One `provisionArchive` call a recording installer saw.
+ *
+ * @remarks
+ * The kit's options are generic in the error and requirements of the `verify` a call may carry. A recorder holds calls
+ * of every `verify`, so it records them as `unknown`: `Effect` is covariant in both, so a call with any `verify` is
+ * assignable to it, where `<never, never>` (the default) takes none.
+ */
+export type ProvisionCall = ProvisionArchiveOptions<unknown, unknown>;
 
-/** A `provisionArchive` or `provisionFile` member that records its options and answers `answer(options)`. */
-const recorded =
-	<O>(calls: Array<O>, answer: (options: O) => ProvisionedFile | ToolInstallerError) =>
-	(options: O) =>
-		Effect.suspend(() => {
-			calls.push(options);
-			const result = answer(options);
-			return result instanceof ToolInstallerError ? Effect.fail(result) : Effect.succeed(result);
-		});
+/** One `provisionFile` call a recording installer saw (`unknown` for the same reason as {@link ProvisionCall}). */
+export type ProvisionFileCall = ProvisionFileOptions<unknown, unknown>;
 
-/** One `provisionFile` call a recording installer saw. */
-export type ProvisionFileCall = ProvisionFileOptions;
+/** What a recording installer answers a call with: a staged tool, or the error to fail with. */
+export type ProvisionAnswer = StagedTool | ToolInstallerError;
+
+/**
+ * What the kit's answer holds besides the binary: the staged directories and a fresh install (`hit` and `replaced`
+ * are `false`). The one place a `ProvisionedFile` is begun, so a field the kit adds is added here and not in each suite.
+ */
+const freshInstall = (staged: StagedTool) => ({ ...staged, hit: false, replaced: false }) as const;
 
 /** What a recording installer answers `provisionFile` with, and where it records the calls. */
 export interface FileProvisioning {
 	readonly calls: Array<ProvisionFileCall>;
-	readonly answer: (options: ProvisionFileOptions) => ProvisionedFile | ToolInstallerError;
+	readonly answer: (options: ProvisionFileCall) => ProvisionAnswer;
 }
+
+/**
+ * A `provisionFile` member that records its options and answers `answer(options)`.
+ *
+ * @remarks
+ * The kit's member is generic (`<E, R>`, for the `verify` a call may carry), and a double has no `verify` to run, so
+ * `E` and `R` are `never` and the answer is the plain function; it is assignable to the generic member as it is.
+ */
+const recordingFile =
+	(calls: Array<ProvisionFileCall>, answer: FileProvisioning["answer"]): ToolInstallerShape["provisionFile"] =>
+	<E, R>(options: ProvisionFileOptions<E, R>) =>
+		Effect.suspend(() => {
+			calls.push(options);
+			const staged = answer(options);
+			return staged instanceof ToolInstallerError
+				? Effect.fail(staged)
+				: Effect.succeed({ ...freshInstall(staged), binary: `${staged.binDir}/${options.binary}` });
+		});
+
+/**
+ * A `provisionArchive` member that records its options and answers `answer(options)`.
+ *
+ * @remarks
+ * The kit's member is two generic overloads (a call that names a `binary` answers it typed present, a call that names
+ * only `requires` answers `undefined`). One function cannot be both without a cast, and the answer's `binary` follows
+ * the call's, so the overloads are stated once here, as a function declaration whose signatures are the kit's.
+ */
+const recordingArchive = (
+	calls: Array<ProvisionCall>,
+	answer: (options: ProvisionCall) => ProvisionAnswer,
+): ToolInstallerShape["provisionArchive"] => {
+	function provisionArchive<E, R>(
+		options: ProvisionArchiveOptions<E, R, string> & { readonly binary: string },
+	): Effect.Effect<ProvisionedFile, ToolInstallerError>;
+	function provisionArchive<E, R>(
+		options: ProvisionArchiveOptions<E, R, undefined> & {
+			readonly binary?: undefined;
+			readonly requires: readonly [string, ...Array<string>];
+		},
+	): Effect.Effect<ProvisionedFile<string | undefined>, ToolInstallerError>;
+	function provisionArchive(
+		options: ProvisionCall,
+	): Effect.Effect<ProvisionedFile<string | undefined>, ToolInstallerError> {
+		return Effect.suspend(() => {
+			calls.push(options);
+			const staged = answer(options);
+			return staged instanceof ToolInstallerError
+				? Effect.fail(staged)
+				: Effect.succeed({
+						...freshInstall(staged),
+						binary: options.binary === undefined ? undefined : `${staged.binDir}/${options.binary}`,
+					});
+		});
+	}
+	return provisionArchive;
+};
 
 /**
  * A `ToolInstaller` whose `provisionArchive` records its options and answers
@@ -92,12 +164,12 @@ export interface FileProvisioning {
  */
 export const recordingInstaller = (
 	calls: Array<ProvisionCall>,
-	answer: (options: ProvisionArchiveOptions) => ProvisionedFile | ToolInstallerError,
+	answer: (options: ProvisionCall) => ProvisionAnswer,
 	files?: FileProvisioning,
 ): Layer.Layer<ToolInstaller> =>
 	ToolInstaller.layerTest({
-		provisionArchive: recorded(calls, answer),
-		...(files === undefined ? {} : { provisionFile: recorded(files.calls, files.answer) }),
+		provisionArchive: recordingArchive(calls, answer),
+		...(files === undefined ? {} : { provisionFile: recordingFile(files.calls, files.answer) }),
 	});
 
 /**
@@ -111,7 +183,7 @@ export const stageBinary = (name: string, script: string) =>
 		const directory = yield* fs.makeTempDirectoryScoped({ prefix: `silk-tool-${name}-` });
 		yield* fs.writeFileString(`${directory}/${name}`, script, { mode: 0o755 });
 		yield* fs.chmod(`${directory}/${name}`, 0o755);
-		return { directory, binDir: directory } satisfies ProvisionedFile;
+		return { directory, binDir: directory } satisfies StagedTool;
 	});
 
 /** What `biome --version` prints. */
@@ -121,7 +193,7 @@ export const biomeVersionScript = (version: string): string => printing(`Version
 export const recordingFileInstaller = (
 	calls: Array<ProvisionFileCall>,
 	answer: FileProvisioning["answer"],
-): Layer.Layer<ToolInstaller> => ToolInstaller.layerTest({ provisionFile: recorded(calls, answer) });
+): Layer.Layer<ToolInstaller> => ToolInstaller.layerTest({ provisionFile: recordingFile(calls, answer) });
 
 /** What `bats --version` prints. */
 export const batsVersionScript = (version: string): string => printing(`Bats ${version}`);
@@ -139,7 +211,7 @@ export const stageBats = (script: string) =>
 		yield* fs.makeDirectory(binDir);
 		yield* fs.writeFileString(`${binDir}/bats`, script, { mode: 0o755 });
 		yield* fs.chmod(`${binDir}/bats`, 0o755);
-		return { directory, binDir } satisfies ProvisionedFile;
+		return { directory, binDir } satisfies StagedTool;
 	});
 
 /**
@@ -159,25 +231,28 @@ export const stageLibrary = (name: string, version: string) =>
 			yield* fs.writeFileString(`${directory}/load.bash`, `# ${name} ${version} loader\n`);
 			yield* fs.writeFileString(`${directory}/src/${name}.bash`, `# ${name} ${version} source\n`);
 		}
-		return { directory, binDir: directory } satisfies ProvisionedFile;
+		return { directory, binDir: directory } satisfies StagedTool;
 	});
 
 /**
  * A tool cache on disk: the kit's `ToolInstaller.layerTestOnDisk` over a temp root (removed with the scope), seeded
  * with `entries`, whose `files` map each path to its contents so a seeded binary runs as written. `directory(tool,
  * version)` is where an entry is, the path the double's `cachePath` names. A call that takes the install path (an entry
- * without the binary) writes nothing: it is the double's `download`, which `overrides` stubs to record it.
+ * without the binary) runs the double's `download`, which `overrides` stubs to record it, and then leaves the files
+ * `installs` declares for its tool and version, as the kit's `installs` option says: a binary that runs as written, or,
+ * for a tool with no entry there, an empty file at each path the call checks.
  */
 export const seededToolCache = (
 	entries: ReadonlyArray<ToolInstallerTestEntry>,
 	overrides: Partial<ToolInstallerShape> = {},
+	installs: ReadonlyArray<ToolInstallerTestEntry> = [],
 ) =>
 	Effect.gen(function* () {
 		const fs = yield* FileSystem.FileSystem;
 		const root = yield* fs.makeTempDirectoryScoped({ prefix: "silk-seeded-tools-" });
 		return {
 			// A seeding that cannot be written is the test's own setup failing, not an install: it dies.
-			layer: Layer.orDie(ToolInstaller.layerTestOnDisk(overrides, { cached: entries, root })),
+			layer: Layer.orDie(ToolInstaller.layerTestOnDisk(overrides, { cached: entries, installs, root })),
 			directory: (tool: string, version: string): string =>
 				ToolInstaller.cachePath({ root, tool, version, arch: process.arch }),
 		};

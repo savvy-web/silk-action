@@ -64,7 +64,7 @@ export const stageManager = (name: PackageManagerName, script: string) =>
 export interface InstallCall {
 	/** The pin as text: `<name>@<version>` and `+<integrity>` when it carries one. */
 	readonly pin: string;
-	readonly options: PackageManagerInstallOptions | undefined;
+	readonly options: PackageManagerInstallOptions<unknown, unknown> | undefined;
 }
 
 /** What `install` answers: a staged manager, or the kit's failure. */

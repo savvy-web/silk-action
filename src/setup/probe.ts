@@ -24,16 +24,17 @@
  * A probe never fails: how it ended is its answer ({@link Probe}), and
  * {@link checkVersion} rules on it, for every component alike. Nothing the child
  * printed leaves this module except the text of a report that ended inside the
- * limit: not in an error, a log line or a span. The kit's `Run.collect` is a span whose exit holds the output of a
- * signalled or failed child, so the call runs with tracing off (`Effect.withTracerEnabled(false)`), and its errors
- * are reduced to a {@link Probe} by their kind alone.
+ * limit: not in an error, a log line or a span. The kit's `Run.collect` is a span whose exit still holds the output
+ * of a signalled child (the failure's own `stdout` field) and of one that exited non-zero (the result's), though
+ * no longer in a failure's `message`, so the call runs with tracing off (`Effect.withTracerEnabled(false)`), and its
+ * errors are reduced to a {@link Probe} by their kind alone.
  *
  * Imports nothing from `bot/`, `steps/` or `program.ts`.
  *
  * @module setup/probe
  */
 
-import type { CommandFailedError, CommandOutputError } from "@effected/commands";
+import type { RunCollectError } from "@effected/commands";
 import { Run } from "@effected/commands";
 import type { WithheldEnv } from "@effected/github-actions";
 import { ChildEnv } from "@effected/github-actions";
@@ -98,22 +99,28 @@ const spawnProbe = (file: string, env: WithheldEnv, cwd: string, limits: ProbeLi
 		killGrace: limits.killGrace,
 		maxOutputBytes: PROBE_LIMIT_BYTES,
 	}).pipe(
-		// `Run.collect` is a span, and a span ends with the run's exit: a signalled child's `CommandFailedError` holds what
-		// it printed, a non-zero one's result does. Tracing is off for the whole call (`TracerEnabled` is a reference, so
-		// the kit's own child spans inside it are off too), so no exporter an action wires can be handed that output.
+		// `Run.collect` is a span, and a span ends with the run's exit, which holds what a child printed: a signalled
+		// child's `CommandFailedError` has it in its `stdout` field, and a non-zero exit's result has it too. The kit
+		// keeps it out of the error's `message` (so out of `Cause.pretty` and `String`), but an exporter that renders
+		// the exit as an object or as JSON is handed it, and `probe.test.ts` pins which renderings do. Tracing is off for
+		// the whole call (`TracerEnabled` is a reference, so the kit's own child spans inside it are off too).
 		Effect.withTracerEnabled(false),
 		Effect.map(
 			(output): Probe =>
 				output.exitCode === 0 ? { _tag: "Reported", text: output.stdout } : { _tag: "Failed", code: output.exitCode },
 		),
-		Effect.catch(
-			(error): Effect.Effect<Probe> =>
-				Effect.succeed(error._tag === "CommandOutputError" ? outputFailure(error) : failure(error)),
-		),
+		Effect.catch((error): Effect.Effect<Probe> => Effect.succeed(failure(error))),
 	);
 
-/** How a failed run ended, by its kind alone (never by what the child printed, which the error also carries). */
-const failure = (error: CommandFailedError): Probe => {
+/**
+ * How a failed run ended, by its kind alone (never by what the child printed, which the error also carries).
+ *
+ * @remarks
+ * Exhaustive over the kit's `RunCollectError`, which declares exactly what `Run.collect` raises: `spawn`, `signaled`
+ * and `timeout` of a failed command, and `tooLarge` of the output bound. A non-zero exit is a result, and the kinds
+ * only `Run.json` raises are not in the type, so none has an arm. A kind the kit adds fails to compile at the `default`.
+ */
+const failure = (error: RunCollectError): Probe => {
 	switch (error.kind) {
 		case "signaled":
 			return { _tag: "Signaled" };
@@ -121,17 +128,12 @@ const failure = (error: CommandFailedError): Probe => {
 			return { _tag: "TimedOut" };
 		case "spawn":
 			return { _tag: "CouldNotRun" };
-		case "nonZero":
-			// `Run.collect` reports a non-zero exit as a result, never as this failure.
-			return error.exitCode === undefined ? { _tag: "CouldNotRun" } : { _tag: "Failed", code: error.exitCode };
+		case "tooLarge":
+			return { _tag: "TooLong" };
 		default:
-			return error.kind satisfies never;
+			return error satisfies never;
 	}
 };
-
-/** `Run.collect` fails with this only for `tooLarge`; the other kinds belong to `Run.json` and are not reachable here. */
-const outputFailure = (error: CommandOutputError): Probe =>
-	error.kind === "tooLarge" ? { _tag: "TooLong" } : { _tag: "CouldNotRun" };
 
 /** What a probe runs with. */
 export interface ProbeOptions {

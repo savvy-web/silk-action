@@ -371,6 +371,34 @@ describe("runOperation", () => {
 		),
 	);
 
+	it.live("an operation that sets the summary file itself receives its own value, and the others still the job's", () =>
+		live(
+			Effect.gen(function* () {
+				// The plan wins over everything, a shared runner file included. In the kit a shared name is the step's own
+				// whatever `set` says, so the name is left out of the shared list for this spawn.
+				const { result } = yield* run({
+					command: 'test "$GITHUB_STEP_SUMMARY" = /own/summary && test "$GITHUB_ARTIFACTS" = /job/artifacts',
+					env: { GITHUB_STEP_SUMMARY: "/own/summary" },
+					environment: { GITHUB_ARTIFACTS: "/job/artifacts" },
+				});
+				assert.strictEqual(result.conclusion, "success");
+			}),
+		),
+	);
+
+	it.live("an operation that sets none of the shared files receives all of the job's", () =>
+		live(
+			Effect.gen(function* () {
+				const { result } = yield* run({
+					command: 'test "$GITHUB_STEP_SUMMARY" = /dev/null && test "$GITHUB_ARTIFACTS" = /job/artifacts',
+					env: { OTHER: "x" },
+					environment: { GITHUB_ARTIFACTS: "/job/artifacts" },
+				});
+				assert.strictEqual(result.conclusion, "success");
+			}),
+		),
+	);
+
 	it.live("passes the plan's env", () =>
 		live(
 			Effect.gen(function* () {

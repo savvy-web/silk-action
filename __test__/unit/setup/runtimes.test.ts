@@ -15,6 +15,7 @@ import {
 	printing,
 	printingRaw,
 	recordingInstaller,
+	seededToolCache,
 	stageRuntime,
 	versionLines,
 	versionScript,
@@ -193,13 +194,18 @@ describe("installRuntime: the installer fails", () => {
 });
 
 describe("installRuntime: the cache", () => {
-	/** `installRuntime` for node over a seeded tool cache whose entry holds `files`, recording what is downloaded. */
-	const seeded = (files: ReadonlyArray<string>) =>
+	/**
+	 * `installRuntime` for node over the kit's on-disk tool-cache double, seeded with one entry that holds `files`
+	 * (a listed path is an empty file, a record maps it to its contents), recording what is downloaded. What an
+	 * install leaves is declared in `installs`: the script that answers `--version`, at the path the call checks.
+	 */
+	const seeded = (files: ReadonlyArray<string> | Readonly<Record<string, string>>) =>
 		Effect.scoped(
 			Effect.gen(function* () {
-				const staged = yield* stageRuntime("node", versionScript("node", VERSIONS.node));
 				const downloads: Array<string> = [];
-				const installer = ToolInstaller.layerTest(
+				const script = versionScript("node", VERSIONS.node);
+				const cache = yield* seededToolCache(
+					[{ tool: "node", version: VERSIONS.node, files }],
 					{
 						download: (url) =>
 							Effect.sync(() => {
@@ -207,33 +213,48 @@ describe("installRuntime: the cache", () => {
 								return "/downloaded";
 							}),
 					},
-					// The entry's own directory is the staged one: the double answers it from `find` and `provisionArchive`.
-					{ cached: [{ tool: "node", version: VERSIONS.node, files, directory: staged.directory }] },
+					[{ tool: "node", version: VERSIONS.node, files: { "bin/node": script } }],
 				);
 				const exit = yield* Effect.exit(
-					installRuntime(runtimeOf("node"), LINUX, {}, CWD).pipe(Effect.provide(installer)),
+					installRuntime(runtimeOf("node"), LINUX, {}, CWD).pipe(Effect.provide(cache.layer)),
 				);
-				return { exit, downloads, staged };
+				return { exit, downloads, entry: cache.directory("node", VERSIONS.node) };
 			}),
 		).pipe(Effect.provide(NodeServices.layer));
 
-	it.live("a tool-cache entry without the binary is installed again", () =>
+	it.live("a tool-cache entry without the binary is installed again, then probed", () =>
 		Effect.gen(function* () {
-			const { exit, downloads, staged } = yield* seeded([]);
+			const { exit, downloads, entry } = yield* seeded([]);
 			const distribution = Result.getOrThrow(
 				RuntimeDistribution.resolveResult("node", { version: VERSIONS.node, os: "linux", arch: "x64" }),
 			);
 			assert.deepStrictEqual(downloads, [distribution.url]);
-			assert.deepStrictEqual(exit, Exit.succeed({ name: "node", version: VERSIONS.node, binDir: staged.binDir }));
+			// The binary that was probed is the one the install left, at the path the call checks.
+			assert.deepStrictEqual(exit, Exit.succeed({ name: "node", version: VERSIONS.node, binDir: `${entry}/bin` }));
 		}),
 	);
 
 	it.live("control: an entry that holds the binary is a hit and downloads nothing", () =>
 		Effect.gen(function* () {
-			const { exit, downloads } = yield* seeded(["bin/node"]);
+			const { exit, downloads, entry } = yield* seeded({ "bin/node": versionScript("node", VERSIONS.node) });
 			assert.deepStrictEqual(downloads, []);
-			assert.isTrue(Exit.isSuccess(exit));
+			assert.deepStrictEqual(exit, Exit.succeed({ name: "node", version: VERSIONS.node, binDir: `${entry}/bin` }));
 		}),
+	);
+
+	it.live("an install that leaves no declared binary leaves an empty file, which cannot be run, and says so", () =>
+		Effect.scoped(
+			Effect.gen(function* () {
+				// The double's changed behaviour: an install nothing declared records an empty file at each checked path.
+				const cache = yield* seededToolCache([{ tool: "node", version: VERSIONS.node, files: [] }], {
+					download: () => Effect.succeed("/downloaded"),
+				});
+				const exit = yield* Effect.exit(
+					installRuntime(runtimeOf("node"), LINUX, {}, CWD).pipe(Effect.provide(cache.layer)),
+				);
+				assert.include(setupErrorOf(exit).message, "could not be run");
+			}),
+		).pipe(Effect.provide(NodeServices.layer)),
 	);
 });
 

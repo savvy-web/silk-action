@@ -23,7 +23,7 @@
  *
  * **What the child is.** The repository's own code: lifecycle scripts run unless the plan says
  * `ignoreScripts`, so the install is trusted exactly as a plan's command is. It gets the environment a
- * command gets (`childOptions`: the action's inputs, state and credentials withheld, throwaway runner command
+ * command gets (`isolatedChild`: the action's inputs, state and credentials withheld, throwaway runner command
  * files, the setup phase's directories in front of `PATH`) plus `NPM_CONFIG_UPDATE_NOTIFIER=false`,
  * `NPM_CONFIG_FUND=false` and `HUSKY=0` (and, for pnpm, the setting above). Its output goes to the log unchanged and the action reads none of it.
  * It has no deadline of its own (the plan has no field for one); a cancelled run closes the scope that holds it,
@@ -45,7 +45,7 @@ import type { Duration, FileSystem } from "effect";
 import { Effect, Option, Path, Result } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import type { PackageManagerName, SetupInstall } from "../contract/setup.js";
-import { childOptions, throwawayRunnerFiles } from "../operations/child-env.js";
+import { isolatedChild } from "../operations/child-env.js";
 import { SetupError } from "./error.js";
 import type { InstalledPackageManager } from "./package-manager.js";
 import type { InstalledRuntime } from "./runtimes.js";
@@ -148,28 +148,19 @@ export const installDependencies = (params: {
 			Effect.gen(function* () {
 				const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 				// Removed when this scope closes, after the child's own release; the kit's removal never decides the outcome.
-				const files = yield* throwawayRunnerFiles(path.join(params.tempDirectory, "silk", RUNNER_FILES_DIRECTORY));
-				const handle = yield* spawner.spawn(
-					ChildProcess.make(
-						executable,
-						argv.slice(1),
-						childOptions({
-							base: params.environment,
-							platform: params.platform,
-							files,
-							extra: {
-								...INSTALL_ENVIRONMENT,
-								...PackageManagerPin.keepInstalledEnvironment(params.manager.name),
-								...(params.store === undefined
-									? {}
-									: PackageManagerCache.environment(params.manager.name, params.store)),
-							},
-							pathPrepends: params.pathPrepends,
-							cwd: params.workspace,
-							...(params.killGrace === undefined ? {} : { killGrace: params.killGrace }),
-						}),
-					),
-				);
+				const { options } = yield* isolatedChild(path.join(params.tempDirectory, "silk", RUNNER_FILES_DIRECTORY), {
+					base: params.environment,
+					platform: params.platform,
+					extra: {
+						...INSTALL_ENVIRONMENT,
+						...PackageManagerPin.keepInstalledEnvironment(params.manager.name),
+						...(params.store === undefined ? {} : PackageManagerCache.environment(params.manager.name, params.store)),
+					},
+					pathPrepends: params.pathPrepends,
+					cwd: params.workspace,
+					...(params.killGrace === undefined ? {} : { killGrace: params.killGrace }),
+				});
+				const handle = yield* spawner.spawn(ChildProcess.make(executable, argv.slice(1), options));
 				const status = yield* handle.exitStatus;
 				return status._tag === "Signaled"
 					? ({ _tag: "Signaled", signal: status.signal } as const)
