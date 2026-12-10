@@ -12,8 +12,8 @@
  * **The store is saved from state, not recomputed.** `main` leaves the paths, the key and how the restore went
  * (`DependencyCacheState`); with none (the run was cancelled before the restore, or the plan has no `write`
  * namespace) there is nothing to do. The state is checked first (`isOwnState`): a plan's own command can republish
- * it, and `post` saves with credentials no command receives, so a state that is not the shape `main` writes for this
- * runner is one warning and no save. `DependencyCache.save` then decides whether to save: not after an install that
+ * it, so a state that is not the shape `main` writes for this runner is one warning and no save. That stops an
+ * accident and the cheapest forgery; it is not a boundary, because a plan's commands are trusted. `DependencyCache.save` then decides whether to save: not after an install that
  * did not finish, not after an exact hit and not for a store that is empty.
  *
  * @module post

@@ -179,16 +179,16 @@ const decodeSegment = (segment: string): string =>
  * this host and `HOME`, under a key `main` builds for that manager on this host.
  *
  * @remarks
- * `post` spends the Actions cache credentials on this state, and a plan's own command can republish it (it can
- * print `::save-state` or write the step's state file), so it is checked before anything is saved. The check
+ * A plan's own command can republish this state (it can print `::save-state` or write the step's state file), so
+ * it is checked before anything is saved. The check
  * parses the key into the identity it names, builds the key back with {@link storeKey} (the function `main` builds it
  * with, so the segments, their order and their encoding are `main`'s and not a second grammar) and requires the
  * result to be the key it was given, byte for byte. The path is compared with {@link storeDirectory} for the key's
  * manager, the plain directory `main` keeps in the state.
  *
- * What it does not settle: a command, being trusted, can still change the store before `post` saves it, and can
- * replace the state with another of this shape (the store saved under another namespace's store key). The check
- * refuses a state that names another directory or another kind of key.
+ * This stops an accident and the cheapest forgery. It is not a boundary: a plan's commands are trusted, and code
+ * that runs in the job can reach the cache service with the job's own credentials whatever is checked here. A
+ * command can also change the store before `post` saves it, or replace the state with another of this shape.
  */
 export const isOwnState = (saved: DependencyCacheState, host: Host, home: string): boolean => {
 	const [path, ...others] = saved.paths;
