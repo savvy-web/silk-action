@@ -882,7 +882,9 @@ jobs:
       - name: Show what the Biome binary prints for --version
         if: always()
         run: |
-          binary="$(find "$RUNNER_TOOL_CACHE/biome" -type f -name biome 2>/dev/null | head -n 1)"
+          # `find` fails when the directory is not there (the plan failed before any download), and the shell
+          # is `bash -e -o pipefail`: without `|| true` this step would die here, before its own message.
+          binary="$( { find "$RUNNER_TOOL_CACHE/biome" -type f -name biome 2>/dev/null || true; } | head -n 1)"
           echo "binary: ${binary:-none}"
           if [ -z "$binary" ]; then
             echo "::warning::no biome in the tool cache, so there is nothing to show"

@@ -227,7 +227,7 @@ The tools are installed after the install, or after the package manager when the
 
 1. The runner's tool cache comes first, under the name `biome`, at the plan's version. A hit counts only when the entry holds the `biome` file. An entry without it is installed again.
 2. On a miss the file is downloaded, made executable and cached under the name `biome`. No checksum is given for the download.
-3. The action runs `biome --version` by its absolute path in the runner's temp directory, under the same limits as a runtime's check (the action's inputs, state, credentials and runner command files removed, 1 KiB, 30 seconds, `SIGTERM` then `SIGKILL`). It must print the line `Version: <version>`, naming exactly the version asked for. Empty lines after it are accepted, and any other text before or after it is refused. Only then is the directory put on `PATH`, after the runtimes'.
+3. The action runs `biome --version` by its absolute path in the runner's temp directory, under the same limits as a runtime's check (the action's inputs, state, credentials and runner command files removed, 1 KiB, 30 seconds, `SIGTERM` then `SIGKILL`). It must print the line `Version: <version>`, naming exactly the version asked for. Biome prints the line and then a blank line (the bytes seen on the Linux and macOS runners are `Version: 2.6.9`, a newline and another newline), so empty lines after it are accepted. Any other text before or after it is refused. Only then is the directory put on `PATH`, after the runtimes'.
 
 A tool-cache entry whose `biome` reports another version is not removed or repaired: the setup phase fails, and so does every later run that finds the entry, until it is deleted.
 

@@ -87,7 +87,8 @@ const failed = (message: string): SetupError => new SetupError({ component: "too
  * The version `biome --version` states, when it has the shape Biome prints and the version is an exact one.
  *
  * @remarks
- * Biome prints `Version: <version>`, and may follow it with empty lines. The first line must be that and every line
+ * Biome prints `Version: <version>` and a newline, and then a blank line (observed on the Linux and macOS runners: the
+ * bytes are `Version: 2.6.9\n\n`, with nothing on stderr). The first line must be that and every line
  * after it must be empty. Anything else, including a version followed by text, is `None`.
  */
 const reportedVersion = (text: string): Option.Option<string> => {
