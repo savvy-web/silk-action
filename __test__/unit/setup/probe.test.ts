@@ -3,7 +3,20 @@ import { inspect } from "node:util";
 import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
 import { Run } from "@effected/commands";
-import { Cause, Duration, Effect, Exit, Fiber, FileSystem, Logger, Option, References, Tracer } from "effect";
+import {
+	Cause,
+	Context,
+	Deferred,
+	Duration,
+	Effect,
+	Exit,
+	Fiber,
+	FileSystem,
+	Logger,
+	Option,
+	References,
+	Tracer,
+} from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import type { Host } from "../../../src/setup/host.js";
 import type { Probe, ProbeLimits, ProbeOptions } from "../../../src/setup/probe.js";
@@ -518,6 +531,12 @@ describe("probeVersion", () => {
 						defects.some((defect) => defect instanceof Error && "kind" in defect && defect.kind === "signaled"),
 						"the command's own error is still there, with its kind",
 					);
+					// The replaced reason keeps the annotations of the one it replaced (its stack frame among them).
+					const replaced = outcome.cause.reasons.filter(
+						(reason): reason is Cause.Die => Cause.isDieReason(reason) && reason.defect !== FINALIZER_DEFECT,
+					);
+					assert.strictEqual(replaced.length, 1);
+					assert.isDefined(Context.getOrUndefined(Cause.reasonAnnotations(replaced[0] as Cause.Die), Cause.StackTrace));
 					const rendered = leaving(outcome);
 					assert.deepStrictEqual(
 						Object.entries(rendered)
@@ -529,29 +548,86 @@ describe("probeVersion", () => {
 				}),
 		);
 
-		it.live("control: the same call with no probe around it leaves the child's output in the defect", () =>
-			Effect.gen(function* () {
-				const { outcome } = yield* observedRun(
-					signalled,
-					LIMITS,
-					rigged((file, options) =>
-						Run.collect(
-							ChildProcess.make(file, ["--version"], { cwd: options.cwd, stdin: "ignore", stderr: "ignore" }),
-							{
-								timeout: options.limits.timeout,
-								killGrace: options.limits.killGrace,
-							},
+		it.live(
+			"control: the same command through Run.collect, with no probe around it, leaves the child's output in the defect",
+			() =>
+				Effect.gen(function* () {
+					const { outcome } = yield* observedRun(
+						signalled,
+						LIMITS,
+						rigged((file, options) =>
+							Run.collect(
+								ChildProcess.make(file, ["--version"], { cwd: options.cwd, stdin: "ignore", stderr: "ignore" }),
+								{
+									timeout: options.limits.timeout,
+									killGrace: options.limits.killGrace,
+								},
+							),
 						),
-					),
-				);
-				assert.isTrue(Exit.isFailure(outcome));
-				if (!Exit.isFailure(outcome)) return;
-				assert.isTrue(Cause.hasDies(outcome.cause));
-				const rendered = leaving(outcome);
-				for (const name of ["inspect", "inspect-hidden", "json", "walk"]) {
-					assert.include(rendered[name], MARKER, `${name} holds the marker`);
-				}
-			}),
+					);
+					assert.isTrue(Exit.isFailure(outcome));
+					if (!Exit.isFailure(outcome)) return;
+					assert.isTrue(Cause.hasDies(outcome.cause));
+					const rendered = leaving(outcome);
+					for (const name of ["inspect", "inspect-hidden", "json", "walk"]) {
+						assert.include(rendered[name], MARKER, `${name} holds the marker`);
+					}
+				}),
+		);
+
+		/**
+		 * A known residual, pinned as it is today. When a finalizer in the spawn's scope dies after a child ended by a
+		 * signal the run did not send AND an outside interruption of the probe is already pending, core runs no recovery
+		 * handler for the interrupted fiber, so neither the kit's own mapping nor the probe's runs: the child's stdout is in
+		 * the kit's span and in what leaves the probe. The order is certain, not raced: the dying finalizer waits on a latch,
+		 * the interruption is requested while it waits, and only then is it released.
+		 */
+		it.live(
+			"KNOWN RESIDUAL: a dying finalizer with an outside interruption pending leaves the child's output in the span and in the defect; when this goes red the kit closed it, so delete the residual sentence from probe.ts, src/CLAUDE.md and CLAUDE.md and turn this into a pin that nothing leaks",
+			() =>
+				Effect.gen(function* () {
+					const { outcome, records, logs } = yield* observedRun(signalled, LIMITS, (file, options) =>
+						Effect.gen(function* () {
+							const real = yield* ChildProcessSpawner.ChildProcessSpawner;
+							const inFinalizer = yield* Deferred.make<void>();
+							const release = yield* Deferred.make<void>();
+							const spawner = ChildProcessSpawner.make((command) =>
+								real
+									.spawn(command)
+									.pipe(
+										Effect.tap(() =>
+											Effect.addFinalizer(() =>
+												Deferred.succeed(inFinalizer, undefined).pipe(
+													Effect.andThen(Deferred.await(release)),
+													Effect.andThen(Effect.die(FINALIZER_DEFECT)),
+												),
+											),
+										),
+									),
+							);
+							const fiber = yield* Effect.forkChild(
+								probeVersion(file, options).pipe(
+									Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+								),
+							);
+							// The child has ended and the scope is closing: the finalizer is running, held on the latch.
+							yield* Deferred.await(inFinalizer);
+							fiber.interruptUnsafe();
+							yield* Deferred.succeed(release, undefined);
+							return yield* Fiber.await(fiber);
+						}),
+					);
+					assert.isTrue(Exit.isFailure(outcome), "the probe was interrupted");
+					if (!Exit.isFailure(outcome)) return;
+					assert.isTrue(Cause.hasInterrupts(outcome.cause));
+					assert.isTrue(Cause.hasDies(outcome.cause));
+					// Today the marker is in what leaves the probe and in the kit's span.
+					assert.include(Object.values(leaving(outcome)).join("\n"), MARKER, "it leaves the probe");
+					assert.isTrue(
+						holding(records, logs).some((entry) => entry.endsWith(` ${KIT_SPAN}`)),
+						"it is in the kit's span",
+					);
+				}),
 		);
 	});
 

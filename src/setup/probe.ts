@@ -30,14 +30,19 @@
  * span is left on and shows nothing a child printed for each ending the probe takes (`probe.test.ts` renders its exit
  * every way an exporter could for a signal, a non-zero exit, the cap, the deadline, a zero exit, an outside interruption
  * and a spawn failure). The kit's errors are reduced to a {@link Probe} by their kind alone, so what they carry never
- * leaves this module either. That holds for a defect too, the one way the kit's error can arrive other than as a typed
- * failure: when a finalizer dies while the spawn's scope closes, after a child ended by a signal the run did not send,
- * core makes the failure beside it a defect. The kit's span and veil cover that (its span ends with the stand-in for
- * the defect), and the defect still leaves the probe as a defect, not as a {@link Probe}, so the probe replaces each
- * of the kit's command errors in it with the kit's own stand-in for it (`OutputVeil.commandStandIn`): the same kind,
- * command, arguments and signal, none of the child's streams. Every other defect passes unchanged. `probe.test.ts` pins
- * both halves over a real spawner whose spawn scope gains a finalizer that dies, with a control that the same call
- * with no probe around it leaves the child's output in the defect.
+ * leaves this module either. That holds for a defect, the one way the kit's error can arrive other than as a typed failure: when a
+ * finalizer dies while the spawn's scope closes, after a child ended by a signal the run did not send, core makes the
+ * failure beside it a defect. The kit's span ends with the stand-in for the defect, and it still leaves the probe as a
+ * defect, not as a {@link Probe}, so the probe replaces each of the kit's command errors in it with the kit's own
+ * stand-in for it (`OutputVeil.commandStandIn`): the same kind, command, arguments and signal, none of the child's
+ * streams. Every other defect passes unchanged. One residual remains, short of "never": when that defect and an
+ * outside interruption of the probe are both pending, core runs no recovery handler for the interrupted fiber, so
+ * neither the kit's classification and veil nor the probe's own mapping runs, and the kit's internal error, with the
+ * child's stdout, is in the kit's span and in the defect that leaves the probe. The Node spawner is not known to raise
+ * such a defect; the gap is in the kit's veil and is reported upstream. `probe.test.ts` pins both halves over a real
+ * spawner whose spawn scope gains a finalizer that dies (with a control that the same command through `Run.collect`
+ * leaves the child's output in the defect), and records the residual as it is today in a test that goes red the day a
+ * kit build closes it.
  *
  * Imports nothing from `bot/`, `steps/` or `program.ts`.
  *
@@ -193,6 +198,7 @@ export const probeVersion = (
 		),
 		Effect.catch((error): Effect.Effect<Probe> => Effect.succeed(failure(error))),
 		// What is left is a defect (or an interruption, which holds no value): it stays one, without the child's output.
+		// This handler is not run for a fiber that is already being interrupted: see the header's residual.
 		Effect.catchCause((cause) => Effect.failCause(withoutOutput(cause))),
 	);
 
