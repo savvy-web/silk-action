@@ -40,12 +40,13 @@
  * @module setup/install
  */
 
+import { ChildSpawn } from "@effected/github-actions";
 import { PackageManagerCache, PackageManagerPin } from "@effected/npm";
 import type { Duration, FileSystem } from "effect";
 import { Effect, Option, Path, Result } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import type { PackageManagerName, SetupInstall } from "../contract/setup.js";
-import { childOptions, withRunnerFiles } from "../operations/child-env.js";
+import { SHARED_RUNNER_FILES, childOptions } from "../operations/child-env.js";
 import { SetupError } from "./error.js";
 import type { InstalledPackageManager } from "./package-manager.js";
 import type { InstalledRuntime } from "./runtimes.js";
@@ -144,39 +145,40 @@ export const installDependencies = (params: {
 		// The same line `formatCommandLine` makes for a command (`src/setup/` may not import `format.ts`).
 		yield* Effect.logInfo(`$ ${line}`);
 		const path = yield* Path.Path;
-		const ended: Ended = yield* withRunnerFiles(
-			path.join(params.tempDirectory, "silk", RUNNER_FILES_DIRECTORY),
-			(files) =>
-				Effect.scoped(
-					Effect.gen(function* () {
-						const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-						const handle = yield* spawner.spawn(
-							ChildProcess.make(
-								executable,
-								argv.slice(1),
-								childOptions({
-									base: params.environment,
-									platform: params.platform,
-									files,
-									extra: {
-										...INSTALL_ENVIRONMENT,
-										...PackageManagerPin.keepInstalledEnvironment(params.manager.name),
-										...(params.store === undefined
-											? {}
-											: PackageManagerCache.environment(params.manager.name, params.store)),
-									},
-									pathPrepends: params.pathPrepends,
-									cwd: params.workspace,
-									...(params.killGrace === undefined ? {} : { killGrace: params.killGrace }),
-								}),
-							),
-						);
-						const status = yield* handle.exitStatus;
-						return status._tag === "Signaled"
-							? ({ _tag: "Signaled", signal: status.signal } as const)
-							: ({ _tag: "Exited", code: status.code } as const);
-					}),
-				),
+		const ended: Ended = yield* Effect.scoped(
+			Effect.gen(function* () {
+				const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+				// Removed when this scope closes, after the child's own release; the kit's removal never decides the outcome.
+				const files = yield* ChildSpawn.isolateRunnerFiles(
+					path.join(params.tempDirectory, "silk", RUNNER_FILES_DIRECTORY),
+					{ share: SHARED_RUNNER_FILES },
+				);
+				const handle = yield* spawner.spawn(
+					ChildProcess.make(
+						executable,
+						argv.slice(1),
+						childOptions({
+							base: params.environment,
+							platform: params.platform,
+							files,
+							extra: {
+								...INSTALL_ENVIRONMENT,
+								...PackageManagerPin.keepInstalledEnvironment(params.manager.name),
+								...(params.store === undefined
+									? {}
+									: PackageManagerCache.environment(params.manager.name, params.store)),
+							},
+							pathPrepends: params.pathPrepends,
+							cwd: params.workspace,
+							...(params.killGrace === undefined ? {} : { killGrace: params.killGrace }),
+						}),
+					),
+				);
+				const status = yield* handle.exitStatus;
+				return status._tag === "Signaled"
+					? ({ _tag: "Signaled", signal: status.signal } as const)
+					: ({ _tag: "Exited", code: status.code } as const);
+			}),
 		).pipe(
 			// Only what the platform raised: a spawn that failed or a file that could not be written.
 			// Interruption is not an error here and passes through.

@@ -343,11 +343,16 @@ describe("runOperation", () => {
 					log.filter((line) => line.level === "Error"),
 					[],
 				);
-				// The failed removal is one fixed line at Debug: no path and no error text.
+				// The failed removal is the kit's one Debug line (its wording is the kit's, not pinned here): exactly one, at
+				// Debug, and it names no path.
+				const removal = log.filter((line) => line.message.includes("could not be removed"));
 				assert.deepStrictEqual(
-					log.filter((line) => line.message.includes("could not be removed")),
-					[{ level: "Debug", message: "The throwaway runner files could not be removed" }],
+					removal.map((line) => line.level),
+					["Debug"],
 				);
+				const text = removal.map((line) => line.message).join("\n");
+				assert.notInclude(text, root);
+				assert.notInclude(text, "runner-files-");
 			}),
 		),
 	);

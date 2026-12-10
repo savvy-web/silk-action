@@ -169,7 +169,8 @@ describe("childOptions: the environment is what the action's own withholding gav
 		"INPUT_PLAN-ID": "pln_1",
 		STATE_key: "v",
 	};
-	const stand = { ...files, GITHUB_STEP_SUMMARY: "/stand-in/summary", GITHUB_ARTIFACTS: "/stand-in/artifacts" };
+	// What `ChildSpawn.isolateRunnerFiles` answers when it is given `SHARED_RUNNER_FILES`: the four others only.
+	const stand = files;
 	const extra = { CI: "1", PNPM_CONFIG_STORE_DIR: "/store" };
 
 	const reference = (base: Readonly<Record<string, string>>, prepends: ReadonlyArray<string>) => {

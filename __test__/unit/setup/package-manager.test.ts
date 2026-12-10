@@ -192,10 +192,11 @@ describe("installPackageManager: the kit fails", () => {
 				artifact,
 				name: "pnpm",
 				version: "12.10.1",
-				// The kit names the downloaded file for a `package` check, and the address for the `native` one.
+				// The kit names the redacted address the artifact was fetched from, for both artifacts (round 8); it keeps
+				// the query, which this module's own line must never carry, in the value it is given.
 				subject:
 					artifact === "package"
-						? "/home/runner/work/_temp/pnpm-12.10.1.tgz"
+						? "https://registry.npmjs.org/pnpm/-/pnpm-12.10.1.tgz?sig=SECRET-SIG"
 						: "https://registry.example.test/x.tgz?sig=SECRET-SIG",
 				...fields,
 			});
@@ -217,7 +218,7 @@ describe("installPackageManager: the kit fails", () => {
 				assert.include(message, "does not match the integrity the plan gave");
 				assert.include(
 					message,
-					`(integrityMismatch: pnpm@12.10.1 (package) "/home/runner/work/_temp/pnpm-12.10.1.tgz": expected ${INTEGRITY}, got ${MEASURED})`,
+					`(integrityMismatch: pnpm@12.10.1 (package) "https://registry.npmjs.org/pnpm/-/pnpm-12.10.1.tgz": expected ${INTEGRITY}, got ${MEASURED})`,
 				);
 			}),
 		);

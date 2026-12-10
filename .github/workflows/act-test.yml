@@ -381,8 +381,8 @@ jobs:
           # The message for the integrity the plan gave, and none of the other two integrity
           # messages and no other failure: any other reason for the setup failure fails this step.
           # The sentence ends with the kit's own line: the reason, the pin, the artifact (`package`, the one the
-          # plan's integrity names), then the downloaded file's path under the runner's temp directory (the kit names the file it checked) and the
-          # digests (the plan's, as expected).
+          # plan's integrity names), then the address the package was fetched from (redacted: no userinfo, query or
+          # fragment) and the digests (the plan's, as expected).
           grep -F "the downloaded package does not match the integrity the plan gave (integrityMismatch: pnpm@12.10.1 (package) " "$RUNNER_TEMP/bad-integrity.log"
           grep -E "expected sha512\.0{128}, got sha512\." "$RUNNER_TEMP/bad-integrity.log"
           # (`! grep` would not do: bash -e ignores a negated command.)

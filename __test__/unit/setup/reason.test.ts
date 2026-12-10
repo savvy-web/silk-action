@@ -186,10 +186,11 @@ describe("installerFailed over the kit's real ToolInstaller", () => {
 			const error = errorOf(exit);
 			assert.strictEqual(error.reason, "layoutUnexpected");
 			const message = said(error);
-			// The line the log carries, for the record: reason, then what the layout was checked for.
+			// The line the log carries, for the record: reason, the address, then the binary and the subdirectory the layout
+			// was checked for (round 8: the kit's error carries both and `show` names them).
 			assert.match(
 				message,
-				/^Cannot install tool 1\.2\.3 on linux x64: the installer failed \(layoutUnexpected: ".+"\)\.$/,
+				/^Cannot install tool 1\.2\.3 on linux x64: the installer failed \(layoutUnexpected: "http:\/\/127\.0\.0\.1:\d+\/ok\.tgz": binary "fake-bin" in subdirectory "wrapper\/bin"\)\.$/,
 			);
 			assert.include(message, ToolInstaller.show(error));
 			assert.notInclude(message, "\n");
