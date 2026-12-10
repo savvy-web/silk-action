@@ -163,9 +163,8 @@ jobs:
       # and a check that each binary reports the version the plan asked for. No
       # checkout and no token. Each command fails unless its runtime prints
       # exactly the planned version, so a runtime that is merely on the PATH (the
-      # runner image carries its own Node) cannot pass. This step is the last of
-      # the job's plan steps on purpose: a download that fails here cannot mask
-      # the checks above.
+      # runner image carries its own Node) cannot pass. It comes after the first
+      # two plans on purpose: a download that fails here cannot mask their checks.
       - name: Run a plan that sets up three runtimes
         id: runtimes
         uses: ./.github/actions/local
@@ -225,6 +224,69 @@ jobs:
           document="$(echo "$url" | sed -E 's#^https://raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+/##')"
           test -f "$document" || { echo "::error::\$schema names $url, but $document is not committed"; exit 1; }
           echo "$RUNTIMES" > "$RUNNER_TEMP/result.json"
+          pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
+
+      # A checkout and a runtime in one plan: the order the action owns (the checkout, then the setup,
+      # then the operations) on a real runner. The first command proves the checkout landed and the
+      # second that it is this commit. The third fails unless `node` prints exactly the planned version,
+      # which the runner image's own Node (a different version) cannot do. Node 26.14.0 is the version
+      # the step above installed, so this step finds it in the tool cache.
+      - name: Run a plan that checks out this commit and sets up node
+        id: pinned
+        uses: ./.github/actions/local
+        with:
+          plan: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-pinned",
+              "checkout": { "ref": "${{ github.ref }}", "sha": "${{ github.sha }}" },
+              "setup": { "runtimes": [{ "name": "node", "version": "26.14.0" }] },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "workspace",
+                  "name": "The workspace holds the checkout",
+                  "command": "test -f action.yml"
+                },
+                {
+                  "kind": "run",
+                  "id": "commit",
+                  "name": "HEAD is the planned commit",
+                  "command": "test \"$(git rev-parse HEAD)\" = \"${{ github.sha }}\""
+                },
+                {
+                  "kind": "run",
+                  "id": "node",
+                  "name": "Node is the planned version",
+                  "command": "test \"$(node --version)\" = \"v26.14.0\""
+                }
+              ]
+            }
+
+      - name: Assert the pinned plan result
+        env:
+          PINNED_CONCLUSION: ${{ steps.pinned.outputs.conclusion }}
+          PINNED: ${{ steps.pinned.outputs.result }}
+          SHA: ${{ github.sha }}
+        run: |
+          test "$PINNED_CONCLUSION" = "success"
+          echo "$PINNED" | jq -e --arg sha "$SHA" '
+            .conclusion == "success"
+            and (.phases | map(.name + ":" + .conclusion)) == ["plan:success", "checkout:success", "setup:success", "operations:success"]
+            and .checkout.sha == $sha
+            and (.setup.runtimes | map(.name + " " + .version)) == ["node 26.14.0"]
+            and (.operations | length) == 3
+            and all(.operations[]; .conclusion == "success")'
+
+      - name: Validate the pinned plan result payload against the committed schema
+        env:
+          PINNED: ${{ steps.pinned.outputs.result }}
+        run: |
+          url="$(echo "$PINNED" | jq -r '.["$schema"]')"
+          # https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path> -> <path>
+          document="$(echo "$url" | sed -E 's#^https://raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+/##')"
+          test -f "$document" || { echo "::error::\$schema names $url, but $document is not committed"; exit 1; }
+          echo "$PINNED" > "$RUNNER_TEMP/result.json"
           pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
 
       # The package manager, the kit's registry path: the tarball for pnpm and the native binary it

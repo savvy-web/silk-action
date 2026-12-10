@@ -241,6 +241,7 @@ describe("dist/ run as the runner runs it", () => {
 			const plan = withSetup({ runtimes: [{ name: "node", version: "22.11.0" }] }, [
 				{ id: "version", command: "node --version" },
 				{ id: "other", command: "node -e 1" },
+				{ id: "where", command: 'printf "NODE-AT=%s\\n" "$(command -v node)"' },
 			]);
 			const run = await runBundleAsync({
 				distDir,
@@ -257,35 +258,57 @@ describe("dist/ run as the runner runs it", () => {
 			assert.include(linesOf(run.main.stdout), "v22.11.0");
 			assert.include(linesOf(run.main.stdout), "FAKE-NODE-RAN");
 			assert.include(run.main.stdout, "Set up node 22.11.0");
+			// `command -v` finds the entry the harness seeded in the run's tool cache, so that file is the one a command runs.
+			const found = linesOf(run.main.stdout).find((line) => line.startsWith("NODE-AT="));
+			assert.match(found ?? "", /^NODE-AT=.*[\\/]node[\\/]22\.11\.0[\\/]x64[\\/]bin[\\/]node$/u);
 			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
 		}, 30_000);
 
-		it("a runtime that reports another version fails the setup phase and skips every operation", async () => {
+		it("a runtime that reports another version fails the setup phase, skips every operation and still reports", async () => {
 			const lying = [{ tool: "node", version: "22.11.0", files: { "bin/node": fakeNode("22.10.0") } }];
 			const plan = withSetup({ runtimes: [{ name: "node", version: "22.11.0" }] }, [
-				{ id: "one", command: "echo one" },
-				{ id: "two", command: "true" },
+				{ id: "one", name: "First", command: "echo one" },
+				{ id: "two", name: "Second", command: "true" },
 			]);
-			const run = await runBundleAsync({
-				distDir,
-				inputs: runnerInputs({ plan: JSON.stringify(plan) }),
-				toolCache: lying,
-			});
-			assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
-			assert.strictEqual(run.main.outputs.conclusion, "failure");
-			const result = await resultOf(run, "setup, wrong version");
-			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:failure"]);
-			assert.deepStrictEqual(result.setup, { runtimes: [] });
-			assert.deepStrictEqual(
-				(result.operations as ReadonlyArray<{ id: string; conclusion: string }>).map(
-					({ id, conclusion }) => `${id}:${conclusion}`,
-				),
-				["one:skipped", "two:skipped"],
-			);
-			assert.include(run.main.stdout + run.main.stderr, "22.10.0");
-			assert.notInclude(run.main.stdout, "$ echo one");
-			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
-		}, 30_000);
+			// Fetched from the fake bot, so the report step has someone to tell.
+			const bot = await startFakeBot({ plans: { pln_test: plan } });
+			try {
+				const run = await runBundleAsync({
+					distDir,
+					inputs: runnerInputs({ "plan-id": "pln_test", "api-url": bot.apiUrl }),
+					runner: bot.runnerEnv,
+					toolCache: lying,
+				});
+				assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
+				assert.strictEqual(run.main.outputs.conclusion, "failure");
+				const result = await resultOf(run, "setup, wrong version");
+				assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:failure"]);
+				assert.deepStrictEqual(result.setup, { runtimes: [] });
+				assert.deepStrictEqual(
+					(result.operations as ReadonlyArray<{ id: string; conclusion: string }>).map(
+						({ id, conclusion }) => `${id}:${conclusion}`,
+					),
+					["one:skipped", "two:skipped"],
+				);
+				assert.include(run.main.stdout + run.main.stderr, "22.10.0");
+				assert.notInclude(run.main.stdout, "$ echo one");
+				// The job summary is written, and names each skipped operation.
+				assert.include(run.main.summary, "Silk: failure");
+				assert.match(run.main.summary, /First.*skipped/u);
+				assert.match(run.main.summary, /Second.*skipped/u);
+				// Setup stopped the run before any operation started, so the one event is `run-finished`, carrying this result.
+				const events = wireEvents(bot.events());
+				assert.deepStrictEqual(
+					events.map((envelope) => envelope.event.type),
+					["run-finished"],
+				);
+				assert.deepStrictEqual(events[0]?.event.result, result);
+				await assertConforms(bot.events()[0], "the run-finished event");
+				assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+			} finally {
+				await bot.close();
+			}
+		}, 60_000);
 
 		it("a version below the kit's minimum fails the setup phase before any request, with the result published", async () => {
 			const plan = withSetup({ runtimes: [{ name: "node", version: "15.0.0" }] }, [{ id: "one", command: "echo one" }]);
@@ -731,25 +754,44 @@ describe("dist/ run as the runner runs it", () => {
 			}
 		}, 40_000);
 
-		it("an integrity in the registry's form is refused with the plan, before anything is installed", async () => {
-			const plan = withSetup(
-				{
-					...pnpmSetup,
-					packageManager: { name: "pnpm", version: "12.10.1", integrity: `sha512-${"A".repeat(86)}==` },
-				},
-				[{ id: "one", command: "echo one" }],
-			);
-			const run = await runBundleAsync({
-				distDir,
-				inputs: runnerInputs({ plan: JSON.stringify(plan) }),
-				toolCache: [...seeded, seededPnpm("12.10.1")],
-			});
-			assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
-			const result = await resultOf(run, "setup, integrity in the wrong form");
-			assert.deepStrictEqual(phasesOf(result), ["plan:failure"]);
-			assert.notInclude(run.main.stdout, "Set up");
-			assert.notInclude(run.main.stdout, "$ echo one");
-		}, 30_000);
+		// A plan the decoder refuses is refused with the plan: one error, a failed plan phase, and nothing fetched,
+		// installed or run (the seeded entries are there so that a plan that slipped through would have something to run).
+		for (const [label, refused] of [
+			[
+				"an integrity in the registry's form",
+				withSetup(
+					{
+						...pnpmSetup,
+						packageManager: { name: "pnpm", version: "12.10.1", integrity: `sha512-${"A".repeat(86)}==` },
+					},
+					[{ id: "one", command: "echo one" }],
+				),
+			],
+			[
+				"an install without a package manager",
+				withSetup({ runtimes: pnpmSetup.runtimes, install: { mode: "frozen", ignoreScripts: true } }, [
+					{ id: "one", command: "echo one" },
+				]),
+			],
+		] as const) {
+			it(`${label} is refused with the plan, before anything is installed`, async () => {
+				const run = await runBundleAsync({
+					distDir,
+					inputs: runnerInputs({ plan: JSON.stringify(refused) }),
+					toolCache: [...seeded, seededPnpm("12.10.1")],
+				});
+				assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
+				const result = await resultOf(run, `setup refused: ${label}`);
+				assert.deepStrictEqual(phasesOf(result), ["plan:failure"]);
+				assert.deepStrictEqual(result.operations, []);
+				assert.isFalse("setup" in result);
+				assert.strictEqual(linesOf(run.main.stdout).filter((line) => line.startsWith("::error::")).length, 1);
+				assert.notInclude(run.main.stdout, "Set up");
+				assert.notInclude(run.main.stdout, "$ echo one");
+				assert.notInclude(run.main.stdout, "FAKE-");
+				assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+			}, 30_000);
+		}
 	});
 
 	// `RUNNER_ARCH` is only the setup phase's business. The kit's tool installers read it too, optionally,
