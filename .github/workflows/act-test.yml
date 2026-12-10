@@ -1003,6 +1003,110 @@ jobs:
         run: |
           bash action/lib/scripts/validate-result.sh action/ <<<"$RESULT"
 
+  # This repository itself, installed by a plan on a real runner: its config dependencies (the pnpm plugins), its
+  # catalogs and several hundred packages, where the cache jobs above install a fixture with one dependency. The
+  # plan is built from `package.json` (the node and pnpm versions are never written twice), checks out this commit,
+  # sets up that node and that pnpm, runs a frozen install with the scripts skipped and the cache on, and its
+  # commands read what that left behind. It runs through `uses:` because the cache service is reachable from
+  # nothing else.
+  #
+  # The repository is checked out at the workspace root, as the `test` job does, and not under `action/` as the
+  # cache jobs do: this plan has a `checkout`, and the kit's checkout empties a workspace that holds no git
+  # repository, `action/` and the bundle `post` runs from with it (the runner needs the action's `post.js` after the
+  # job's last step). Here the bundle is a tracked file, so the plan's own checkout puts it back.
+  #
+  # Its cache namespace is `r<run id>a<attempt>`, apart from the chain's `t<run id>a<attempt>`, so `cache-verify`
+  # (which lists the `t` namespace) never counts its entry, and `cache-cleanup` deletes it after `post` has saved it.
+  # It is a miss every time: a fresh namespace for every run and attempt. What `post` decides is `cache-verify`'s to
+  # prove, not this job's.
+  install-repo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NAMESPACE: r${{ github.run_id }}a${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # The two `error` checks fail the step when `package.json` no longer has the shape the plan is built from (and
+      # a missing key reads as an empty version), so a change to it fails here by name and not as a plan decode error.
+      - name: Build the plan from package.json
+        id: build
+        run: |
+          plan="$(jq -c -e --arg sha "$GITHUB_SHA" --arg ref "$GITHUB_REF" --arg namespace "$NAMESPACE" '
+            (.devEngines.runtime[0].version // "") as $node
+            | (.devEngines.packageManager.version // "") as $pnpm
+            | if .devEngines.runtime[0].name != "node" or ($node | type) != "string" or $node == ""
+                then error("devEngines.runtime[0] is not a node with a version") else . end
+            | if .devEngines.packageManager.name != "pnpm" or ($pnpm | type) != "string" or $pnpm == ""
+                then error("devEngines.packageManager is not a pnpm with a version") else . end
+            | {
+                "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+                id: "local-test-install-repo",
+                checkout: { ref: $ref, sha: $sha },
+                setup: {
+                  runtimes: [{ name: "node", version: $node }],
+                  packageManager: { name: "pnpm", version: $pnpm },
+                  install: { mode: "frozen", ignoreScripts: true }
+                },
+                cache: { write: $namespace, read: [$namespace] },
+                operations: [
+                  { kind: "run", id: "node", name: "Node is the planned version",
+                    command: "test \"$(node --version)\" = \"v\($node)\"" },
+                  { kind: "run", id: "pnpm", name: "pnpm is the planned version",
+                    command: "test \"$(pnpm --version)\" = \"\($pnpm)\"" },
+                  { kind: "run", id: "vitest", name: "The install left vitest in node_modules",
+                    command: "test -x node_modules/.bin/vitest" },
+                  { kind: "run", id: "commit", name: "HEAD is the planned commit",
+                    command: "test \"$(git rev-parse HEAD)\" = \"\($sha)\"" }
+                ]
+              }' package.json)"
+          node="$(jq -r '.devEngines.runtime[0].version' package.json)"
+          pnpm="$(jq -r '.devEngines.packageManager.version' package.json)"
+          echo "node $node, pnpm $pnpm, namespace $NAMESPACE"
+          {
+            echo "plan=$plan"
+            echo "node=$node"
+            echo "pnpm=$pnpm"
+          } >>"$GITHUB_OUTPUT"
+
+      - name: Run a plan that installs this repository
+        id: plan
+        uses: ./.github/actions/local
+        with:
+          plan: ${{ steps.build.outputs.plan }}
+
+      - name: Assert the install result
+        env:
+          CONCLUSION: ${{ steps.plan.outputs.conclusion }}
+          RESULT: ${{ steps.plan.outputs.result }}
+          NODE: ${{ steps.build.outputs.node }}
+          PNPM: ${{ steps.build.outputs.pnpm }}
+        run: |
+          check() {
+            test "$2" = "$3" || { echo "::error::$1: expected $2, got $3"; exit 1; }
+            echo "$1: $3"
+          }
+          check "conclusion" "success" "$CONCLUSION"
+          check "phases" "plan:success checkout:success setup:success operations:success" \
+            "$(echo "$RESULT" | jq -r '.phases | map(.name + ":" + .conclusion) | join(" ")')"
+          check "runtimes" "node $NODE" "$(echo "$RESULT" | jq -r '.setup.runtimes | map(.name + " " + .version) | join(" ")')"
+          check "package manager" "pnpm $PNPM" "$(echo "$RESULT" | jq -r '.setup.packageManager | .name + " " + .version')"
+          check "verified" "false" "$(echo "$RESULT" | jq -c '.setup.packageManager.verified')"
+          check "install" '{"cache":"miss","ignoreScripts":true,"mode":"frozen"}' "$(echo "$RESULT" | jq -cS '.setup.install')"
+          check "operations" "node:success pnpm:success vitest:success commit:success" \
+            "$(echo "$RESULT" | jq -r '.operations | map(.id + ":" + .conclusion) | join(" ")')"
+
+      - name: Validate the result payload against the committed schema
+        env:
+          RESULT: ${{ steps.plan.outputs.result }}
+        run: |
+          bash lib/scripts/validate-result.sh <<<"$RESULT"
+
+      - name: Check that no git credentials were left behind by the plan's checkout
+        run: "! git config --get-regexp '^http\\..*\\.extraheader$'"
+
   # `post` saves after a job's last step, so what it did can only be read from a later job, and two different
   # things prove two different facts:
   #
@@ -1076,19 +1180,24 @@ jobs:
   # the run would go red for it: the job is skipped there, and the entries expire on their own.
   cache-cleanup:
     if: ${{ always() && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) }}
-    needs: [cache-save, cache-restore, cache-grow, cache-verify]
+    needs: [cache-save, cache-restore, cache-grow, cache-verify, install-repo]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       actions: write
     env:
       NAMESPACE: t${{ github.run_id }}a${{ github.run_attempt }}
+      REPO_NAMESPACE: r${{ github.run_id }}a${{ github.run_attempt }}
       GH_TOKEN: ${{ github.token }}
     steps:
+      # The chain's namespace and `install-repo`'s, each as an exact prefix: the trailing `-` keeps one attempt's
+      # entries from matching another's.
       - name: Delete the run's cache entries
         run: |
-          gh cache list --repo "$GITHUB_REPOSITORY" --key "$NAMESPACE-" --limit 100 --json id --jq '.[].id' |
-            while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY"; done
+          for namespace in "$NAMESPACE" "$REPO_NAMESPACE"; do
+            gh cache list --repo "$GITHUB_REPOSITORY" --key "$namespace-" --limit 100 --json id --jq '.[].id' |
+              while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY"; done
+          done
 
   # A manual probe: dispatch with `cancel-probe` on, then cancel the run to see the action stop its command.
   # It is expected to be cancelled, and never runs on push or pull_request.
