@@ -85,7 +85,7 @@ export type Probe =
  * @remarks
  * Exported for `probe.test.ts` alone, which runs this very call with the guard off to see what a span exit would
  * hold, so the check that the guard is still needed is about the command the probe really runs. Nothing else may
- * call it: its failure carries the child's stdout and stderr.
+ * name it, which `structure.test.ts` enforces over `src/`: its failure carries the child's stdout and stderr.
  *
  * `environment` is the action's whole environment (`ActionEnvironment`'s `all`), read once by the caller: the child's
  * own is that with the action's inputs, state and credentials removed, and `pathPrepends` (a package manager's
