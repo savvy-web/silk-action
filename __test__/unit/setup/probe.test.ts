@@ -161,8 +161,9 @@ describe("probeVersion", () => {
 
 	/**
 	 * Every string, number and byte an object holds, found by walking its own properties (symbol keys and
-	 * non-enumerable ones included), its accessors, its prototype chain up to a plain object's and the entries of a
-	 * `Map`, a `Set` and a typed array, recursively. What a `WeakMap` holds cannot be walked, which is the point.
+	 * non-enumerable ones included), its own accessors and the accessors of its prototype chain (up to a plain
+	 * object's), each called on the instance and what it answers read, and the entries of a `Map`, a `Set` and a typed
+	 * array, recursively. What a `WeakMap` holds cannot be walked, which is the point.
 	 */
 	const holdings = (root: unknown): string => {
 		const found: Array<string> = [];
@@ -205,9 +206,25 @@ describe("probeVersion", () => {
 					}
 				}
 			}
-			const prototype = Object.getPrototypeOf(value);
-			if (prototype !== Object.prototype && prototype !== Function.prototype && prototype !== Array.prototype) {
+			let prototype = Object.getPrototypeOf(value);
+			while (
+				prototype !== null &&
+				prototype !== Object.prototype &&
+				prototype !== Function.prototype &&
+				prototype !== Array.prototype
+			) {
 				visit(prototype);
+				// An inherited accessor answers for the instance, so it is called on the instance, not on the prototype.
+				for (const key of Reflect.ownKeys(prototype)) {
+					const inherited = Object.getOwnPropertyDescriptor(prototype, key);
+					if (inherited?.get === undefined) continue;
+					try {
+						visit(inherited.get.call(value));
+					} catch {
+						// A getter that throws holds nothing to read.
+					}
+				}
+				prototype = Object.getPrototypeOf(prototype);
 			}
 		};
 		visit(root);
@@ -411,7 +428,7 @@ describe("probeVersion", () => {
 			);
 		}
 
-		it("the walk reaches a symbol key, a non-enumerable property, an accessor, bytes, a Map, a Set and the prototype", () => {
+		it("the walk reaches a symbol key, a non-enumerable property, an own accessor, an inherited accessor, bytes, a Map, a Set and the prototype", () => {
 			const hidden = {} as Record<PropertyKey, unknown>;
 			Object.defineProperty(hidden, "quiet", { value: "IN-NON-ENUMERABLE", enumerable: false });
 			Object.defineProperty(hidden, "computed", { get: () => "A-GETTER", enumerable: false });
@@ -419,13 +436,19 @@ describe("probeVersion", () => {
 			hidden.bytes = Buffer.from("IN-BYTES");
 			hidden.map = new Map([["IN-MAP-KEY", "IN-MAP-VALUE"]]);
 			hidden.set = new Set(["IN-SET"]);
-			class Holder {}
+			class Holder {
+				readonly #hidden = "IN-A-CLASS-GETTER-OVER-PRIVATE-STATE";
+				get viaClass(): string {
+					return this.#hidden;
+				}
+			}
 			(Holder.prototype as unknown as Record<string, unknown>).onPrototype = "IN-PROTOTYPE";
 			hidden.nested = { deeper: [new Holder()] };
 			const text = holdings(hidden);
 			for (const needle of [
 				"IN-NON-ENUMERABLE",
 				"A-GETTER",
+				"IN-A-CLASS-GETTER-OVER-PRIVATE-STATE",
 				"IN-A-SYMBOL-KEY",
 				"IN-BYTES",
 				"IN-MAP-KEY",
@@ -496,19 +519,17 @@ describe("probeVersion", () => {
 		).pipe(Effect.provide(NodeServices.layer)),
 	);
 
-	it.live(
-		"a binary that cannot be run: the kit's span ends as a spawn failure, holding the command and nothing more",
-		() =>
-			Effect.gen(function* () {
-				const { outcome, records, logs } = yield* observedRun("exit 0", LIMITS, (_file, options) =>
-					probeVersion("/nonexistent/silk-probe/bin", options),
-				);
-				assert.deepStrictEqual(outcome, { _tag: "CouldNotRun" });
-				const own = records.filter((record) => record.span === KIT_SPAN);
-				assert.isTrue(own.some((record) => record.kind === "span"));
-				assert.isTrue(own.some((record) => record.kind === "exit-inspect" && record.text.includes("kind: 'spawn'")));
-				assert.deepStrictEqual(holding(records, logs), []);
-			}),
+	it.live("a binary that cannot be run: the kit's span is recorded and ends as a spawn failure", () =>
+		Effect.gen(function* () {
+			const { outcome, records, logs } = yield* observedRun("exit 0", LIMITS, (_file, options) =>
+				probeVersion("/nonexistent/silk-probe/bin", options),
+			);
+			assert.deepStrictEqual(outcome, { _tag: "CouldNotRun" });
+			const own = records.filter((record) => record.span === KIT_SPAN);
+			assert.isTrue(own.some((record) => record.kind === "span"));
+			assert.isTrue(own.some((record) => record.kind === "exit-inspect" && record.text.includes("kind: 'spawn'")));
+			assert.deepStrictEqual(holding(records, logs), []);
+		}),
 	);
 
 	it.live(
