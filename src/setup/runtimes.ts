@@ -35,7 +35,6 @@
  * @module setup/runtimes
  */
 
-import type { ToolInstallerError } from "@effected/github-actions";
 import { ToolInstaller } from "@effected/github-actions";
 import type { DistributionError } from "@effected/runtimes/distribution";
 import { RuntimeDistribution } from "@effected/runtimes/distribution";
@@ -47,6 +46,7 @@ import { SetupError } from "./error.js";
 import type { Host } from "./host.js";
 import type { ProbeLimits } from "./probe.js";
 import { DEFAULT_PROBE_LIMITS, checkVersion, linesOf, probeVersion } from "./probe.js";
+import { onHost, reasonOf } from "./reason.js";
 
 /** A runtime that was installed, and where its executable is. */
 export interface InstalledRuntime {
@@ -56,33 +56,8 @@ export interface InstalledRuntime {
 	readonly binDir: string;
 }
 
-/**
- * The kit's `reason` for a failed provision, as the message names it: the literal and nothing else the error holds.
- *
- * @remarks
- * No `sha256` is passed (runtime downloads are not checksum-verified), so the two integrity reasons
- * cannot be raised today. The switch has no default, so a reason the kit adds fails to compile here and is decided
- * on, not printed unexamined.
- */
-const reasonOf = (error: ToolInstallerError): string => {
-	switch (error.reason) {
-		case "downloadFailed":
-		case "extractFailed":
-		case "cacheFailed":
-		case "integrityMismatch":
-		case "integrityUnverifiable":
-		case "layoutUnexpected":
-			return error.reason;
-		default:
-			return error.reason satisfies never;
-	}
-};
-
 /** The runtime's name and exact version, as the messages name it. */
 const named = (runtime: SetupRuntime): string => `${runtime.name} ${runtime.version}`;
-
-/** The host, as the messages name it. */
-const onHost = (host: Host): string => `${host.platform} ${host.arch}`;
 
 /** A failed install, as the setup phase reports it. */
 const failed = (message: string): SetupError => new SetupError({ component: "runtimes", message });

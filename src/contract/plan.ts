@@ -20,7 +20,8 @@
 import type { Effect } from "effect";
 import { Schema, SchemaIssue } from "effect";
 import { PlanIdentity } from "./identity.js";
-import { PlanCache, PlanSetup, SetupInstall, SetupPackageManager, SetupRuntime, SetupTools } from "./setup.js";
+import * as setupContract from "./setup.js";
+import { PlanCache, PlanSetup } from "./setup.js";
 
 /** The checkout depth used when a plan's `checkout` omits `depth`. */
 export const DEFAULT_CHECKOUT_DEPTH = 1;
@@ -187,17 +188,27 @@ export type PathSegment =
 /** Where a plan failed to decode, from the document's root. Empty is the plan itself (it is not an object). */
 export type IssuePath = ReadonlyArray<PathSegment>;
 
-/** Every key the plan contract defines, at any depth. */
-const KNOWN_KEYS: ReadonlySet<string> = new Set([
+/** The field names of every schema in `module` that has fields (every `Schema.Class` and struct it exports). */
+const fieldNamesOf = (module: Record<string, unknown>): ReadonlyArray<string> =>
+	Object.values(module).flatMap((exported) => {
+		const fields = (exported as { readonly fields?: unknown } | null)?.fields;
+		return typeof fields === "object" && fields !== null ? Object.keys(fields) : [];
+	});
+
+/**
+ * Every key the plan contract defines, at any depth.
+ *
+ * @remarks
+ * The setup and cache classes are read from everything `./setup.js` exports, so a class added there is known without
+ * being listed. The classes of this file are listed; `plan.test.ts` fails when one of them (or any class of either
+ * module) has a field that is missing here, since a missing key would show a contract name quoted as if it were the
+ * plan's own text.
+ */
+export const KNOWN_KEYS: ReadonlySet<string> = new Set([
 	...Object.keys(Plan.fields),
 	...Object.keys(PlanCheckout.fields),
 	...Object.keys(RunOperation.fields),
-	...Object.keys(PlanSetup.fields),
-	...Object.keys(SetupRuntime.fields),
-	...Object.keys(SetupPackageManager.fields),
-	...Object.keys(SetupInstall.fields),
-	...Object.keys(SetupTools.fields),
-	...Object.keys(PlanCache.fields),
+	...fieldNamesOf(setupContract),
 ]);
 
 /**

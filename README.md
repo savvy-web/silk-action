@@ -12,7 +12,7 @@ A GitHub Action that carries out a plan on a runner. The Savvy Web bot dispatche
 4. **Operations.** Each operation runs as `bash --noprofile --norc -eo pipefail -c <command>`, in order. A failed operation does not stop the later ones unless the plan sets `failFast`.
 5. **Report.** The action writes the job summary, sets the `result` output, and posts a `run-finished` event to the bot. The job fails if any phase or operation failed.
 
-The action also posts an `operation-started` and an `operation-finished` event around each operation, so the bot can update a check while the run is still going. Events and results carry ids, conclusions, exit codes and durations, and the names, versions and closed words of what setup did (the runtimes, the package manager, the install's mode and how its cache was restored). No command output is sent to the bot.
+The action also posts an `operation-started` and an `operation-finished` event around each operation, so the bot can update a check while the run is still going. Events and results carry ids, conclusions, exit codes and durations, and the names, versions and closed words of what setup did (the runtimes, the package manager, the install's mode and how its cache was restored, and the tools). No command output is sent to the bot.
 
 An operation is close to a `run:` step, but not the same:
 
@@ -143,8 +143,8 @@ Setup fails the job, skips every operation and still reports. Every way it can f
 What setup does not do:
 
 - It does not detect anything or read `devEngines` or `packageManager` from the repository. The versions come from the plan.
-- It does not check the runtimes' downloads against a checksum. The version a binary reports is the only check on a runtime, and it is not a defence against a hostile download.
-- It does not repair a tool-cache entry that reports another version. For a runtime, every later run that finds the entry fails until it is deleted. For a package manager, a plan that gives an integrity the entry has no record of downloads it again, and any other plan fails the same way. This concerns a runner whose tool cache persists, such as a self-hosted one: a hosted runner starts each job with a fresh cache apart from the entries its image carries.
+- It does not check the runtimes' or the tools' downloads against a checksum. The version a binary reports is the only check on a runtime or a tool, and it is not a defence against a hostile download.
+- It does not repair a tool-cache entry that reports another version. For a runtime or a tool, every later run that finds the entry fails until it is deleted. For a package manager, a plan that gives an integrity the entry has no record of downloads it again, and any other plan fails the same way. This concerns a runner whose tool cache persists, such as a self-hosted one: a hosted runner starts each job with a fresh cache apart from the entries its image carries.
 - It does not support Windows runners. The whole action refuses one. Setup supports Linux and macOS, on `X64` and `ARM64`.
 - It does not set up BATS or kcov, and it does not cache Turbo.
 

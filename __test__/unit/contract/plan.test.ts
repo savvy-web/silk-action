@@ -2,7 +2,17 @@ import { assert, describe, it } from "@effect/vitest";
 import { Effect, Schema } from "effect";
 import { PlanIdentity } from "../../../src/contract/identity.js";
 import type { IssuePath } from "../../../src/contract/plan.js";
-import { KEY_ELLIPSIS, MAX_KEY_LENGTH, Plan, boundKey, decodePlan, issuePaths } from "../../../src/contract/plan.js";
+import * as planContract from "../../../src/contract/plan.js";
+import {
+	KEY_ELLIPSIS,
+	KNOWN_KEYS,
+	MAX_KEY_LENGTH,
+	Plan,
+	boundKey,
+	decodePlan,
+	issuePaths,
+} from "../../../src/contract/plan.js";
+import * as setupContract from "../../../src/contract/setup.js";
 import { EXACT_VERSION, INTEGRITY, NAMESPACE } from "../../../src/contract/setup.js";
 
 /**
@@ -618,4 +628,40 @@ describe("boundKey", () => {
 		// The cut falls between whole code points: re-encoding is lossless.
 		assert.strictEqual(Array.from(boundKey(pair.repeat(70))).length, 65);
 	});
+});
+
+describe("the keys the contract defines", () => {
+	/** The field names of every class (or struct) a contract module exports, by export name. */
+	const fieldsOf = (module: Record<string, unknown>): ReadonlyArray<readonly [string, ReadonlyArray<string>]> =>
+		Object.entries(module).flatMap(([name, exported]) => {
+			const fields = (exported as { readonly fields?: unknown } | null)?.fields;
+			return typeof fields === "object" && fields !== null ? [[name, Object.keys(fields)] as const] : [];
+		});
+
+	const classes = [...fieldsOf(planContract), ...fieldsOf(setupContract)];
+
+	it("the walk reaches the classes it must, so it cannot pass by finding none", () => {
+		const names = classes.map(([name]) => name);
+		for (const expected of [
+			"Plan",
+			"PlanCheckout",
+			"RunOperation",
+			"PlanSetup",
+			"SetupBiome",
+			"SetupTools",
+			"PlanCache",
+		]) {
+			assert.include(names, expected);
+		}
+	});
+
+	// A key missing from the set is shown quoted, as if it were the plan's own text (`setup.tools."biome"`), so a class
+	// added to either module without its fields known here fails this.
+	for (const [name, keys] of classes) {
+		it(`${name}: every field is a known key`, () => {
+			for (const key of keys) {
+				assert.isTrue(KNOWN_KEYS.has(key), `${name}.${key} is not in KNOWN_KEYS`);
+			}
+		});
+	}
 });

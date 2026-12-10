@@ -29,7 +29,6 @@
  * @module setup/biome
  */
 
-import type { ToolInstallerError } from "@effected/github-actions";
 import { ToolInstaller } from "@effected/github-actions";
 import { Effect, Option } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
@@ -39,6 +38,7 @@ import { SetupError } from "./error.js";
 import type { Host } from "./host.js";
 import type { ProbeLimits } from "./probe.js";
 import { DEFAULT_PROBE_LIMITS, checkVersion, linesOf, probeVersion } from "./probe.js";
+import { onHost, reasonOf } from "./reason.js";
 
 /** The name the binary is cached under and run as. */
 const BINARY = "biome";
@@ -70,30 +70,6 @@ export interface InstalledBiome {
 	/** The directory whose executables belong on `PATH`. */
 	readonly binDir: string;
 }
-
-/**
- * The kit's `reason` for a failed provision, as the message names it: the literal and nothing else the error holds.
- *
- * @remarks
- * No `sha256` is passed, so the two integrity reasons cannot be raised today. The switch has no default, so a reason
- * the kit adds fails to compile here and is decided on, not printed unexamined.
- */
-const reasonOf = (error: ToolInstallerError): string => {
-	switch (error.reason) {
-		case "downloadFailed":
-		case "extractFailed":
-		case "cacheFailed":
-		case "integrityMismatch":
-		case "integrityUnverifiable":
-		case "layoutUnexpected":
-			return error.reason;
-		default:
-			return error.reason satisfies never;
-	}
-};
-
-/** The host, as the messages name it. */
-const onHost = (host: Host): string => `${host.platform} ${host.arch}`;
 
 /** A failed install, as the setup phase reports it. */
 const failed = (message: string): SetupError => new SetupError({ component: "tools", message });
