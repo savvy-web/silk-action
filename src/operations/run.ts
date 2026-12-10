@@ -43,7 +43,7 @@ import { ChildProcessSpawner } from "effect/process";
 import type { RunOperation } from "../contract/plan.js";
 import { OperationResult } from "../contract/result.js";
 import { formatCommandLine } from "../format.js";
-import { buildChildEnv, platformOf } from "./child-env.js";
+import { buildChildEnv, mergeCommandEnvironment, platformOf } from "./child-env.js";
 import { createRunnerFiles, inheritedCommand } from "./spawn.js";
 
 /** Where and with what one operation runs. */
@@ -58,7 +58,7 @@ export interface OperationContext {
 	readonly os: string;
 	/** Directories the setup phase put in front of the command's `PATH`, first wins; empty when there was no setup. */
 	readonly pathPrepends: ReadonlyArray<string>;
-	/** Variables the setup phase adds to the command's environment; the operation's own `env` wins over them. Empty when there was no setup. */
+	/** Variables the setup phase adds to the command's environment; a name in the operation's own `env` wins over them, in any spelling of its case (`mergeCommandEnvironment`). Empty when there was no setup. */
 	readonly setupEnvironment: Readonly<Record<string, string>>;
 }
 
@@ -79,7 +79,7 @@ const execute = (operation: RunOperation, context: OperationContext) =>
 				base: context.environment,
 				platform: platformOf(context.os),
 				files,
-				extra: { ...context.setupEnvironment, ...operation.env },
+				extra: mergeCommandEnvironment(context.setupEnvironment, operation.env),
 				pathPrepends: context.pathPrepends,
 			});
 			const command = inheritedCommand("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", operation.command], {

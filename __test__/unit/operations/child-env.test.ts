@@ -1,7 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
 import { ChildEnv } from "@effected/github-actions";
 import type { RunnerFiles } from "../../../src/operations/child-env.js";
-import { buildChildEnv, platformOf } from "../../../src/operations/child-env.js";
+import { buildChildEnv, mergeCommandEnvironment, platformOf } from "../../../src/operations/child-env.js";
 
 /** A small runner environment: what every case starts from. */
 const base: Readonly<Record<string, string>> = {
@@ -160,5 +160,52 @@ describe("platformOf", () => {
 		assert.strictEqual(platformOf("macOS"), "darwin");
 		assert.strictEqual(platformOf("Windows"), "win32");
 		assert.strictEqual(platformOf(""), "linux");
+	});
+});
+
+describe("mergeCommandEnvironment", () => {
+	const store = { pnpm_config_store_dir: "/setup/store", PNPM_CONFIG_STORE_DIR: "/setup/store" };
+
+	it("lets an operation that sets the lower-case spelling alone replace both of setup's", () => {
+		assert.deepStrictEqual(mergeCommandEnvironment(store, { pnpm_config_store_dir: "/own" }), {
+			pnpm_config_store_dir: "/own",
+		});
+	});
+
+	it("lets an operation that sets the upper-case spelling alone replace both of setup's", () => {
+		assert.deepStrictEqual(mergeCommandEnvironment(store, { PNPM_CONFIG_STORE_DIR: "/own" }), {
+			PNPM_CONFIG_STORE_DIR: "/own",
+		});
+	});
+
+	it("lets an operation that sets a mixed-case spelling replace both of setup's", () => {
+		assert.deepStrictEqual(mergeCommandEnvironment(store, { Pnpm_Config_Store_Dir: "/own" }), {
+			Pnpm_Config_Store_Dir: "/own",
+		});
+	});
+
+	it("keeps both of setup's spellings when the operation sets an unrelated variable", () => {
+		assert.deepStrictEqual(mergeCommandEnvironment(store, { OTHER: "x" }), { ...store, OTHER: "x" });
+	});
+
+	it("removes only the names that equal the operation's, ignoring case", () => {
+		const both = { ...store, npm_config_cache: "/setup/npm", NPM_CONFIG_CACHE: "/setup/npm" };
+		assert.deepStrictEqual(mergeCommandEnvironment(both, { NPM_CONFIG_CACHE: "/own" }), {
+			...store,
+			NPM_CONFIG_CACHE: "/own",
+		});
+	});
+
+	it("gives the operation's own entries when setup added nothing", () => {
+		assert.deepStrictEqual(mergeCommandEnvironment({}, { A: "1", b: "2" }), { A: "1", b: "2" });
+	});
+
+	it("gives setup's entries when the operation has none", () => {
+		assert.deepStrictEqual(mergeCommandEnvironment(store, {}), store);
+		assert.deepStrictEqual(mergeCommandEnvironment(store, undefined), store);
+	});
+
+	it("keeps every spelling the operation itself gives, none removing another of its own", () => {
+		assert.deepStrictEqual(mergeCommandEnvironment(store, { A: "1", a: "2" }), { ...store, A: "1", a: "2" });
 	});
 });

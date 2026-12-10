@@ -82,7 +82,7 @@ The only operation kind in version 1 is `run`:
 | `name` | yes | A non-empty display name, shown in the log and the job summary. |
 | `command` | yes | A non-empty string, run as `bash --noprofile --norc -eo pipefail -c <command>`. |
 | `cwd` | no | Relative to the workspace. An absolute path, a `..` segment or a line break is refused. |
-| `env` | no | A string map added to the command's environment. It wins over everything else in it. |
+| `env` | no | A string map added to the command's environment. It wins over everything else in it. A name here replaces a variable setup added under the same name in any case, so an operation that names the store variable in one spelling replaces both of setup's. |
 | `timeoutSeconds` | no | An integer of 1 or more. On expiry the process group is stopped and the operation concludes `timed_out`. |
 
 A command runs much as a `run:` step with `shell: bash` does, with these differences:
@@ -241,7 +241,7 @@ The package manager's own store, and nothing else. `node_modules` is never cache
 | `npm` | `~/.npm` | `~/.npm` |
 | `bun` | `~/.bun/install/cache` | `~/.bun/install/cache` |
 
-`~` is the runner's `HOME`. The action does not trust the manager to pick that directory. It tells the install where the store is, in every spelling the manager reads (`pnpm_config_store_dir` and `PNPM_CONFIG_STORE_DIR`, `npm_config_cache` and `NPM_CONFIG_CACHE`, `BUN_INSTALL_CACHE_DIR`), so the directory that is cached is the directory the install wrote, even when the runner sets `XDG_DATA_HOME` or the repository's own configuration names another store. A plan's commands are given the same variables, under the plan's own `env` (an operation's `env` wins). Without them a `pnpm add` in a command would open the store the repository's own configuration names, a second one, and the packages it adds would never reach the cache. A plan with no `cache`, or a run that could not place the store because `HOME` is not set, passes no store variables to the install or to a command.
+`~` is the runner's `HOME`. The action does not trust the manager to pick that directory. It tells the install where the store is, in every spelling the manager reads (`pnpm_config_store_dir` and `PNPM_CONFIG_STORE_DIR`, `npm_config_cache` and `NPM_CONFIG_CACHE`, `BUN_INSTALL_CACHE_DIR`), so the directory that is cached is the directory the install wrote, even when the runner sets `XDG_DATA_HOME` or the repository's own configuration names another store. A plan's commands are given the same variables, under an operation's own `env`: an operation that names the store variable in either spelling (in any case) replaces both of setup's, so it never meets a spelling of setup's beside its own. Without them a `pnpm add` in a command would open the store the repository's own configuration names, a second one, and the packages it adds would never reach the cache. A plan with no `cache`, or a run that could not place the store because `HOME` is not set, passes no store variables to the install or to a command.
 
 The macOS values were checked on 2026-12-09 against `pnpm` 12.10.1, `npm` 11.19.1 and `bun` 1.4.5 in a clean environment, and with `XDG_DATA_HOME` set, which moves the `pnpm` store. The Linux values are the kit's table and the managers' documentation, and were not run here. `pnpm` adds a `v11` directory under its store, which is inside what is cached.
 

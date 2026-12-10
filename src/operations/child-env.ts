@@ -44,6 +44,32 @@ const PLATFORMS: ReadonlyMap<string, string> = new Map([
 export const platformOf = (os: string): string => PLATFORMS.get(os) ?? "linux";
 
 /**
+ * What setup adds to a command's environment, with the operation's own `env` on top.
+ *
+ * @remarks
+ * A name in `own` removes every name in `setup` that equals it ignoring case,
+ * then `own`'s entries are applied. Setup gives the store variable in two
+ * spellings (`pnpm_config_store_dir` and `PNPM_CONFIG_STORE_DIR`) and the
+ * package managers prefer the upper-case one, so an operation that names the
+ * variable in either spelling replaces both of setup's, and a plain spread
+ * would let the other one win over it. The operation's own names are never
+ * removed by one another. Pure.
+ */
+export const mergeCommandEnvironment = (
+	setup: Readonly<Record<string, string>>,
+	own: Readonly<Record<string, string>> | undefined,
+): Readonly<Record<string, string>> => {
+	if (own === undefined) {
+		return setup;
+	}
+	const named = new Set(Object.keys(own).map((name) => name.toLowerCase()));
+	return {
+		...Object.fromEntries(Object.entries(setup).filter(([name]) => !named.has(name.toLowerCase()))),
+		...own,
+	};
+};
+
+/**
  * A command's whole environment.
  *
  * @remarks

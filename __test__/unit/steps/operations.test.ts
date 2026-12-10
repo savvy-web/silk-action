@@ -136,6 +136,34 @@ describe("runOperations environment from setup", () => {
 		),
 	);
 
+	describe("an operation that names the store variable in one spelling", () => {
+		const store = "/setup/store";
+		const added = { pnpm_config_store_dir: store, PNPM_CONFIG_STORE_DIR: store };
+		/** Both spellings, as the command saw them. */
+		const storeReading = (env: Readonly<Record<string, string>>) =>
+			plan([{ ...op("a", 'printf "%s|%s" "$pnpm_config_store_dir" "$PNPM_CONFIG_STORE_DIR" > "$PWD/seen"'), env }]);
+		const seenWith = (env: Readonly<Record<string, string>>) =>
+			Effect.scoped(
+				Effect.gen(function* () {
+					const fs = yield* FileSystem.FileSystem;
+					const { root } = yield* arrange(storeReading(env), "Linux", [], added);
+					return yield* fs.readFileString(`${root}/workspace/seen`);
+				}).pipe(Effect.provide(NodeServices.layer)),
+			);
+
+		it.live("the lower-case spelling alone leaves the command no upper-case one from setup", () =>
+			Effect.gen(function* () {
+				assert.strictEqual(yield* seenWith({ pnpm_config_store_dir: "/own" }), "/own|");
+			}),
+		);
+
+		it.live("the upper-case spelling alone leaves the command no lower-case one from setup", () =>
+			Effect.gen(function* () {
+				assert.strictEqual(yield* seenWith({ PNPM_CONFIG_STORE_DIR: "/own" }), "|/own");
+			}),
+		);
+	});
+
 	it.live("with nothing added a command sees nothing", () =>
 		Effect.scoped(
 			Effect.gen(function* () {
