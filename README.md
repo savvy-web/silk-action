@@ -8,8 +8,9 @@ A GitHub Action that carries out a plan on a runner. The Savvy Web bot dispatche
 
 1. **Plan.** The action asks the bot for the plan with a GitHub Actions OIDC token, or reads a plan passed inline.
 2. **Checkout.** If the plan has a `checkout`, the action checks out that ref at that exact commit. If the ref no longer points at the commit, the checkout fails.
-3. **Operations.** Each operation runs as `bash --noprofile --norc -eo pipefail -c <command>`, in order. A failed operation does not stop the later ones unless the plan sets `failFast`.
-4. **Report.** The action writes the job summary, sets the `result` output, and posts a `run-finished` event to the bot. The job fails if any phase or operation failed.
+3. **Setup.** If the plan has a `setup`, the action installs its runtimes, its package manager and its dependencies, and restores the dependency cache first when the plan has a `cache`. See [Setup](#setup).
+4. **Operations.** Each operation runs as `bash --noprofile --norc -eo pipefail -c <command>`, in order. A failed operation does not stop the later ones unless the plan sets `failFast`.
+5. **Report.** The action writes the job summary, sets the `result` output, and posts a `run-finished` event to the bot. The job fails if any phase or operation failed.
 
 The action also posts an `operation-started` and an `operation-finished` event around each operation, so the bot can update a check while the run is still going. Events and results carry ids, conclusions, exit codes and durations. No command output is sent to the bot.
 
@@ -100,6 +101,50 @@ To try a plan on your own machine, build the action and run it from a file. The 
 pnpm build
 pnpm local --plan-file ./my-plan.json
 ```
+
+## Setup
+
+A plan can ask the action to set up what its commands need, after the checkout and before the first command. Every part is optional and every version is exact. There is no detection and no `auto`: a plan that does not name a runtime does not get one.
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+  "id": "example",
+  "checkout": { "ref": "refs/heads/main", "sha": "9f2c1e0b6c8d4a7f9e3b5d1c2a4f6e8b0d9c7a51" },
+  "setup": {
+    "runtimes": [{ "name": "node", "version": "24.11.0" }],
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.10.1",
+      "integrity": "sha512.ba40a37eb1a370d60fea8c4cf1d364c13bcccef518e98ad2bcee954f539d38da37458e58261a3fa55e06523450ea0ffff9f497b135be41f2c15c1642bacace6c"
+    },
+    "install": { "mode": "frozen", "ignoreScripts": true }
+  },
+  "cache": { "write": "deps", "read": ["deps"] },
+  "operations": [{ "kind": "run", "id": "test", "name": "Tests", "command": "pnpm test" }]
+}
+```
+
+The action always works in the same order: the runtimes, then the package manager, then the install. The plan cannot change it.
+
+- **Runtimes.** `node`, `bun` and `deno`, each at an exact version, installed one at a time. The runner's tool cache is used first and a download is the fallback. After either, the action runs the binary with `--version` and fails unless it prints the version the plan asked for.
+- **Package manager.** `npm`, `pnpm` or `bun`. `pnpm` must be version 12 or later and `npm` version 11 or later. `npm` and `pnpm` need the `node` runtime in the same plan. `bun` is a runtime too, so it needs the `bun` runtime at the same version and installs nothing of its own. The runner's own copy of `npm` is never used.
+- **Install.** `mode` is `frozen` (the lockfile must agree, or the install fails) or `update`. `ignoreScripts` says whether the dependencies' lifecycle scripts run. The action picks the command from a fixed table and runs the package manager it installed, never one the repository or the runner has on `PATH`. A `pnpm` install also refuses to hand itself to another `pnpm` version named in the repository.
+- **Cache.** `cache` belongs to the install and needs one. It stores the package manager's own store directory, never `node_modules`. The store is restored before the install and saved after the job, only after a successful install that did not start from an exact hit, and only when `write` names a namespace. `read` lists the namespaces to restore from when nothing is found under `write`. A cache problem is one warning and a miss, and never fails the run. The cache service is reachable only from a `uses:` step.
+
+The directories of the package manager and the runtimes go in front of `PATH` for the install and for every command. Setup does not write `GITHUB_PATH`, so a later step of the workflow does not see them.
+
+The result's `setup` section lists what was set up, by name and version. For the package manager it also has `verified`. When the plan gives an `integrity` (the text after the `+` in a `packageManager` field, `sha512.` and 128 hex characters), the download is checked against it, and `verified` is `true` only when that check happened. A copy found in the runner's tool cache counts only if a record beside it says it was verified against the same integrity. That record is a note made at install time, not a new hash of the files. A plan with no integrity is not an error: the version alone pins the download and `verified` is `false`. For `pnpm` 12 the integrity covers the package the plan names. The native binary it runs is checked against the registry's own record.
+
+Setup fails the job, skips every operation and still reports. Every way it can fail, with what the result and the log say, is in [the contract](./docs/04-contract.md#setup).
+
+What setup does not do:
+
+- It does not detect anything or read `devEngines` or `packageManager` from the repository. The versions come from the plan.
+- It does not check the runtimes' downloads against a checksum. The version a binary reports is the only check on a runtime, and it is not a defence against a hostile download.
+- It does not repair a tool-cache entry that reports another version. The setup fails, and so does every later run that finds the entry, until the entry is deleted.
+- It does not support Windows runners. The whole action refuses one. Setup supports Linux and macOS, on `X64` and `ARM64`.
+- It does not set up Biome, BATS or kcov, and it does not cache Turbo.
 
 ## Trust
 
