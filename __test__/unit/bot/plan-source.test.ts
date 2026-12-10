@@ -383,6 +383,9 @@ describe("PlanSource.layerRemote", () => {
 		["unreachable", unreachable, "unreachable"],
 		["refused with 503", () => refused(503), "refused 503"],
 		["refused with 429", () => refused(429), "refused 429"],
+		// The edges of the 5xx range: the rule is the kit's, and the wiring that applies it is this repository's.
+		["refused with 500", () => refused(500), "refused 500"],
+		["refused with 599", () => refused(599), "refused 599"],
 	] as const) {
 		it.effect(`remote: a token request that is ${label} is retried`, () =>
 			Effect.gen(function* () {
@@ -413,7 +416,7 @@ describe("PlanSource.layerRemote", () => {
 	}
 
 	// 408 is in the list on purpose: core's transient set retries it, and neither this action's rule nor the kit's does.
-	for (const status of [400, 401, 403, 404, 408, 422]) {
+	for (const status of [400, 401, 403, 404, 408, 422, 499]) {
 		it.effect(`remote: a token request refused with ${status} is permanent: one call, oidc, no hint`, () =>
 			Effect.gen(function* () {
 				const calls = { count: 0 };

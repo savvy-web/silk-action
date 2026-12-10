@@ -20,6 +20,10 @@ const walk = (directory: string, keep: (name: string) => boolean): Array<string>
 	return found;
 };
 
+/** Every module specifier a source imports: `from "x"`, a side-effect `import "x"`, and `import("x")`. */
+const specifiersOf = (source: string): ReadonlyArray<string> =>
+	[...source.matchAll(/(?:\bfrom|\bimport)\s*\(?\s*["'`]([^"'`]+)["'`]/g)].map((match) => match[1] ?? "");
+
 /** The package name of an import specifier, or undefined for relative/builtin. */
 const packageOf = (specifier: string): string | undefined => {
 	if (specifier.startsWith(".") || specifier.startsWith("node:")) return undefined;
@@ -32,8 +36,8 @@ const importedPackages = (files: ReadonlyArray<string>): Set<string> => {
 	const packages = new Set<string>();
 	for (const file of files) {
 		const source = readFileSync(file, "utf8");
-		for (const match of source.matchAll(/from\s+"([^"]+)"|import\(\s*"([^"]+)"\s*\)/g)) {
-			const name = packageOf(match[1] ?? match[2] ?? "");
+		for (const specifier of specifiersOf(source)) {
+			const name = packageOf(specifier);
 			if (name !== undefined) packages.add(name);
 		}
 	}
@@ -86,10 +90,6 @@ describe("dependency honesty", () => {
 		);
 	});
 });
-
-/** Every module specifier a source imports: `from "x"`, a side-effect `import "x"`, and `import("x")`. */
-const specifiersOf = (source: string): ReadonlyArray<string> =>
-	[...source.matchAll(/(?:\bfrom|\bimport)\s*\(?\s*["'`]([^"'`]+)["'`]/g)].map((match) => match[1] ?? "");
 
 /**
  * Whether a specifier reaches octokit, directly or through `@effected/github`.
@@ -232,25 +232,64 @@ describe("test placement", () => {
 	});
 });
 
+/**
+ * Whether a specifier written in `src/contract/` reaches anything the contract may not import.
+ *
+ * @remarks
+ * The contract is meant to move to its own package unchanged, so it may import `effect` (and its subpaths),
+ * `@effected/schemastore` and files inside `src/contract/`. A relative specifier is resolved against
+ * `src/contract/` and must stay inside it: `./../operations/run.js` starts with `./` and leaves. Anything else
+ * that is not relative is a package outside the two, and `node:` builtins are refused.
+ */
+const leavesContract = (specifier: string): boolean => {
+	if (specifier.startsWith(".")) {
+		return !posix.normalize(posix.join("src/contract", specifier)).startsWith("src/contract/");
+	}
+	return !(
+		specifier === "effect" ||
+		specifier.startsWith("effect/") ||
+		specifier === "@effected/schemastore" ||
+		specifier.startsWith("@effected/schemastore/")
+	);
+};
+
 describe("contract purity", () => {
-	it("src/contract imports only effect and @effected/schemastore", () => {
-		// The contract is meant to move to its own package unchanged: nothing
-		// here may reach into the action, the runner kit or node.
+	it("refuses every import that leaves src/contract, in every import form, and allows the rest (the control)", () => {
+		for (const form of [
+			'import { run } from "./../operations/run.js";',
+			'import { x } from "../format.js";',
+			'import { y } from "../contract/../setup/host.js";',
+			'import "node:fs";',
+			'import { readFileSync } from "node:fs";',
+			'const lazy = await import("@effected/github-actions");',
+			'export { z } from "../state.js";',
+			"import 'node:path';",
+		]) {
+			assert.isTrue(specifiersOf(form).some(leavesContract), `missed: ${form}`);
+		}
+		for (const form of [
+			'import { Schema } from "effect";',
+			'import { Result } from "effect/Result";',
+			'import { HostedSchema } from "@effected/schemastore";',
+			'import { NAMESPACE } from "./setup.js";',
+			'import type { Json } from "./nested/shape.js";',
+		]) {
+			assert.isFalse(specifiersOf(form).some(leavesContract), `false positive: ${form}`);
+		}
+	});
+
+	it("src/contract imports only effect, @effected/schemastore and files inside src/contract", () => {
 		const sources = walk(join(repoRoot, "src", "contract"), (name) => name.endsWith(".ts"));
 		assert.isAbove(sources.length, 0, "found no contract sources to check");
-		const offenders: Array<string> = [];
-		for (const file of sources) {
-			const source = readFileSync(file, "utf8");
-			for (const match of source.matchAll(/(?:from|import\()\s*"([^"]+)"/g)) {
-				const specifier = match[1] ?? "";
-				const allowed =
-					specifier === "effect" ||
-					specifier.startsWith("effect/") ||
-					specifier === "@effected/schemastore" ||
-					specifier.startsWith("./");
-				if (!allowed) offenders.push(`${file.slice(repoRoot.length)}: ${specifier}`);
-			}
-		}
+		const found = sources.flatMap((file) =>
+			specifiersOf(readFileSync(file, "utf8")).map((specifier) => ({ file, specifier })),
+		);
+		// Control: the scan reads real imports of both kinds.
+		assert.isTrue(found.some(({ specifier }) => specifier === "effect"));
+		assert.isTrue(found.some(({ specifier }) => specifier.startsWith("./")));
+		const offenders = found
+			.filter(({ specifier }) => leavesContract(specifier))
+			.map(({ file, specifier }) => `${file.slice(repoRoot.length)}: ${specifier}`);
 		assert.deepStrictEqual(offenders, []);
 	});
 });

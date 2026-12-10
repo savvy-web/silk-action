@@ -19,6 +19,13 @@ describe("hostOf", () => {
 		["Linux", "ARM", "ARM"],
 		["", "X64", ""],
 		["Linux", "", ""],
+		// Names a plain object has: an own-property lookup must not find them.
+		["Linux", "__proto__", "__proto__"],
+		["Linux", "constructor", "constructor"],
+		["Linux", "toString", "toString"],
+		["constructor", "X64", "constructor"],
+		["__proto__", "X64", "__proto__"],
+		["toString", "X64", "toString"],
 	] as const) {
 		it(`refuses ${JSON.stringify(os)} on ${JSON.stringify(arch)}, naming ${JSON.stringify(named)}`, () => {
 			const host = hostOf(os, arch);
@@ -28,4 +35,21 @@ describe("hostOf", () => {
 			}
 		});
 	}
+});
+
+describe("hostOf: foreign text in a failure", () => {
+	// `JSON.stringify` leaves a right-to-left override as it is; the kit's `quote` spells it as an escape.
+	it("is quoted with every invisible character spelled as an escape, so it cannot reorder or break a log line", () => {
+		for (const [os, arch] of [
+			["Linux", "X64\u202e\u200b"],
+			["macOS\u202e\u200b", "X64"],
+		] as const) {
+			const failed = hostOf(os, arch);
+			assert.isTrue(Result.isFailure(failed));
+			if (Result.isFailure(failed)) {
+				assert.notMatch(failed.failure, /[\u202e\u200b]/u);
+				assert.include(failed.failure, "\\u202e");
+			}
+		}
+	});
 });

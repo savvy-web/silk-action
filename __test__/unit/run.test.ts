@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import { Duration, Effect, Fiber, Result } from "effect";
+import { Cause, Duration, Effect, Exit, Fiber, Result } from "effect";
 import { TestClock } from "effect/testing";
 import { OperationResult, PhaseResult } from "../../src/contract/result.js";
 import type { RunState } from "../../src/run.js";
@@ -108,6 +108,34 @@ describe("timedPhase", () => {
 			const timed = yield* timedPhase("plan", Effect.fail("boom"));
 			assert.deepStrictEqual(timed.outcome, Result.fail("boom"));
 			assert.strictEqual(timed.phase("failure").conclusion, "failure");
+		}),
+	);
+});
+
+describe("timedPhase passes a defect and an interruption through", () => {
+	it.effect("a defect reaches the exit as a defect, not as a failed outcome", () =>
+		Effect.gen(function* () {
+			const exit = yield* Effect.exit(timedPhase("plan", Effect.die(new Error("a bug"))));
+			assert.isTrue(Exit.isFailure(exit));
+			if (Exit.isFailure(exit)) {
+				assert.isTrue(Cause.hasDies(exit.cause));
+				assert.isFalse(Cause.hasFails(exit.cause));
+			}
+		}),
+	);
+
+	it.effect("an interruption stays an interruption, so a cancelled run is still cancelled", () =>
+		Effect.gen(function* () {
+			const fiber = yield* Effect.forkChild(timedPhase("operations", Effect.never));
+			yield* Effect.yieldNow;
+			yield* Fiber.interrupt(fiber);
+			const exit = yield* Fiber.await(fiber);
+			assert.isTrue(Exit.isFailure(exit));
+			if (Exit.isFailure(exit)) assert.isTrue(Cause.hasInterrupts(exit.cause));
+			// Interrupted from inside the effect too: it is not turned into a typed outcome.
+			const inside = yield* Effect.exit(timedPhase("operations", Effect.interrupt));
+			assert.isTrue(Exit.isFailure(inside));
+			if (Exit.isFailure(inside)) assert.isTrue(Cause.hasInterrupts(inside.cause));
 		}),
 	);
 });

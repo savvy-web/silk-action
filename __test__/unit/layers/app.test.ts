@@ -101,7 +101,7 @@ const _layerCannotFailToBuild: [ErrorOfLayer<ReturnType<typeof makeAppLayer>>] e
  *
  * Layer side: the kit's live installer needs nothing beyond `ActionServices`
  * (a kit bump that added a requirement would name it here), and `makeAppLayer`
- * provides it (`_layerProvidesTheFourServices`; drop it from the layer and the
+ * provides it (`_layerProvidesTheSixServices`; drop it from the layer and the
  * annotation on `makeAppLayer` stops compiling).
  *
  * Program side: the setup step resolves `ToolInstaller` inside a step body,
@@ -115,6 +115,15 @@ type UnsatisfiedInstallerRequirements = Exclude<RequirementsOfLayer<typeof ToolI
 const _installerLayerNeedsNothingBeyondActionRun: [UnsatisfiedInstallerRequirements] extends [never]
 	? true
 	: UnsatisfiedInstallerRequirements = true;
+
+/**
+ * The positive control for the three `@ts-expect-error` proofs below and after: the full set of services is
+ * accepted, so each of them fails only for the one service it leaves out, and not for a changed parameter type or
+ * a broken import (a bare `@ts-expect-error` is satisfied by any error on the next line). No directive here.
+ */
+const _programAcceptsTheFullSet = (
+	full: Layer.Layer<PlanSource | Reporter | Checkout | ToolInstaller | PackageManagerInstaller | DependencyCache>,
+) => makeProgram(() => full);
 
 const _programDemandsTheInstaller = (
 	withoutInstaller: Layer.Layer<PlanSource | Reporter | Checkout | PackageManagerInstaller | DependencyCache>,

@@ -156,6 +156,13 @@ describe("RunResult setup", () => {
 		}),
 	);
 
+	it.effect("requires the runtimes: a setup report without them is refused", () =>
+		Effect.gen(function* () {
+			yield* refuse({});
+			yield* refuse({ packageManager: { name: "npm", version: "11.0.0", verified: false } });
+		}),
+	);
+
 	it.effect("takes a package manager without an integrity", () =>
 		Effect.gen(function* () {
 			const decoded = yield* decodeStrict({
