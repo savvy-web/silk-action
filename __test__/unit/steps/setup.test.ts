@@ -946,6 +946,32 @@ describe("runSetup", () => {
 					}),
 			);
 
+			it.live("a plan that would fail both early checks fails the HOME check first", () =>
+				Effect.gen(function* () {
+					// BATS libraries and no HOME, and a Biome from a workspace with no configuration: both are refused before
+					// anything is downloaded, and the HOME check is the one asked first.
+					const { exit, calls, fileCalls } = yield* setUp(
+						new PlanSetup({
+							tools: new SetupTools({
+								biome: new SetupBiomeConfig({ source: "config" }),
+								bats: new SetupBats({
+									version: "1.14.0",
+									libraries: new SetupBatsLibraries({ "bats-support": "0.3.0" }),
+								}),
+							}),
+						}),
+					);
+					const error = stepErrorOf(exit);
+					assert.strictEqual(
+						error.message,
+						"Cannot install the BATS libraries: HOME is not an absolute path on this runner.",
+					);
+					assert.deepStrictEqual(error.report, { runtimes: [] });
+					assert.deepStrictEqual(calls, []);
+					assert.deepStrictEqual(fileCalls, []);
+				}),
+			);
+
 			it.live("the version is read once, before the install: a file the install rewrites does not change it", () =>
 				Effect.gen(function* () {
 					const { exit, fileCalls, written } = yield* setUp(

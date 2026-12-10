@@ -1,14 +1,14 @@
+import { execFileSync } from "node:child_process";
+import { closeSync, openSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
 import { ToolInstaller, ToolInstallerError } from "@effected/github-actions";
 import type { MemoryFileSystemFaultsFactory, MemoryFileSystemOptions, MemoryFileSystemSeed } from "@effected/memfs";
 import { MemoryFileSystem } from "@effected/memfs";
-import { Cause, Effect, Exit, Fiber, FileSystem, Option, PlatformError } from "effect";
-import { TestClock } from "effect/testing";
+import { Cause, Effect, Exit, FileSystem, Option, PlatformError } from "effect";
 import { SetupBiomeConfig, SetupBiomeVersion } from "../../../src/contract/setup.js";
 import {
-	BIOME_CONFIG_DEADLINE_SECONDS,
 	BIOME_CONFIG_FILES,
 	BIOME_CONFIG_MAX_BYTES,
 	BIOME_VERSION_MAX_LENGTH,
@@ -574,34 +574,70 @@ describe("detectBiomeVersion: the size bound", () => {
 	);
 });
 
-describe("detectBiomeVersion: the deadline", () => {
-	/** Faults for a file whose reads never finish, as a device that blocks would. */
-	const hangs: MemoryFileSystemFaultsFactory = (base) => ({
-		open: (path, options) =>
-			Effect.map(base.open(path, options), (file) =>
-				MemoryFileSystem.wrapFile(file, { readAlloc: () => Effect.never, read: () => Effect.never }),
-			),
-	});
-
-	it.effect("a read that does not finish in ten seconds is unreadable, and biome.json is not tried", () =>
+describe("detectBiomeVersion: a file that is not a regular file", () => {
+	it.effect("a directory named biome.jsonc is unreadable, and biome.json is not tried", () =>
 		Effect.gen(function* () {
-			assert.strictEqual(BIOME_CONFIG_DEADLINE_SECONDS, 10);
 			const seed = {
-				"/ws/biome.jsonc": withSchema(schemaUrl("2.3.14")),
+				"/ws/biome.jsonc/inner": "x",
 				"/ws/biome.json": withSchema(schemaUrl("2.3.14")),
 			};
-			const fiber = yield* Effect.forkChild(detectionFailure(seed, { faults: hangs }));
-			yield* TestClock.adjust("9 seconds");
-			assert.isUndefined(fiber.pollUnsafe(), "the read was given up on before its time");
-			yield* TestClock.adjust("2 seconds");
-			assert.strictEqual(yield* Fiber.join(fiber), unreadable("biome.jsonc"));
+			assert.strictEqual(yield* detectionFailure(seed), unreadable("biome.jsonc"));
 		}),
 	);
 
-	it.effect("a read that finishes in time is not cut short", () =>
+	it.effect("a link to a regular file is followed, as before", () =>
 		Effect.gen(function* () {
-			assert.strictEqual(yield* detected({ "/ws/biome.json": withSchema(schemaUrl("2.3.14")) }), "2.3.14");
+			const seed = {
+				"/elsewhere/config": withSchema(schemaUrl("2.3.14")),
+				"/ws/biome.jsonc": MemoryFileSystem.symlink("/elsewhere/config"),
+			};
+			assert.strictEqual(yield* detected(seed), "2.3.14");
 		}),
+	);
+
+	it.effect("a link to a directory is unreadable", () =>
+		Effect.gen(function* () {
+			const seed = { "/elsewhere/inner": "x", "/ws/biome.jsonc": MemoryFileSystem.symlink("/elsewhere") };
+			assert.strictEqual(yield* detectionFailure(seed), unreadable("biome.jsonc"));
+		}),
+	);
+
+	// A real FIFO, through the real file system: a double cannot show that nothing is opened, because only a real
+	// `open` of a FIFO blocks (in a libuv request nothing can abort, so no timeout could end it). The test holds the
+	// FIFO open for reading and writing and has written a valid configuration into it, so that a detection that did
+	// open it would not block on the open and would read a version out: the test then fails on the answer, and when the
+	// read itself blocks it fails on the three-second guard instead of hanging. Closing the holder, when the test ends,
+	// releases any read that was left blocked.
+	it.live("a FIFO named biome.jsonc is refused at once on a real file system, and biome.json is not tried", () =>
+		Effect.scoped(
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const directory = yield* fs.makeTempDirectoryScoped({ prefix: "silk-biome-fifo-" });
+				const fifo = `${directory}/biome.jsonc`;
+				execFileSync("mkfifo", [fifo]);
+				yield* fs.writeFileString(`${directory}/biome.json`, withSchema(schemaUrl("2.3.14")));
+				const holder = openSync(fifo, "r+");
+				yield* Effect.addFinalizer(() => Effect.sync(() => closeSync(holder)));
+				writeSync(holder, withSchema(schemaUrl("2.3.14")));
+				const started = Date.now();
+				const attempt = Effect.runPromise(
+					detectBiomeVersion(directory).pipe(Effect.exit, Effect.provide(NodeServices.layer)),
+				);
+				let timer: NodeJS.Timeout | undefined;
+				const outcome = yield* Effect.promise(() =>
+					Promise.race([
+						attempt,
+						new Promise<"timeout">((resolve) => {
+							timer = setTimeout(() => resolve("timeout"), 3000);
+						}),
+					]).finally(() => clearTimeout(timer)),
+				);
+				assert.notStrictEqual(outcome, "timeout", "detection did not return: it opened the FIFO and is blocked on it");
+				if (outcome === "timeout") return;
+				assert.strictEqual(setupErrorOf(outcome).message, unreadable("biome.jsonc"));
+				assert.isBelow(Date.now() - started, 3000);
+			}),
+		).pipe(Effect.provide(NodeServices.layer)),
 	);
 });
 

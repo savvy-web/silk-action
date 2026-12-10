@@ -13,8 +13,9 @@
  *    {@link installBiome} is the two together. That file belongs to the
  *    repository under test, so only a version of the exact shape ever leaves
  *    it: every failure is fixed text naming one of the two constant file names,
- *    never a path, a value or a parser message from the file. The read has a
- *    deadline, and one that does not finish in time is "could not be read".
+ *    never a path, a value or a parser message from the file. Only a regular
+ *    file is read (a link is followed): a FIFO, a device, a socket or a
+ *    directory is "could not be read" and is never opened.
  * 1. **Provision.** `ToolInstaller.provisionFile` finds the runner's tool cache
  *    entry first and downloads only on a miss. Biome ships as one bare
  *    executable per host, so there is no archive: the release asset is cached
@@ -42,7 +43,7 @@
 
 import { ToolInstaller } from "@effected/github-actions";
 import { Jsonc } from "@effected/jsonc";
-import { Duration, Effect, FileSystem, Option, Path, Predicate, Stream } from "effect";
+import { Effect, FileSystem, Option, Path, Predicate, Stream } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 import type { SetupBiome } from "../contract/setup.js";
 import { BIOME_MAJOR_FLOOR, EXACT_VERSION } from "../contract/setup.js";
@@ -107,13 +108,6 @@ export const BIOME_CONFIG_FILES = ["biome.jsonc", "biome.json"] as const;
 /** The largest configuration file that is read: one MiB. A larger one is refused without being parsed. */
 export const BIOME_CONFIG_MAX_BYTES = 1_048_576;
 
-/**
- * How long reading one configuration file may take, in seconds. A file the checked-out repository can make block (a
- * symbolic link to a device, say) must not hold the setup phase with no limit; one that is not read in time is
- * unreadable, like any other.
- */
-export const BIOME_CONFIG_DEADLINE_SECONDS = 10;
-
 /** What the version in a `$schema` looks like: Biome publishes its schema at `schemas/<version>/schema.json`. */
 const SCHEMA_VERSION = /schemas\/([^/]+)\/schema\.json/u;
 
@@ -152,16 +146,8 @@ const absentOrDangling = (
 		}),
 	);
 
-/**
- * At most {@link BIOME_CONFIG_MAX_BYTES} and one byte of a file, as text. `None` when there is no such file, so the
- * caller can look for the next; any other failure, and a file over the bound, is `unreadable`.
- *
- * @remarks
- * The read is capped, not the file measured first: a file that grows or is not a regular file cannot make the
- * action read more than the bound and a byte, and it has a deadline ({@link BIOME_CONFIG_DEADLINE_SECONDS}): a read
- * that does not finish in it is `unreadable`.
- */
-const readConfig = (
+/** The bytes of a file already known to be a regular file, capped at the bound and a byte, decoded as strict UTF-8. */
+const readRegularFile = (
 	fs: FileSystem.FileSystem,
 	path: string,
 	file: string,
@@ -169,17 +155,42 @@ const readConfig = (
 	fs.stream(path, { bytesToRead: BIOME_CONFIG_MAX_BYTES + 1 }).pipe(
 		Stream.runCollect,
 		Effect.map((chunks) => Buffer.concat(chunks)),
-		Effect.timeoutOption(Duration.seconds(BIOME_CONFIG_DEADLINE_SECONDS)),
 		Effect.matchEffect({
 			onFailure: (error) =>
 				error.reason._tag === "NotFound" ? absentOrDangling(fs, path, file) : Effect.fail(unreadable(file)),
-			onSuccess: (read) =>
-				Option.isNone(read) || read.value.length > BIOME_CONFIG_MAX_BYTES
+			onSuccess: (bytes) =>
+				bytes.length > BIOME_CONFIG_MAX_BYTES
 					? Effect.fail(unreadable(file))
 					: Effect.try({
-							try: () => Option.some(new TextDecoder("utf-8", { fatal: true }).decode(read.value)),
+							try: () => Option.some(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
 							catch: () => unreadable(file),
 						}),
+		}),
+	);
+
+/**
+ * At most {@link BIOME_CONFIG_MAX_BYTES} and one byte of a file, as text. `None` when there is no such file, so the
+ * caller can look for the next; any other failure, a file that is not a regular file and a file over the bound are
+ * `unreadable`.
+ *
+ * @remarks
+ * What the path is, is settled before it is opened, following links (a link to a regular file is the file read). Only
+ * a regular file is opened: a FIFO or a device the checked-out repository links to can block an `open` or a `read` in
+ * a request nothing can abort, which no deadline could end and which would hold the process open past its exit, so it
+ * is refused without an open. A path that is not there is `NotFound` here, which {@link absentOrDangling} sorts into
+ * "no file" and "a link to nothing". The read is still capped, not the file measured first: a file that grows cannot
+ * make the action read more than the bound and a byte.
+ */
+const readConfig = (
+	fs: FileSystem.FileSystem,
+	path: string,
+	file: string,
+): Effect.Effect<Option.Option<string>, SetupError> =>
+	fs.stat(path).pipe(
+		Effect.matchEffect({
+			onFailure: (error) =>
+				error.reason._tag === "NotFound" ? absentOrDangling(fs, path, file) : Effect.fail(unreadable(file)),
+			onSuccess: (info) => (info.type === "File" ? readRegularFile(fs, path, file) : Effect.fail(unreadable(file))),
 		}),
 	);
 
