@@ -875,6 +875,27 @@ jobs:
           export INPUT_PLAN
           GITHUB_WORKSPACE="$fixture" node .github/actions/local/dist/main.js
 
+      # What the real binary prints for `--version`, byte by byte, whatever the first case did: the action's
+      # probe hides a binary's output by design, so this is the one place the format can be read. It runs
+      # the copy in the runner's tool cache (the one the plan's setup downloaded) and shows stdout and stderr
+      # separately.
+      - name: Show what the Biome binary prints for --version
+        if: always()
+        run: |
+          binary="$(find "$RUNNER_TOOL_CACHE/biome" -type f -name biome 2>/dev/null | head -n 1)"
+          echo "binary: ${binary:-none}"
+          if [ -z "$binary" ]; then
+            echo "::warning::no biome in the tool cache, so there is nothing to show"
+            exit 0
+          fi
+          status=0
+          "$binary" --version >"$RUNNER_TEMP/biome-version.out" 2>"$RUNNER_TEMP/biome-version.err" || status=$?
+          echo "exit status: $status"
+          echo "stdout, byte by byte:"
+          od -c "$RUNNER_TEMP/biome-version.out"
+          echo "stderr, byte by byte:"
+          od -c "$RUNNER_TEMP/biome-version.err"
+
       # A version the plan names, which differs from the fixture's: the plan's version wins and the result
       # says it was the plan's.
       - name: Run a plan that names the Biome version

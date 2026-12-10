@@ -9,6 +9,7 @@ import { SetupBiomeConfig, SetupBiomeVersion } from "../../../src/contract/setup
 import {
 	BIOME_CONFIG_FILES,
 	BIOME_CONFIG_MAX_BYTES,
+	BIOME_VERSION_MAX_LENGTH,
 	biomeDownload,
 	detectBiomeVersion,
 	installBiome,
@@ -151,9 +152,15 @@ describe("installBiome: the installer fails", () => {
 });
 
 describe("installBiome: the version probe", () => {
-	it.live("accepts one line, Version: <version>, with or without the trailing newline", () =>
+	it.live("accepts the line Version: <version>, with or without trailing newlines or empty lines", () =>
 		Effect.gen(function* () {
-			for (const script of [printing(`Version: ${VERSION}`), printingRaw(`Version: ${VERSION}`)]) {
+			for (const script of [
+				printing(`Version: ${VERSION}`),
+				printingRaw(`Version: ${VERSION}`),
+				// What matters is the first line: empty lines after it are not a second line of text.
+				printingRaw(`Version: ${VERSION}\n\n`),
+				printingRaw(`Version: ${VERSION}\n\n\n`),
+			]) {
 				const { exit } = yield* install(LINUX, { script });
 				assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
 			}
@@ -165,6 +172,10 @@ describe("installBiome: the version probe", () => {
 		["a version with a v", `v${VERSION}`],
 		["Version: and a version followed by text", `Version: ${VERSION} extra`],
 		["a second line", `Version: ${VERSION}\nmore`],
+		["empty lines and then text", `Version: ${VERSION}\n\nextra`],
+		["text and then the version", `extra\nVersion: ${VERSION}\n`],
+		["empty lines before the version", `\nVersion: ${VERSION}\n`],
+		["a line of spaces after the version", `Version: ${VERSION}\n \n`],
 		["no space after the colon", `Version:${VERSION}`],
 		["a lower-case label", `version: ${VERSION}`],
 		["a workflow command", "::error::SECRET-OUTPUT"],
@@ -480,6 +491,18 @@ describe("detectBiomeVersion: which file", () => {
 		}),
 	);
 
+	it.effect("uses a dangling biome.jsonc symlink as the file, which then cannot be read, and not biome.json", () =>
+		Effect.gen(function* () {
+			const seed = {
+				"/ws/biome.jsonc": MemoryFileSystem.symlink("/nowhere/biome.jsonc"),
+				"/ws/biome.json": withSchema(schemaUrl("2.3.14")),
+			};
+			assert.strictEqual(yield* detectionFailure(seed), unreadable("biome.jsonc"));
+			// The control: with no link at all, biome.json is the file.
+			assert.strictEqual(yield* detected({ "/ws/biome.json": withSchema(schemaUrl("2.3.14")) }), "2.3.14");
+		}),
+	);
+
 	it.effect("names biome.json when that is the file that failed", () =>
 		Effect.gen(function* () {
 			assert.strictEqual(yield* detectionFailure({ "/ws/biome.json": "not json at all" }), unreadable("biome.json"));
@@ -637,6 +660,33 @@ describe("detectBiomeVersion: a $schema that gives no version", () => {
 			}),
 		);
 	}
+});
+
+describe("detectBiomeVersion: the length of the version", () => {
+	/** A pre-release version of exactly `length` characters. */
+	const versionOfLength = (length: number) => `2.3.14-${"a".repeat(length - "2.3.14-".length)}`;
+
+	it("is bounded at 64 characters", () => {
+		assert.strictEqual(BIOME_VERSION_MAX_LENGTH, 64);
+	});
+
+	it.effect("accepts a version of exactly the bound", () =>
+		Effect.gen(function* () {
+			const version = versionOfLength(BIOME_VERSION_MAX_LENGTH);
+			assert.strictEqual(version.length, BIOME_VERSION_MAX_LENGTH);
+			assert.strictEqual(yield* detected({ "/ws/biome.json": withSchema(schemaUrl(version)) }), version);
+		}),
+	);
+
+	it.effect("refuses one character more, with the fixed text and none of the version", () =>
+		Effect.gen(function* () {
+			const version = versionOfLength(BIOME_VERSION_MAX_LENGTH + 1);
+			assert.strictEqual(
+				yield* detectionFailure({ "/ws/biome.json": withSchema(schemaUrl(version)) }),
+				namesNoVersion("biome.json"),
+			);
+		}),
+	);
 });
 
 describe("detectBiomeVersion: a Biome older than 2", () => {

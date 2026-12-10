@@ -42,11 +42,11 @@ import { Jsonc } from "@effected/jsonc";
 import { Effect, FileSystem, Option, Path, Predicate, Stream } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 import type { SetupBiome } from "../contract/setup.js";
-import { EXACT_VERSION } from "../contract/setup.js";
+import { BIOME_MAJOR_FLOOR, EXACT_VERSION } from "../contract/setup.js";
 import { SetupError } from "./error.js";
 import type { Host } from "./host.js";
 import type { ProbeLimits } from "./probe.js";
-import { DEFAULT_PROBE_LIMITS, checkVersion, linesOf, probeVersion } from "./probe.js";
+import { DEFAULT_PROBE_LIMITS, checkVersion, probeVersion } from "./probe.js";
 import { onHost, reasonOf } from "./reason.js";
 
 /** The name the binary is cached under and run as. */
@@ -87,17 +87,17 @@ const failed = (message: string): SetupError => new SetupError({ component: "too
  * The version `biome --version` states, when it has the shape Biome prints and the version is an exact one.
  *
  * @remarks
- * Biome prints `Version: <version>` and nothing else. One trailing newline is allowed. Anything else, including a
- * version followed by text, is `None`.
+ * Biome prints `Version: <version>`, and may follow it with empty lines. The first line must be that and every line
+ * after it must be empty. Anything else, including a version followed by text, is `None`.
  */
 const reportedVersion = (text: string): Option.Option<string> => {
-	const lines = linesOf(text);
-	const candidate = lines.length === 1 ? /^Version: (\S+)$/u.exec(lines[0] ?? "")?.[1] : undefined;
+	const [first, ...rest] = text.split("\n");
+	const candidate = rest.every((line) => line === "") ? /^Version: (\S+)$/u.exec(first ?? "")?.[1] : undefined;
 	return candidate !== undefined && EXACT_VERSION.test(candidate) ? Option.some(candidate) : Option.none();
 };
 
-/** The oldest major version of Biome the action sets up (the plan's own floor, in `contract/setup.ts`). */
-const MAJOR_FLOOR = 2;
+/** The longest version a repository's configuration may name: a stranger's file must not put a megabyte in a log, a result or an address. */
+export const BIOME_VERSION_MAX_LENGTH = 64;
 
 /** The files a repository's Biome configuration may be in, in the order they are looked for at the workspace root. */
 export const BIOME_CONFIG_FILES = ["biome.jsonc", "biome.json"] as const;
@@ -123,7 +123,25 @@ const namesNoVersion = (file: string): SetupError =>
 
 /** What a `$schema` that names a Biome below the floor says. */
 const tooOld = (file: string): SetupError =>
-	failed(`Cannot detect the Biome version: ${file} names a Biome older than ${MAJOR_FLOOR}, which is not supported.`);
+	failed(
+		`Cannot detect the Biome version: ${file} names a Biome older than ${BIOME_MAJOR_FLOOR}, which is not supported.`,
+	);
+
+/**
+ * What a `NotFound` means for a file: there is none, or there is a symbolic link to nothing. A link is still an entry,
+ * so it is the file used and cannot be read; only no entry at all moves on to the next file.
+ */
+const absentOrDangling = (
+	fs: FileSystem.FileSystem,
+	path: string,
+	file: string,
+): Effect.Effect<Option.Option<string>, SetupError> =>
+	fs.readLink(path).pipe(
+		Effect.matchEffect({
+			onFailure: () => Effect.succeed(Option.none()),
+			onSuccess: () => Effect.fail(unreadable(file)),
+		}),
+	);
 
 /**
  * At most {@link BIOME_CONFIG_MAX_BYTES} and one byte of a file, as text. `None` when there is no such file, so the
@@ -143,7 +161,7 @@ const readConfig = (
 		Effect.map((chunks) => Buffer.concat(chunks)),
 		Effect.matchEffect({
 			onFailure: (error) =>
-				error.reason._tag === "NotFound" ? Effect.succeed(Option.none()) : Effect.fail(unreadable(file)),
+				error.reason._tag === "NotFound" ? absentOrDangling(fs, path, file) : Effect.fail(unreadable(file)),
 			onSuccess: (bytes) =>
 				bytes.length > BIOME_CONFIG_MAX_BYTES
 					? Effect.fail(unreadable(file))
@@ -178,8 +196,10 @@ export const detectBiomeVersion = (
 			const parsed = yield* Jsonc.parse(text.value).pipe(Effect.mapError(() => unreadable(file)));
 			const schema = Predicate.isObject(parsed) ? parsed.$schema : undefined;
 			const candidate = typeof schema === "string" ? SCHEMA_VERSION.exec(schema)?.[1] : undefined;
-			if (candidate === undefined || !EXACT_VERSION.test(candidate)) return yield* namesNoVersion(file);
-			if (Number(candidate.split(".")[0]) < MAJOR_FLOOR) return yield* tooOld(file);
+			if (candidate === undefined || candidate.length > BIOME_VERSION_MAX_LENGTH || !EXACT_VERSION.test(candidate)) {
+				return yield* namesNoVersion(file);
+			}
+			if (Number(candidate.split(".")[0]) < BIOME_MAJOR_FLOOR) return yield* tooOld(file);
 			return candidate;
 		}
 		return yield* failed(NO_CONFIG);

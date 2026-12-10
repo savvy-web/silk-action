@@ -135,8 +135,8 @@ export class SetupInstall extends Schema.Class<SetupInstall>("SetupInstall")(
 	}),
 ) {}
 
-/** The oldest major version of Biome the action sets up. */
-const BIOME_MAJOR_FLOOR = 2;
+/** The oldest major version of Biome the action sets up. The plan decoder and the detection of a repository's own version both use it. */
+export const BIOME_MAJOR_FLOOR = 2;
 
 /** Biome at an exact version the plan names. */
 export class SetupBiomeVersion extends Schema.Class<SetupBiomeVersion>("SetupBiomeVersion")(
