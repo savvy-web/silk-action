@@ -1002,6 +1002,187 @@ jobs:
             bash lib/scripts/validate-result.sh <<<"$payload"
           done
 
+  # BATS and its helper libraries, on both hosts, with the real release tarballs. The plan runs directly through the
+  # bundle with `GITHUB_WORKSPACE` set to a copy of the fixture, as `tools-biome` does. The libraries go into the
+  # runner's real `~/.local/share` (`HOME` is the runner's own), which is what a plan on a runner does.
+  tools-bats:
+    name: tools-bats (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # bats-core 1.14.0 and the four libraries. The fixture loads each with `bats_load_library` (found through
+      # BATS_LIB_PATH) and uses one thing from it: an assert, a file check and a stub. The other operations check
+      # the version, that BATS_PATH is the `bats` the commands run, and that bats-mock has the `load.bash` its
+      # release does not ship.
+      - name: Run a plan that sets up BATS and its libraries
+        id: bats
+        env:
+          INPUT_PLAN: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-tools-bats",
+              "setup": {
+                "tools": {
+                  "bats": {
+                    "version": "1.14.0",
+                    "libraries": {
+                      "bats-support": "0.3.0",
+                      "bats-assert": "2.2.4",
+                      "bats-file": "0.4.0",
+                      "bats-mock": "1.2.5"
+                    }
+                  }
+                }
+              },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "version",
+                  "name": "bats prints its version",
+                  "command": "actual=\"$(bats --version)\"; echo \"expected: Bats 1.14.0\"; echo \"actual:   $actual\"; test \"$actual\" = \"Bats 1.14.0\""
+                },
+                {
+                  "kind": "run",
+                  "id": "fixture",
+                  "name": "bats runs the fixture, which loads all four libraries",
+                  "command": "bats libraries.bats"
+                },
+                {
+                  "kind": "run",
+                  "id": "path",
+                  "name": "BATS_PATH is the bats the commands run",
+                  "command": "echo \"expected: $BATS_PATH\"; echo \"actual:   $(command -v bats)\"; test \"$BATS_PATH\" = \"$(command -v bats)\""
+                },
+                {
+                  "kind": "run",
+                  "id": "loader",
+                  "name": "bats-mock has a load.bash under BATS_LIB_PATH",
+                  "command": "echo \"BATS_LIB_PATH: $BATS_LIB_PATH\"; ls -l \"$BATS_LIB_PATH/bats-mock\"; test -f \"$BATS_LIB_PATH/bats-mock/load.bash\""
+                }
+              ]
+            }
+        run: |
+          fixture="$RUNNER_TEMP/tools-bats"
+          rm -rf "$fixture"
+          cp -R .github/fixtures/tools-bats "$fixture"
+          GITHUB_WORKSPACE="$fixture" node .github/actions/local/dist/main.js
+
+      # The facts this job could not be sure of when it was written, printed raw whatever the first case did: what
+      # `bats --version` prints byte by byte, whether `bin/bats` runs from the tool cache, what the kit left of the
+      # libraries' modes, and the `readlink -f` that `bin/bats` uses to find its `libexec`. Every command is
+      # guarded: the shell is `bash -e -o pipefail`, and this step reports, it never decides.
+      - name: Show what BATS looks like on this runner
+        if: always()
+        run: |
+          binary="$( { find "$RUNNER_TOOL_CACHE/bats" -type f -path '*/bin/bats' 2>/dev/null || true; } | head -n 1)"
+          echo "binary: ${binary:-none}"
+          if [ -z "$binary" ]; then
+            echo "::warning::no bats in the tool cache, so there is nothing to show"
+            exit 0
+          fi
+          status=0
+          "$binary" --version >"$RUNNER_TEMP/bats-version.out" 2>"$RUNNER_TEMP/bats-version.err" || status=$?
+          echo "exit status: $status"
+          echo "stdout, byte by byte:"
+          od -c "$RUNNER_TEMP/bats-version.out" || true
+          echo "stderr, byte by byte:"
+          od -c "$RUNNER_TEMP/bats-version.err" || true
+          echo "the binary:"
+          ls -l "$binary" || true
+          echo "readlink -f on the binary:"
+          readlink -f "$binary" || echo "readlink -f failed with $?"
+          echo "the tool cache entries for bats and the libraries:"
+          { find "$RUNNER_TOOL_CACHE" -maxdepth 3 -path '*bats*' 2>/dev/null || true; } | sort
+          echo "the libraries' root, $HOME/.local/share:"
+          ls -l "$HOME/.local/share" || true
+          for library in bats-support bats-assert bats-file bats-mock; do
+            echo "$library:"
+            ls -l "$HOME/.local/share/$library/load.bash" || true
+          done
+          echo "bats-mock's binstub, which a stub runs:"
+          ls -l "$HOME/.local/share/bats-mock/binstub" || true
+          echo "bats-mock's load.bash, byte by byte:"
+          od -c "$HOME/.local/share/bats-mock/load.bash" || true
+          echo "bash on PATH:"
+          command -v bash || true
+
+      # Libraries need somewhere to go: with no HOME the action refuses before downloading anything, and says why.
+      # The step passes only when the log holds that message, so setup failing for any other reason fails it.
+      - name: Run a plan whose libraries have no HOME to go to
+        id: nohome
+        env:
+          INPUT_PLAN: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-tools-bats-no-home",
+              "setup": { "tools": { "bats": { "version": "1.14.0", "libraries": { "bats-mock": "1.2.5" } } } },
+              "operations": [
+                { "kind": "run", "id": "version", "name": "bats prints its version", "command": "bats --version" }
+              ]
+            }
+        run: |
+          fixture="$RUNNER_TEMP/tools-bats-no-home"
+          rm -rf "$fixture"
+          mkdir -p "$fixture"
+          set +e
+          HOME="" GITHUB_WORKSPACE="$fixture" node .github/actions/local/dist/main.js > "$RUNNER_TEMP/tools-bats-no-home.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/tools-bats-no-home.log"
+          test "$status" -ne 0 || { echo "::error::the action succeeded; setup should have failed for want of a HOME"; exit 1; }
+          grep -F "HOME is not an absolute path on this runner" "$RUNNER_TEMP/tools-bats-no-home.log" || { echo "::error::the log does not hold the no-HOME message"; exit 1; }
+
+      - name: Assert the results
+        env:
+          BATS_CONCLUSION: ${{ steps.bats.outputs.conclusion }}
+          BATS_RESULT: ${{ steps.bats.outputs.result }}
+          NOHOME_CONCLUSION: ${{ steps.nohome.outputs.conclusion }}
+          NOHOME: ${{ steps.nohome.outputs.result }}
+        run: |
+          failed=0
+          # assert <what> <expected> <actual>: prints both, and remembers a difference.
+          assert() {
+            if [ "$2" = "$3" ]; then
+              echo "ok   $1: $3"
+            else
+              echo "::error::$1: expected '$2', got '$3'"
+              failed=1
+            fi
+          }
+          phases() { jq -r '[.phases[] | .name + ":" + .conclusion] | join(",")' <<<"$1"; }
+          operations() { jq -r '[.operations[] | .id + ":" + .conclusion] | join(",")' <<<"$1"; }
+          tools() { jq -c '.setup.tools // "none"' <<<"$1"; }
+
+          assert "bats: conclusion" "success" "$BATS_CONCLUSION"
+          assert "bats: phases" "plan:success,setup:success,operations:success" "$(phases "$BATS_RESULT")"
+          assert "bats: operations" "version:success,fixture:success,path:success,loader:success" "$(operations "$BATS_RESULT")"
+          assert "bats: tools" '{"bats":{"version":"1.14.0","libraries":{"bats-support":"0.3.0","bats-assert":"2.2.4","bats-file":"0.4.0","bats-mock":"1.2.5"}}}' "$(tools "$BATS_RESULT")"
+
+          assert "no HOME: conclusion" "failure" "$NOHOME_CONCLUSION"
+          assert "no HOME: phases" "plan:success,setup:failure" "$(phases "$NOHOME")"
+          assert "no HOME: operations" "version:skipped" "$(operations "$NOHOME")"
+          assert "no HOME: tools" '"none"' "$(tools "$NOHOME")"
+
+          exit "$failed"
+
+      - name: Validate the result payloads against the committed schema
+        if: runner.os == 'Linux'
+        env:
+          BATS_RESULT: ${{ steps.bats.outputs.result }}
+          NOHOME: ${{ steps.nohome.outputs.result }}
+        run: |
+          for payload in "$BATS_RESULT" "$NOHOME"; do
+            bash lib/scripts/validate-result.sh <<<"$payload"
+          done
+
   # The dependency cache, on a real runner against the real Actions cache service: the one place the
   # restore, the save in `post` and the service's own rules (entries are immutable, restore keys are
   # prefixes) meet. The unit and bundle suites run the same code against doubles. Each job runs the bundle

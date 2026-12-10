@@ -164,6 +164,44 @@ describe("runOperations environment from setup", () => {
 		);
 	});
 
+	describe("an operation that names a BATS variable", () => {
+		const added = { BATS_PATH: "/setup/bats", BATS_LIB_PATH: "/setup/libs" };
+		/** The two variables, as the command saw them. */
+		const batsReading = (env?: Readonly<Record<string, string>>) =>
+			plan([
+				{
+					...op("a", 'printf "%s|%s|%s" "$BATS_PATH" "$BATS_LIB_PATH" "$bats_lib_path" > "$PWD/seen"'),
+					...(env === undefined ? {} : { env }),
+				},
+			]);
+		const seenWith = (env?: Readonly<Record<string, string>>) =>
+			Effect.scoped(
+				Effect.gen(function* () {
+					const fs = yield* FileSystem.FileSystem;
+					const { root } = yield* arrange(batsReading(env), "Linux", [], added);
+					return yield* fs.readFileString(`${root}/workspace/seen`);
+				}).pipe(Effect.provide(NodeServices.layer)),
+			);
+
+		it.live("a command that sets none sees both of setup's", () =>
+			Effect.gen(function* () {
+				assert.strictEqual(yield* seenWith(), "/setup/bats|/setup/libs|");
+			}),
+		);
+
+		it.live("BATS_LIB_PATH in its own env wins, and BATS_PATH is still setup's", () =>
+			Effect.gen(function* () {
+				assert.strictEqual(yield* seenWith({ BATS_LIB_PATH: "/own" }), "/setup/bats|/own|");
+			}),
+		);
+
+		it.live("bats_lib_path in its own env replaces setup's upper-case one, whatever the case", () =>
+			Effect.gen(function* () {
+				assert.strictEqual(yield* seenWith({ bats_lib_path: "/own" }), "/setup/bats||/own");
+			}),
+		);
+	});
+
 	it.live("with nothing added a command sees nothing", () =>
 		Effect.scoped(
 			Effect.gen(function* () {

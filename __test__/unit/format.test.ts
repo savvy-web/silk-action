@@ -105,6 +105,23 @@ describe("run headlines", () => {
 		);
 	});
 
+	it("names bats and the libraries installed with it, after Biome", () => {
+		assert.strictEqual(
+			formatSetUp({ runtimes: [], tools: { bats: { version: "1.14.0", libraries: {} } } }),
+			"Set up bats 1.14.0",
+		);
+		assert.strictEqual(
+			formatSetUp({
+				runtimes: [],
+				tools: {
+					biome: { version: "2.3.14", source: "plan" },
+					bats: { version: "1.14.0", libraries: { "bats-support": "0.3.0", "bats-mock": "1.2.5" } },
+				},
+			}),
+			"Set up biome 2.3.14, bats 1.14.0 (bats-support 0.3.0, bats-mock 1.2.5)",
+		);
+	});
+
 	it("lists the failed operations in the order given", () => {
 		assert.strictEqual(formatRunFailed(["b", "a"]), "Operations failed: b, a");
 	});

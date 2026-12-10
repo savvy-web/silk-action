@@ -316,6 +316,34 @@ describe("setup and cache", () => {
 			withSetup({ tools: { biome: { source: "plan" } } }),
 			[[key("setup"), key("tools"), key("biome"), key("source")]],
 		],
+		[
+			"bats that names no version",
+			withSetup({ tools: { bats: {} } }),
+			[[key("setup"), key("tools"), key("bats"), key("version")]],
+		],
+		[
+			"bats libraries that name none",
+			withSetup({ tools: { bats: { version: "1.14.0", libraries: {} } } }),
+			[[key("setup"), key("tools"), key("bats"), key("libraries")]],
+		],
+		// A library's name has a `-` in it and is the contract's own word, so it is a field and not quoted plan text.
+		[
+			"a library version that is not exact",
+			withSetup({ tools: { bats: { version: "1.14.0", libraries: { "bats-support": "latest" } } } }),
+			[[key("setup"), key("tools"), key("bats"), key("libraries"), key("bats-support")]],
+		],
+		[
+			"bats-assert without bats-support",
+			withSetup({ tools: { bats: { version: "1.14.0", libraries: { "bats-assert": "2.2.4" } } } }),
+			[[key("setup"), key("tools"), key("bats"), key("libraries")]],
+		],
+		[
+			"a library the plan does not offer",
+			withSetup({
+				tools: { bats: { version: "1.14.0", libraries: { "bats-support": "0.3.0", "bats-detik": "1.0.0" } } },
+			}),
+			[[key("setup"), key("tools"), key("bats"), key("libraries"), other("bats-detik")]],
+		],
 		["tools that name nothing", withSetup({ tools: {} }), [[key("setup"), key("tools")]]],
 		[
 			"a tool the plan does not offer",
@@ -668,6 +696,8 @@ describe("the keys the contract defines", () => {
 			"PlanSetup",
 			"SetupBiomeVersion",
 			"SetupBiomeConfig",
+			"SetupBats",
+			"SetupBatsLibraries",
 			"SetupTools",
 			"PlanCache",
 		]) {

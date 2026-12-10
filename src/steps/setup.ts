@@ -20,7 +20,7 @@
  * with the setup directories in front of its `PATH`. A plan with a `cache` has the
  * package manager's store restored first (`setup/dependency-cache.ts`) and the install
  * told where the store is ({@link runSetup}); `post` saves it afterwards. The tools
- * follow the install (`setup/biome.ts`), so a tool is never on the `PATH` of the install itself.
+ * follow the install, Biome first (`setup/biome.ts`) and then BATS (`setup/bats.ts`), so a tool is never on the `PATH` of the install itself.
  *
  * **The cache degrades to a warning and never fails the phase.** A backend that cannot
  * be reached, a lockfile that cannot be read, a `HOME` that is not set and state that
@@ -43,6 +43,8 @@ import type { ChildProcessSpawner } from "effect/process";
 import type { RunResult } from "../contract/result.js";
 import type { PlanCache, PlanSetup, SetupInstall } from "../contract/setup.js";
 import { formatCacheProblem, formatCacheRestored, formatCacheStateUnsaved, formatCacheUnlocated } from "../format.js";
+import type { InstalledBats } from "../setup/bats.js";
+import { installBats } from "../setup/bats.js";
 import type { InstalledBiome } from "../setup/biome.js";
 import { installBiome } from "../setup/biome.js";
 import type { CacheOutcome } from "../setup/dependency-cache.js";
@@ -64,12 +66,13 @@ type SetupReport = NonNullable<RunResult["setup"]>;
 export interface SetupOutcome {
 	/** What was set up, for the result. */
 	readonly report: SetupReport;
-	/** Directories to put in front of a command's `PATH`, first wins: the package manager's, then each runtime's in plan order, then each tool's. */
+	/** Directories to put in front of a command's `PATH`, first wins: the package manager's, then each runtime's in plan order, then each tool's (Biome's, then BATS's). */
 	readonly pathPrepends: ReadonlyArray<string>;
 	/**
 	 * Variables to add to a command's environment, under its own `env`: the store directory the install was told, in
 	 * every spelling the manager reads, so a `pnpm install` or `pnpm add` a command runs opens the store the install
-	 * wrote and the cache saves, not a second one. Empty for a plan whose install was told no store.
+	 * wrote and the cache saves, not a second one (none for a plan whose install was told no store); and BATS's
+	 * `BATS_PATH`, with `BATS_LIB_PATH` when it installed a library. Empty when neither applies.
 	 */
 	readonly environment: Readonly<Record<string, string>>;
 }
@@ -174,6 +177,7 @@ interface InstallState {
 /** The tools that finished. */
 interface InstalledTools {
 	readonly biome?: InstalledBiome;
+	readonly bats?: InstalledBats;
 }
 
 /** The report of what finished: the runtimes, the package manager when it did (with the integrity the plan gave), the install when it did and the tools that did. */
@@ -199,9 +203,16 @@ const reportOf = (
 		: {
 				install: { mode: install.install.mode, ignoreScripts: install.install.ignoreScripts, cache: install.cache },
 			}),
-	...(tools.biome === undefined
+	...(tools.biome === undefined && tools.bats === undefined
 		? {}
-		: { tools: { biome: { version: tools.biome.version, source: tools.biome.source } } }),
+		: {
+				tools: {
+					...(tools.biome === undefined ? {} : { biome: { version: tools.biome.version, source: tools.biome.source } }),
+					...(tools.bats === undefined
+						? {}
+						: { bats: { version: tools.bats.version, libraries: tools.bats.libraries } }),
+				},
+			}),
 });
 
 /** Writes the state `post` saves from. A failure is one warning: without the state nothing is saved. */
@@ -262,9 +273,12 @@ const restoreStore = (
  * directories this phase built in front of its `PATH`; the report then carries it, with how the
  * cache served it (`off` for a plan with no `cache`). A failed install leaves it out of the report.
  *
- * The tools follow, after the install (or after the package manager when the plan has no install), and
- * their directories go after the runtimes' on the `PATH` the operations get. A tool that fails ends the
- * phase with a report that holds everything that finished before it, the install included, and no `tools`.
+ * The tools follow, after the install (or after the package manager when the plan has no install): Biome,
+ * then BATS. Their directories go after the runtimes' on the `PATH` the operations get, in that order. BATS also
+ * answers the variables the commands receive (`BATS_PATH`, and `BATS_LIB_PATH` when it installed a library), which
+ * go into `environment` beside the store variables. A tool that fails ends the phase with a report that holds
+ * everything that finished before it, the install and Biome included, and no entry for the tool that failed
+ * (BATS is reported only when its libraries finished too).
  *
  * A plan with a `cache` has the store restored just before the install ({@link restoreStore}), and
  * the install is told the store directory. The state `post` saves from is written twice: after the
@@ -289,12 +303,16 @@ export const runSetup = (
 	Effect.gen(function* () {
 		const installed: Array<InstalledRuntime> = [];
 		// The report is read when the error is made, so it holds what finished by then.
-		const stopped = (cause: SetupError, packageManager?: PackageManagerState, install?: InstallState) =>
-			new SetupStepError({ cause, report: reportOf(installed, packageManager, install) });
+		const stopped = (
+			cause: SetupError,
+			packageManager?: PackageManagerState,
+			install?: InstallState,
+			tools?: InstalledTools,
+		) => new SetupStepError({ cause, report: reportOf(installed, packageManager, install, tools) });
 		for (const runtime of setup.runtimes ?? []) {
 			installed.push(
 				yield* installRuntime(runtime, context.host, context.environment, context.tempDirectory).pipe(
-					Effect.mapError(stopped),
+					Effect.mapError((cause) => stopped(cause)),
 				),
 			);
 		}
@@ -309,7 +327,7 @@ export const runSetup = (
 							context.host,
 							context.environment,
 							context.tempDirectory,
-						).pipe(Effect.mapError(stopped)),
+						).pipe(Effect.mapError((cause) => stopped(cause))),
 						integrity: wanted.integrity,
 					};
 		const packageManagerDirectory = manager === undefined ? undefined : Option.getOrUndefined(manager.installed.binDir);
@@ -321,46 +339,65 @@ export const runSetup = (
 			});
 		// The install's own `PATH` has no tool on it: the tools are set up after it.
 		const installPath = withTools([]);
-		let finishedInstall: InstallState | undefined;
-		let environment: Readonly<Record<string, string>> = {};
-		if (setup.install !== undefined) {
-			if (manager === undefined) {
-				// The decoder refuses an install without a package manager; this is the invariant for a caller that did not decode.
-				return yield* Effect.fail(
-					stopped(new SetupError({ component: "install", message: "an install needs a package manager" })),
-				);
-			}
-			const restored =
-				context.cache === undefined ? undefined : yield* restoreStore(context.cache, manager.installed, context);
-			yield* installDependencies({
-				manager: manager.installed,
-				runtimes: installed,
-				install: setup.install,
-				workspace: context.workspace,
-				tempDirectory: context.tempDirectory,
-				environment: context.environment,
-				platform: context.host.platform,
-				pathPrepends: installPath,
-				...(restored?.store === undefined ? {} : { store: restored.store }),
-			}).pipe(Effect.mapError((cause) => stopped(cause, manager)));
-			if (restored !== undefined && Option.isSome(restored.state)) {
-				yield* saveState(new DependencyCacheState({ ...restored.state.value, installed: true }));
-			}
-			finishedInstall = { install: setup.install, cache: restored?.outcome ?? "off" };
-			environment = restored?.store === undefined ? {} : storeEnvironment(manager.installed.name, restored.store);
-		}
-		const tools: { biome?: InstalledBiome } = {};
-		if (setup.tools?.biome !== undefined) {
-			tools.biome = yield* installBiome(setup.tools.biome, {
-				host: context.host,
-				environment: context.environment,
-				workspace: context.workspace,
-				tempDirectory: context.tempDirectory,
-			}).pipe(Effect.mapError((cause) => stopped(cause, manager, finishedInstall)));
-		}
+		const runInstall = (
+			wantedInstall: SetupInstall,
+		): Effect.Effect<
+			{ readonly finished: InstallState; readonly environment: Readonly<Record<string, string>> },
+			SetupStepError,
+			DependencyCache | ActionState | ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
+		> =>
+			Effect.gen(function* () {
+				if (manager === undefined) {
+					// The decoder refuses an install without a package manager; this is the invariant for a caller that did not decode.
+					return yield* Effect.fail(
+						stopped(new SetupError({ component: "install", message: "an install needs a package manager" })),
+					);
+				}
+				const restored =
+					context.cache === undefined ? undefined : yield* restoreStore(context.cache, manager.installed, context);
+				yield* installDependencies({
+					manager: manager.installed,
+					runtimes: installed,
+					install: wantedInstall,
+					workspace: context.workspace,
+					tempDirectory: context.tempDirectory,
+					environment: context.environment,
+					platform: context.host.platform,
+					pathPrepends: installPath,
+					...(restored?.store === undefined ? {} : { store: restored.store }),
+				}).pipe(Effect.mapError((cause) => stopped(cause, manager)));
+				if (restored !== undefined && Option.isSome(restored.state)) {
+					yield* saveState(new DependencyCacheState({ ...restored.state.value, installed: true }));
+				}
+				return {
+					finished: { install: wantedInstall, cache: restored?.outcome ?? "off" },
+					environment: restored?.store === undefined ? {} : storeEnvironment(manager.installed.name, restored.store),
+				};
+			});
+		const afterInstall = setup.install === undefined ? undefined : yield* runInstall(setup.install);
+		const finishedInstall = afterInstall?.finished;
+		const biome =
+			setup.tools?.biome === undefined
+				? undefined
+				: yield* installBiome(setup.tools.biome, {
+						host: context.host,
+						environment: context.environment,
+						workspace: context.workspace,
+						tempDirectory: context.tempDirectory,
+					}).pipe(Effect.mapError((cause) => stopped(cause, manager, finishedInstall)));
+		const withBiome: InstalledTools = biome === undefined ? {} : { biome };
+		const bats =
+			setup.tools?.bats === undefined
+				? undefined
+				: yield* installBats(setup.tools.bats, {
+						host: context.host,
+						environment: context.environment,
+						tempDirectory: context.tempDirectory,
+					}).pipe(Effect.mapError((cause) => stopped(cause, manager, finishedInstall, withBiome)));
+		const tools: InstalledTools = { ...withBiome, ...(bats === undefined ? {} : { bats }) };
 		return {
 			report: reportOf(installed, manager, finishedInstall, tools),
-			pathPrepends: withTools(tools.biome === undefined ? [] : [tools.biome.binDir]),
-			environment,
+			pathPrepends: withTools([biome?.binDir, bats?.binDir].filter((directory) => directory !== undefined)),
+			environment: { ...afterInstall?.environment, ...bats?.environment },
 		};
 	});

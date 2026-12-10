@@ -1,0 +1,239 @@
+/**
+ * Installing BATS: bats-core in the runner's tool cache, and the helper libraries a plan names under the runner's
+ * `~/.local/share`.
+ *
+ * @remarks
+ * In this order:
+ *
+ * 0. **Where the libraries go.** Only for a plan that names libraries: `<HOME>/.local/share`, with `HOME` from the
+ *    action's environment (`context.environment`, never `process.env`). An unset, empty or relative `HOME` fails
+ *    here, before anything is downloaded: a relative root would put four libraries in whatever directory the
+ *    action happened to run in, and every `bats_load_library` in the repository would then fail with nothing in the
+ *    log pointing at the cause. A plan that names no library never reads `HOME`.
+ * 1. **Provision bats-core.** `ToolInstaller.provisionArchive` finds the runner's tool cache entry first and
+ *    downloads only on a miss. The source tarball's wrapper directory is `bats-core-<version>` and its executable
+ *    is `bin/bats`, a bash script that finds its own `libexec` next to it, so the whole wrapper is the entry and
+ *    its `bin` is the directory that goes on `PATH`. No `sha256` is passed (tool downloads are not
+ *    checksum-verified, as for the runtimes), so the probe is the only check on what came down.
+ * 2. **Probe.** `<binDir>/bats --version` runs by absolute path in a neutral directory (`setup/probe.ts`) and must
+ *    print the one line `Bats <version>`, naming the version asked for. The probe keeps `PATH`, since `bin/bats`
+ *    starts with `#!/usr/bin/env bash`. A failing probe ends the install before any library is downloaded.
+ * 3. **Each library**, in the contract's order (`BATS_LIBRARIES`). It is provisioned through the same
+ *    `provisionArchive`, under its own name in the tool cache, with `load.bash` (`stub.bash` for `bats-mock`) as the
+ *    binary the kit requires inside the entry. Then `<root>/<name>` is removed if it is there and the entry is
+ *    copied to it: the copy is never merged over what a previous install or the runner left. `bats-mock`
+ *    (`jasonkarns/bats-mock`, a flat layout) may ship no `load.bash`, and `bats_load_library` wants one, so one is
+ *    written when the copy has none, and `binstub`, which is run and not sourced, is made executable. Every library
+ *    must then hold a `load.bash`.
+ *
+ * **What the commands receive.** `BATS_PATH`, the `bats` executable, always; `BATS_LIB_PATH`, the directory that
+ * holds the libraries, only when at least one was installed.
+ *
+ * **What a failure says.** Every message is fixed text plus the names and versions the plan gave, the host and the
+ * kit's reason literal. It never carries a URL, a path, a download body, an installer's `subject`, `stderr` or
+ * `cause`, a file system error or a child's output. The version a probe reported is named only when it has the shape
+ * of an exact version.
+ *
+ * Imports nothing from `bot/`, `steps/` or `program.ts`.
+ *
+ * @module setup/bats
+ */
+
+import { ToolInstaller } from "@effected/github-actions";
+import { Effect, FileSystem, Option, Path } from "effect";
+import type { ChildProcessSpawner } from "effect/process";
+import type { BatsLibraryName, SetupBats } from "../contract/setup.js";
+import { BATS_LIBRARIES, EXACT_VERSION } from "../contract/setup.js";
+import { SetupError } from "./error.js";
+import type { Host } from "./host.js";
+import type { ProbeLimits } from "./probe.js";
+import { DEFAULT_PROBE_LIMITS, checkVersion, linesOf, probeVersion } from "./probe.js";
+import { onHost, reasonOf } from "./reason.js";
+
+/** The name bats-core is cached under and its executable is run as. */
+const BINARY = "bats";
+
+/** What a failure to know where the libraries go says. */
+const NO_HOME = "Cannot install the BATS libraries: HOME is not an absolute path on this runner.";
+
+/**
+ * What `bats-mock` is given as `load.bash` when its release ships none: `bats_load_library` sources `load.bash`, and
+ * this finds `stub.bash` beside it.
+ *
+ * @remarks
+ * `${BASH_SOURCE[0]}` is bash for the installed file to evaluate when it is loaded, not a JavaScript placeholder, and
+ * it has to reach the disk as these characters. So this is a **plain string literal**: inside one `${` is inert text
+ * that no later stage can evaluate. A template literal that spells the same text some other way (``$${"{"}``) is
+ * correct in source and was once constant-folded by the minifier back into a live substitution, and the bundle
+ * then died at load with `ReferenceError: BASH_SOURCE is not defined` before the action did anything. A
+ * concatenation (`"$" + "{BASH_SOURCE[0]}"`) invites the same folding. Biome's `noTemplateCurlyInString` exists to
+ * catch a `${...}` that was meant to be a template and cannot tell this one apart, so it is suppressed here and not
+ * worked around: the workaround is what broke. The bundle test pins the text in `dist/main.js`.
+ */
+// biome-ignore lint/suspicious/noTemplateCurlyInString: shell interpolation for the installed file, not a JavaScript template (see the remarks)
+export const BATS_MOCK_LOADER = 'source "$(dirname "${BASH_SOURCE[0]}")/stub.bash"\n';
+
+/** BATS once it is installed: where it is, what the plan's commands receive and what was installed. */
+export interface InstalledBats {
+	readonly version: string;
+	/** The directory whose executables belong on `PATH`. */
+	readonly binDir: string;
+	/** The libraries that were installed and their versions: `{}` for none. */
+	readonly libraries: Readonly<Record<string, string>>;
+	/** The variables the plan's commands receive: `BATS_PATH`, and `BATS_LIB_PATH` when a library was installed. */
+	readonly environment: Readonly<Record<string, string>>;
+}
+
+/** A failed install, as the setup phase reports it. */
+const failed = (message: string): SetupError => new SetupError({ component: "tools", message });
+
+/**
+ * The version `bats --version` states, when it has the shape bats prints and the version is an exact one: one line,
+ * `Bats <version>`, with at most a trailing newline.
+ */
+const reportedVersion = (text: string): Option.Option<string> => {
+	const lines = linesOf(text);
+	const candidate = lines.length === 1 ? /^Bats (\S+)$/u.exec(lines[0] ?? "")?.[1] : undefined;
+	return candidate !== undefined && EXACT_VERSION.test(candidate) ? Option.some(candidate) : Option.none();
+};
+
+/** Where bats-core's source release is, for an exact version. The version has no character that needs encoding. */
+const batsCoreArchive = (version: string) =>
+	({
+		url: `https://github.com/bats-core/bats-core/archive/refs/tags/v${version}.tar.gz`,
+		format: "tar",
+		// The wrapper is stripped and its contents cached, so the entry holds `libexec` and `lib` beside `bin`.
+		subdirectory: `bats-core-${version}/bin`,
+		binary: BINARY,
+	}) as const;
+
+/**
+ * Where a library's source release is, for an exact version: the three the bats-core organisation maintains, and
+ * `bats-mock` from `jasonkarns`. The binary is the file the kit requires inside the entry: the one `bats_load_library`
+ * sources, or for `bats-mock` the one its own loader sources.
+ */
+const libraryArchive = (name: BatsLibraryName, version: string) =>
+	({
+		url: `https://github.com/${name === "bats-mock" ? "jasonkarns" : "bats-core"}/${name}/archive/refs/tags/v${version}.tar.gz`,
+		format: "tar",
+		subdirectory: `${name}-${version}`,
+		binary: name === "bats-mock" ? "stub.bash" : "load.bash",
+	}) as const;
+
+/** The libraries the plan names, with their versions, in the contract's order. */
+const namedLibraries = (tool: SetupBats): ReadonlyArray<readonly [BatsLibraryName, string]> =>
+	BATS_LIBRARIES.flatMap((name) => {
+		const version = tool.libraries?.[name];
+		return version === undefined ? [] : [[name, version] as const];
+	});
+
+/** The directory every library goes under, from the action's `HOME`; fails when it is not an absolute path. */
+const libraryRoot = (home: string | undefined): Effect.Effect<string, SetupError, Path.Path> =>
+	Effect.gen(function* () {
+		const path = yield* Path.Path;
+		if (home === undefined || home === "" || !path.isAbsolute(home)) return yield* failed(NO_HOME);
+		return path.join(home, ".local", "share");
+	});
+
+/**
+ * Provisions one library and puts it at `<root>/<name>`, replacing what is there.
+ *
+ * @remarks
+ * Every file system failure is fixed text naming the library and its version, in one of three words: it could not be
+ * copied, it could not be made loadable (`bats-mock`'s loader and `binstub`), or it holds no `load.bash`.
+ */
+const installLibrary = (
+	name: BatsLibraryName,
+	version: string,
+	root: string,
+	host: Host,
+): Effect.Effect<void, SetupError, ToolInstaller | FileSystem.FileSystem | Path.Path> =>
+	Effect.gen(function* () {
+		const installer = yield* ToolInstaller;
+		const fs = yield* FileSystem.FileSystem;
+		const path = yield* Path.Path;
+		const { directory } = yield* installer
+			.provisionArchive({ tool: name, version, ...libraryArchive(name, version) })
+			.pipe(
+				Effect.mapError((error) =>
+					failed(`Cannot install ${name} ${version} on ${onHost(host)}: the installer failed (${reasonOf(error)}).`),
+				),
+			);
+		const target = path.join(root, name);
+		yield* Effect.gen(function* () {
+			yield* fs.makeDirectory(root, { recursive: true });
+			// A link where the library goes is removed as a link; what it points at is not followed.
+			yield* fs.remove(target, { recursive: true, force: true });
+			yield* fs.copy(directory, target);
+		}).pipe(
+			Effect.mapError(() =>
+				failed(`Cannot install ${name} ${version}: it could not be copied into the BATS library directory.`),
+			),
+		);
+		const loader = path.join(target, "load.bash");
+		if (name === "bats-mock") {
+			yield* Effect.gen(function* () {
+				if (!(yield* fs.exists(loader))) yield* fs.writeFileString(loader, BATS_MOCK_LOADER);
+				yield* fs.chmod(path.join(target, "binstub"), 0o755);
+			}).pipe(Effect.mapError(() => failed(`Cannot install ${name} ${version}: it could not be made loadable.`)));
+		}
+		const loadable = yield* fs.exists(loader).pipe(Effect.orElseSucceed(() => false));
+		if (!loadable) return yield* failed(`Cannot install ${name} ${version}: it has no load.bash.`);
+		yield* Effect.logDebug(`Installed ${name} ${version}`);
+	});
+
+/**
+ * Installs BATS for this host: provisions bats-core in the tool cache, checks it reports the version asked for, and
+ * installs the libraries the plan names.
+ *
+ * @remarks
+ * `environment` is the action's whole environment (`ActionEnvironment`'s `all`), read once by the caller: the probe's
+ * own is that with the action's inputs, state and credentials removed, and `HOME` is read from it when the plan names
+ * a library. `tempDirectory` is the directory the probe runs in (the runner's temp directory, never the plan's
+ * repository). Fails with a `SetupError` for the `tools` component. See the module doc for what a message may carry.
+ */
+export const installBats = (
+	tool: SetupBats,
+	context: {
+		readonly host: Host;
+		readonly environment: Readonly<Record<string, string>>;
+		readonly tempDirectory: string;
+	},
+	limits: ProbeLimits = DEFAULT_PROBE_LIMITS,
+): Effect.Effect<
+	InstalledBats,
+	SetupError,
+	ToolInstaller | ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
+> =>
+	Effect.gen(function* () {
+		const { host, environment, tempDirectory } = context;
+		const { version } = tool;
+		const libraries = namedLibraries(tool);
+		// Before the first download: a runner with no usable HOME cannot end anywhere but here.
+		const root = libraries.length === 0 ? undefined : yield* libraryRoot(environment.HOME);
+		const installer = yield* ToolInstaller;
+		const { binDir } = yield* installer
+			.provisionArchive({ tool: BINARY, version, ...batsCoreArchive(version) })
+			.pipe(
+				Effect.mapError((error) =>
+					failed(`Cannot install bats ${version} on ${onHost(host)}: the installer failed (${reasonOf(error)}).`),
+				),
+			);
+		yield* probeVersion(`${binDir}/${BINARY}`, { host, environment, cwd: tempDirectory, limits }).pipe(
+			Effect.flatMap((outcome) =>
+				checkVersion(`The installed bats ${version} for ${onHost(host)}`, limits, reportedVersion, version, outcome),
+			),
+			Effect.mapError(failed),
+		);
+		if (root !== undefined) {
+			for (const [name, libraryVersion] of libraries) {
+				yield* installLibrary(name, libraryVersion, root, host);
+			}
+		}
+		return {
+			version,
+			binDir,
+			libraries: Object.fromEntries(libraries),
+			environment: { BATS_PATH: `${binDir}/${BINARY}`, ...(root === undefined ? {} : { BATS_LIB_PATH: root }) },
+		};
+	});

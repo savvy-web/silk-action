@@ -209,3 +209,36 @@ describe("mergeCommandEnvironment", () => {
 		assert.deepStrictEqual(mergeCommandEnvironment(store, { A: "1", a: "2" }), { ...store, A: "1", a: "2" });
 	});
 });
+
+describe("mergeCommandEnvironment: the BATS variables", () => {
+	const bats = { BATS_PATH: "/cache/bats/bin/bats", BATS_LIB_PATH: "/home/runner/.local/share" };
+
+	it("gives a command the variables setup added", () => {
+		assert.deepStrictEqual(mergeCommandEnvironment(bats, undefined), bats);
+		assert.deepStrictEqual(mergeCommandEnvironment(bats, { OTHER: "x" }), { ...bats, OTHER: "x" });
+	});
+
+	it("lets an operation that sets BATS_LIB_PATH have its own value, and keeps BATS_PATH", () => {
+		assert.deepStrictEqual(mergeCommandEnvironment(bats, { BATS_LIB_PATH: "/own" }), {
+			BATS_PATH: bats.BATS_PATH,
+			BATS_LIB_PATH: "/own",
+		});
+	});
+
+	it("lets an operation that spells it in another case replace setup's, ignoring case", () => {
+		assert.deepStrictEqual(mergeCommandEnvironment(bats, { bats_lib_path: "/own" }), {
+			BATS_PATH: bats.BATS_PATH,
+			bats_lib_path: "/own",
+		});
+		assert.deepStrictEqual(mergeCommandEnvironment(bats, { Bats_Path: "/own" }), {
+			BATS_LIB_PATH: bats.BATS_LIB_PATH,
+			Bats_Path: "/own",
+		});
+	});
+
+	it("reaches the command's environment, over a base that already holds the name", () => {
+		const { env } = build({ BATS_LIB_PATH: "/runner/own" }, mergeCommandEnvironment(bats, { BATS_PATH: "/own/bats" }));
+		assert.strictEqual(env.BATS_LIB_PATH, bats.BATS_LIB_PATH);
+		assert.strictEqual(env.BATS_PATH, "/own/bats");
+	});
+});

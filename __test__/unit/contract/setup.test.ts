@@ -1,6 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
 import { Effect, Schema } from "effect";
 import {
+	BATS_LIBRARIES,
 	EXACT_VERSION,
 	INTEGRITY,
 	MAX_READ_NAMESPACES,
@@ -9,6 +10,8 @@ import {
 	PlanCache,
 	PlanSetup,
 	RuntimeName,
+	SetupBats,
+	SetupBatsLibraries,
 	SetupBiome,
 	SetupBiomeConfig,
 	SetupBiomeVersion,
@@ -386,6 +389,141 @@ describe("SetupTools", () => {
 		Effect.gen(function* () {
 			const error = yield* Effect.flip(decodeStrict(SetupTools, {}));
 			assert.include(String(error), "tools names nothing to set up");
+		}),
+	);
+});
+
+describe("SetupBats", () => {
+	const LIBRARY_VERSIONS = {
+		"bats-support": "0.3.0",
+		"bats-assert": "2.2.4",
+		"bats-file": "0.4.0",
+		"bats-mock": "1.2.5",
+	} as const;
+
+	it("names the four libraries, in the order they are installed", () => {
+		assert.deepStrictEqual([...BATS_LIBRARIES], ["bats-support", "bats-assert", "bats-file", "bats-mock"]);
+	});
+
+	it.effect("decodes bats alone", () =>
+		Effect.gen(function* () {
+			const bats = (yield* decodeStrict(SetupBats, { version: "1.14.0" })) as SetupBats;
+			assert.strictEqual(bats.version, "1.14.0");
+			assert.isUndefined(bats.libraries);
+		}),
+	);
+
+	it.effect("decodes bats with all four libraries", () =>
+		Effect.gen(function* () {
+			const bats = (yield* decodeStrict(SetupBats, { version: "1.14.0", libraries: LIBRARY_VERSIONS })) as SetupBats;
+			assert.instanceOf(bats.libraries, SetupBatsLibraries);
+			assert.deepStrictEqual({ ...bats.libraries }, LIBRARY_VERSIONS);
+		}),
+	);
+
+	it.effect("decodes bats with only bats-mock, and with bats-support alone", () =>
+		Effect.gen(function* () {
+			yield* decodeStrict(SetupBats, { version: "1.14.0", libraries: { "bats-mock": "1.2.5" } });
+			yield* decodeStrict(SetupBats, { version: "1.14.0", libraries: { "bats-support": "0.3.0" } });
+			yield* decodeStrict(SetupBats, {
+				version: "1.14.0",
+				libraries: { "bats-support": "0.3.0", "bats-assert": "2.2.4" },
+			});
+			yield* decodeStrict(SetupBats, {
+				version: "1.14.0",
+				libraries: { "bats-support": "0.3.0", "bats-file": "0.4.0" },
+			});
+		}),
+	);
+
+	it.effect("decodes a pre-release version of bats and of a library", () =>
+		Effect.gen(function* () {
+			yield* decodeStrict(SetupBats, { version: "1.15.0-rc.1", libraries: { "bats-mock": "1.2.6-beta.1" } });
+		}),
+	);
+
+	for (const [label, input] of [
+		["an empty object", {}],
+		["a bare version string", "1.14.0"],
+		["a missing version", { libraries: { "bats-mock": "1.2.5" } }],
+		["a range", { version: "^1.14.0" }],
+		["a partial version", { version: "1.14" }],
+		["a tag", { version: "latest" }],
+		["an unknown key", { version: "1.14.0", extra: 1 }],
+		["empty libraries", { version: "1.14.0", libraries: {} }],
+		["libraries as a list", { version: "1.14.0", libraries: ["bats-support"] }],
+		["libraries of null", { version: "1.14.0", libraries: null }],
+		["bats-assert without bats-support", { version: "1.14.0", libraries: { "bats-assert": "2.2.4" } }],
+		["bats-file without bats-support", { version: "1.14.0", libraries: { "bats-file": "0.4.0" } }],
+		[
+			"bats-assert and bats-file without bats-support",
+			{ version: "1.14.0", libraries: { "bats-assert": "2.2.4", "bats-file": "0.4.0" } },
+		],
+		[
+			"bats-assert and bats-mock without bats-support",
+			{ version: "1.14.0", libraries: { "bats-assert": "2.2.4", "bats-mock": "1.2.5" } },
+		],
+		["a library that is not offered", { version: "1.14.0", libraries: { "bats-detik": "1.0.0" } }],
+		[
+			"a library that is not offered beside one that is",
+			{ version: "1.14.0", libraries: { "bats-support": "0.3.0", "bats-detik": "1.0.0" } },
+		],
+		["a library in another case", { version: "1.14.0", libraries: { "Bats-Support": "0.3.0" } }],
+		["a library version that is a range", { version: "1.14.0", libraries: { "bats-support": "^0.3.0" } }],
+		["a library version that is partial", { version: "1.14.0", libraries: { "bats-support": "0.3" } }],
+		["a library version that is a tag", { version: "1.14.0", libraries: { "bats-support": "latest" } }],
+		["a library version with a v", { version: "1.14.0", libraries: { "bats-support": "v0.3.0" } }],
+		["a library version that is a number", { version: "1.14.0", libraries: { "bats-support": 3 } }],
+		["a library version that is an object", { version: "1.14.0", libraries: { "bats-support": { version: "0.3.0" } } }],
+	] as const) {
+		it.effect(`refuses ${label}`, () => refuses(SetupBats, input));
+	}
+
+	it.effect("names the rule when libraries name none", () =>
+		Effect.gen(function* () {
+			const error = yield* Effect.flip(decodeStrict(SetupBats, { version: "1.14.0", libraries: {} }));
+			assert.include(String(error), "bats libraries names no library");
+		}),
+	);
+
+	for (const name of ["bats-assert", "bats-file"] as const) {
+		it.effect(`names the library that needs bats-support: ${name}`, () =>
+			Effect.gen(function* () {
+				const error = yield* Effect.flip(
+					decodeStrict(SetupBats, { version: "1.14.0", libraries: { [name]: LIBRARY_VERSIONS[name] } }),
+				);
+				assert.include(String(error), `${name} needs bats-support`);
+			}),
+		);
+	}
+});
+
+describe("SetupTools bats", () => {
+	it.effect("decodes bats alone and beside Biome", () =>
+		Effect.gen(function* () {
+			const alone = (yield* decodeStrict(SetupTools, { bats: { version: "1.14.0" } })) as SetupTools;
+			assert.instanceOf(alone.bats, SetupBats);
+			assert.isUndefined(alone.biome);
+			const both = (yield* decodeStrict(SetupTools, {
+				biome: { version: "2.3.14" },
+				bats: { version: "1.14.0", libraries: { "bats-support": "0.3.0" } },
+			})) as SetupTools;
+			assert.strictEqual(both.bats?.version, "1.14.0");
+			assert.strictEqual((both.biome as SetupBiomeVersion | undefined)?.version, "2.3.14");
+		}),
+	);
+
+	it.effect("refuses bats that is empty, a string, or beside a tool the plan does not offer", () =>
+		Effect.gen(function* () {
+			yield* refuses(SetupTools, { bats: {} });
+			yield* refuses(SetupTools, { bats: "1.14.0" });
+			yield* refuses(SetupTools, { bats: { version: "1.14.0" }, kcov: { version: "43.0.0" } });
+		}),
+	);
+
+	it.effect("a setup that holds only bats is accepted", () =>
+		Effect.gen(function* () {
+			yield* decodeStrict(PlanSetup, { tools: { bats: { version: "1.14.0" } } });
 		}),
 	);
 });

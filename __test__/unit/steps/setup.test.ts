@@ -11,6 +11,8 @@ import { Cause, Effect, Exit, FileSystem, Layer, Option, Schema } from "effect";
 import {
 	PlanCache,
 	PlanSetup,
+	SetupBats,
+	SetupBatsLibraries,
 	SetupBiomeConfig,
 	SetupBiomeVersion,
 	SetupInstall,
@@ -35,10 +37,13 @@ import {
 } from "../../utils/package-manager.js";
 import type { ProvisionCall, ProvisionFileCall } from "../../utils/runtimes.js";
 import {
+	batsVersionScript,
 	biomeVersionScript,
 	printing,
 	recordingInstaller,
+	stageBats,
 	stageBinary,
+	stageLibrary,
 	stageRuntime,
 	versionScript,
 } from "../../utils/runtimes.js";
@@ -86,6 +91,12 @@ const setUp = (
 		readonly toolScript?: string;
 		/** Makes the tool install fail with the kit's error. */
 		readonly toolFailing?: ToolInstallerError;
+		/** What the staged `bats` prints for `--version`. Left out, it prints the version the plan named. */
+		readonly batsScript?: string;
+		/** Makes the install of bats-core, or of the named library, fail with the kit's error. */
+		readonly batsFailing?: { readonly tool: string; readonly error: ToolInstallerError };
+		/** Sets `HOME` in the environment to a temp directory the libraries can be installed under. */
+		readonly withHome?: boolean;
 		/** What the kit says about the integrity check on the package manager it answers. */
 		readonly managerVerified?: boolean;
 		readonly environment?: Record<string, string>;
@@ -126,6 +137,16 @@ const setUp = (
 							"biome",
 							options.toolScript ?? biomeVersionScript("version" in wantedTool ? wantedTool.version : "2.3.14"),
 						);
+			const wantedBats = setup.tools?.bats;
+			const stagedBats =
+				wantedBats === undefined
+					? { directory: "/unused", binDir: "/unused/bin" }
+					: yield* stageBats(options.batsScript ?? batsVersionScript(wantedBats.version));
+			const stagedLibraries = new Map<string, { readonly directory: string; readonly binDir: string }>();
+			for (const [name, version] of Object.entries(wantedBats?.libraries ?? {})) {
+				stagedLibraries.set(name, yield* stageLibrary(name, version as string));
+			}
+			const home = yield* fs.makeTempDirectoryScoped({ prefix: "silk-setup-home-" });
 			const calls: Array<ProvisionCall> = [];
 			const fileCalls: Array<ProvisionFileCall> = [];
 			const managerCalls: Array<InstallCall> = [];
@@ -135,7 +156,14 @@ const setUp = (
 					(call) =>
 						call.tool === options.failing
 							? new ToolInstallerError({ reason: "downloadFailed", subject: "https://example.test/archive" })
-							: (staged.get(call.tool) as { readonly directory: string; readonly binDir: string }),
+							: call.tool === options.batsFailing?.tool
+								? options.batsFailing.error
+								: call.tool === "bats"
+									? stagedBats
+									: ((stagedLibraries.get(call.tool) ?? staged.get(call.tool)) as {
+											readonly directory: string;
+											readonly binDir: string;
+										}),
 					{ calls: fileCalls, answer: () => options.toolFailing ?? stagedTool },
 				),
 				recordingManagerInstaller(
@@ -176,7 +204,7 @@ const setUp = (
 					...context,
 					workspace,
 					tempDirectory,
-					environment: options.environment ?? {},
+					environment: { ...options.environment, ...(options.withHome === true ? { HOME: home } : {}) },
 					...(options.cache === undefined ? {} : { cache: options.cache }),
 				}).pipe(Effect.provide(Layer.mergeAll(installer, cacheLayer, stateLayer, captureLogger(lines)))),
 			);
@@ -186,6 +214,12 @@ const setUp = (
 				written[file] = yield* fs.readFileString(`${workspace}/${file}`);
 			}
 			const where = yield* fs.realPath(workspace);
+			// What the libraries left under the home, read while it still exists.
+			const libraryLoaders: Record<string, string> = {};
+			for (const name of stagedLibraries.keys()) {
+				const text = yield* Effect.option(fs.readFileString(`${home}/.local/share/${name}/load.bash`));
+				if (Option.isSome(text)) libraryLoaders[name] = text.value;
+			}
 			return {
 				exit,
 				calls,
@@ -194,6 +228,9 @@ const setUp = (
 				staged,
 				stagedManager,
 				stagedTool,
+				stagedBats,
+				libraryLoaders,
+				home,
 				written,
 				where,
 				requests,
@@ -909,6 +946,209 @@ describe("runSetup", () => {
 						"Cannot detect the Biome version: biome.jsonc names a Biome older than 2, which is not supported.",
 					);
 					assert.deepStrictEqual(fileCalls, []);
+				}),
+			);
+		});
+
+		describe("BATS", () => {
+			const batsAlone = new SetupBats({ version: "1.14.0" });
+			const batsWithLibraries = new SetupBats({
+				version: "1.14.0",
+				libraries: new SetupBatsLibraries({ "bats-support": "0.3.0", "bats-assert": "2.2.4" }),
+			});
+			const withBats = (bats: SetupBats, over: { readonly biome?: boolean } = {}) =>
+				new PlanSetup({
+					runtimes: [node],
+					packageManager: pnpm,
+					install: new SetupInstall({ mode: "frozen", ignoreScripts: true }),
+					tools: new SetupTools({
+						...(over.biome === true ? { biome: new SetupBiomeVersion({ version: "2.3.14" }) } : {}),
+						bats,
+					}),
+				});
+			const installScript = managerWithInstallScript("12.10.1", recordsEnvironment);
+			const toolNames = (calls: ReadonlyArray<ProvisionCall>) => calls.map((call) => call.tool);
+
+			it.live(
+				"bats alone: bats-core is provisioned, its directory is the PATH prepend, BATS_PATH is the only variable",
+				() =>
+					Effect.gen(function* () {
+						const { exit, calls, stagedBats } = yield* setUp(
+							new PlanSetup({ tools: new SetupTools({ bats: batsAlone }) }),
+						);
+						assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+						if (!Exit.isSuccess(exit)) return;
+						assert.deepStrictEqual(toolNames(calls), ["bats"]);
+						assert.deepStrictEqual(exit.value.pathPrepends, [stagedBats.binDir]);
+						assert.deepStrictEqual(exit.value.report, {
+							runtimes: [],
+							tools: { bats: { version: "1.14.0", libraries: {} } },
+						});
+						// No library, so no HOME was needed (the environment has none) and no BATS_LIB_PATH.
+						assert.deepStrictEqual(exit.value.environment, { BATS_PATH: `${stagedBats.binDir}/bats` });
+					}),
+			);
+
+			it.live("libraries are installed under the HOME the context carries, and BATS_LIB_PATH is that directory", () =>
+				Effect.gen(function* () {
+					const { exit, calls, stagedBats, home, libraryLoaders } = yield* setUp(
+						new PlanSetup({ tools: new SetupTools({ bats: batsWithLibraries }) }),
+						{ withHome: true },
+					);
+					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+					if (!Exit.isSuccess(exit)) return;
+					assert.deepStrictEqual(toolNames(calls), ["bats", "bats-support", "bats-assert"]);
+					assert.deepStrictEqual(exit.value.environment, {
+						BATS_PATH: `${stagedBats.binDir}/bats`,
+						BATS_LIB_PATH: `${home}/.local/share`,
+					});
+					assert.deepStrictEqual(exit.value.report.tools?.bats, {
+						version: "1.14.0",
+						libraries: { "bats-support": "0.3.0", "bats-assert": "2.2.4" },
+					});
+					assert.deepStrictEqual(libraryLoaders, {
+						"bats-support": "# bats-support 0.3.0 loader\n",
+						"bats-assert": "# bats-assert 2.2.4 loader\n",
+					});
+				}),
+			);
+
+			it.live("the variables sit beside the store variables of a cached install", () =>
+				Effect.gen(function* () {
+					const { exit, home, stagedBats } = yield* setUp(withBats(batsWithLibraries), {
+						managerScript: installScript,
+						cache: new PlanCache({ write: "deps", read: [] }),
+						restore: () => ({
+							outcome: "miss",
+							state: Option.none(),
+							matched: Option.none(),
+							problem: Option.none(),
+						}),
+						withHome: true,
+					});
+					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+					if (!Exit.isSuccess(exit)) return;
+					const store = `${home}/.local/share/pnpm/store`;
+					assert.deepStrictEqual(exit.value.environment, {
+						pnpm_config_store_dir: store,
+						PNPM_CONFIG_STORE_DIR: store,
+						BATS_PATH: `${stagedBats.binDir}/bats`,
+						BATS_LIB_PATH: `${home}/.local/share`,
+					});
+				}),
+			);
+
+			it.live("the order on PATH is the package manager, the runtimes, Biome, then BATS", () =>
+				Effect.gen(function* () {
+					const { exit, staged, stagedManager, stagedTool, stagedBats } = yield* setUp(
+						withBats(batsAlone, { biome: true }),
+						{ managerScript: installScript },
+					);
+					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+					if (!Exit.isSuccess(exit)) return;
+					assert.deepStrictEqual(exit.value.pathPrepends, [
+						stagedManager.binDir,
+						binDirOf(staged, "node"),
+						stagedTool.binDir,
+						stagedBats.binDir,
+					]);
+					assert.deepStrictEqual(exit.value.report.tools, {
+						biome: { version: "2.3.14", source: "plan" },
+						bats: { version: "1.14.0", libraries: {} },
+					});
+				}),
+			);
+
+			it.live("bats is set up after the install, which never sees it on its PATH", () =>
+				Effect.gen(function* () {
+					const { exit, written, stagedBats } = yield* setUp(withBats(batsAlone), {
+						managerScript: installScript,
+						environment: { PATH: "/usr/bin:/bin" },
+					});
+					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+					assert.isTrue((written.env ?? "").includes("PATH="), "the install recorded its environment");
+					assert.notInclude(written.env ?? "", stagedBats.binDir);
+				}),
+			);
+
+			it.live("bats failing after Biome finished leaves Biome in the report and no bats", () =>
+				Effect.gen(function* () {
+					const { exit } = yield* setUp(withBats(batsAlone, { biome: true }), {
+						managerScript: installScript,
+						batsFailing: { tool: "bats", error: toolFailure },
+					});
+					const error = stepErrorOf(exit);
+					assert.strictEqual(error.cause.component, "tools");
+					assert.strictEqual(
+						error.message,
+						"Cannot install bats 1.14.0 on linux x64: the installer failed (downloadFailed).",
+					);
+					assert.deepStrictEqual(error.report, {
+						runtimes: [{ name: "node", version: "22.11.0" }],
+						packageManager: { name: "pnpm", version: "12.10.1", verified: false },
+						install: { mode: "frozen", ignoreScripts: true, cache: "off" },
+						tools: { biome: { version: "2.3.14", source: "plan" } },
+					});
+				}),
+			);
+
+			it.live("a library failing leaves no bats in the report, though bats-core had finished", () =>
+				Effect.gen(function* () {
+					const { exit, calls } = yield* setUp(withBats(batsWithLibraries, { biome: true }), {
+						managerScript: installScript,
+						batsFailing: { tool: "bats-assert", error: toolFailure },
+						withHome: true,
+					});
+					const error = stepErrorOf(exit);
+					assert.strictEqual(
+						error.message,
+						"Cannot install bats-assert 2.2.4 on linux x64: the installer failed (downloadFailed).",
+					);
+					assert.deepStrictEqual(toolNames(calls), ["node", "bats", "bats-support", "bats-assert"]);
+					assert.deepStrictEqual(error.report.tools, { biome: { version: "2.3.14", source: "plan" } });
+				}),
+			);
+
+			it.live("bats failing with no Biome leaves no tools at all", () =>
+				Effect.gen(function* () {
+					const { exit } = yield* setUp(new PlanSetup({ tools: new SetupTools({ bats: batsAlone }) }), {
+						batsScript: batsVersionScript("1.13.0"),
+					});
+					const error = stepErrorOf(exit);
+					assert.include(error.message, "reported version 1.13.0");
+					assert.deepStrictEqual(error.report, { runtimes: [] });
+				}),
+			);
+
+			it.live("a failing Biome stops the phase before bats is asked for", () =>
+				Effect.gen(function* () {
+					const { exit, calls } = yield* setUp(withBats(batsAlone, { biome: true }), {
+						managerScript: installScript,
+						toolFailing: toolFailure,
+					});
+					assert.include(stepErrorOf(exit).message, "Cannot install biome");
+					assert.notInclude(toolNames(calls), "bats");
+				}),
+			);
+
+			it.live("libraries with no usable HOME fail the tools component before anything is downloaded", () =>
+				Effect.gen(function* () {
+					for (const environment of [{}, { HOME: "" }, { HOME: "relative/home" }]) {
+						const { exit, calls, fileCalls } = yield* setUp(withBats(batsWithLibraries, { biome: true }), {
+							managerScript: installScript,
+							environment,
+						});
+						const error = stepErrorOf(exit);
+						assert.strictEqual(error.cause.component, "tools");
+						assert.strictEqual(
+							error.message,
+							"Cannot install the BATS libraries: HOME is not an absolute path on this runner.",
+						);
+						// Biome is set up first and is reported; no archive is asked for after node.
+						assert.deepStrictEqual(toolNames(calls), ["node"]);
+						assert.strictEqual(fileCalls.length, 1);
+						assert.deepStrictEqual(error.report.tools, { biome: { version: "2.3.14", source: "plan" } });
+					}
 				}),
 			);
 		});

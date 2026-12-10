@@ -279,6 +279,54 @@
 											"description": "Absent when Biome was not named or it did not finish."
 										}
 									]
+								},
+								"bats": {
+									"type": "object",
+									"properties": {
+										"version": {
+											"type": "string",
+											"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+											"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
+										},
+										"libraries": {
+											"type": "object",
+											"properties": {
+												"bats-support": {
+													"type": "string",
+													"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+													"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
+												},
+												"bats-assert": {
+													"type": "string",
+													"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+													"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
+												},
+												"bats-file": {
+													"type": "string",
+													"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+													"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
+												},
+												"bats-mock": {
+													"type": "string",
+													"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+													"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
+												}
+											},
+											"additionalProperties": false,
+											"description": "The helper libraries that were installed, each at its exact version. Empty when none was named."
+										}
+									},
+									"required": [
+										"version",
+										"libraries"
+									],
+									"additionalProperties": false,
+									"description": "BATS, set up at this version, with the helper libraries installed beside it.",
+									"allOf": [
+										{
+											"description": "Absent when BATS was not named or it did not finish."
+										}
+									]
 								}
 							},
 							"additionalProperties": false,

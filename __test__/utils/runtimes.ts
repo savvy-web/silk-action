@@ -117,3 +117,42 @@ export const recordingFileInstaller = (
 	calls: Array<ProvisionFileCall>,
 	answer: FileProvisioning["answer"],
 ): Layer.Layer<ToolInstaller> => ToolInstaller.layerTest({ provisionFile: recorded(calls, answer) });
+
+/** What `bats --version` prints. */
+export const batsVersionScript = (version: string): string => printing(`Bats ${version}`);
+
+/**
+ * A staged bats-core: a temp directory (removed with the scope) holding `<directory>/bin/bats`, executable, with
+ * `script` as its content. The directory is the cached entry and `<directory>/bin` its `binDir`, as the kit's
+ * `provisionArchive` answers for `bats-core-<version>/bin`.
+ */
+export const stageBats = (script: string) =>
+	Effect.gen(function* () {
+		const fs = yield* FileSystem.FileSystem;
+		const directory = yield* fs.makeTempDirectoryScoped({ prefix: "silk-tool-bats-" });
+		const binDir = `${directory}/bin`;
+		yield* fs.makeDirectory(binDir);
+		yield* fs.writeFileString(`${binDir}/bats`, script, { mode: 0o755 });
+		yield* fs.chmod(`${binDir}/bats`, 0o755);
+		return { directory, binDir } satisfies ProvisionedFile;
+	});
+
+/**
+ * A staged BATS library: a temp directory (removed with the scope) holding what the library's release holds once its
+ * wrapper is stripped. The directory is the cached entry and its own `binDir`, as the kit's `provisionArchive`
+ * answers for `<name>-<version>`. `bats-mock` ships `stub.bash` and `binstub` and no `load.bash`.
+ */
+export const stageLibrary = (name: string, version: string) =>
+	Effect.gen(function* () {
+		const fs = yield* FileSystem.FileSystem;
+		const directory = yield* fs.makeTempDirectoryScoped({ prefix: `silk-lib-${name}-` });
+		if (name === "bats-mock") {
+			yield* fs.writeFileString(`${directory}/stub.bash`, `# ${name} ${version} stub\n`);
+			yield* fs.writeFileString(`${directory}/binstub`, "#!/usr/bin/env bash\n# binstub\n", { mode: 0o644 });
+		} else {
+			yield* fs.makeDirectory(`${directory}/src`);
+			yield* fs.writeFileString(`${directory}/load.bash`, `# ${name} ${version} loader\n`);
+			yield* fs.writeFileString(`${directory}/src/${name}.bash`, `# ${name} ${version} source\n`);
+		}
+		return { directory, binDir: directory } satisfies ProvisionedFile;
+	});

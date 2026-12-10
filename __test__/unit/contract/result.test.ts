@@ -174,6 +174,45 @@ describe("RunResult setup", () => {
 		}),
 	);
 
+	it.effect("carries bats with the libraries that were installed, an empty record for none", () =>
+		Effect.gen(function* () {
+			for (const libraries of [
+				{},
+				{ "bats-mock": "1.2.5" },
+				{ "bats-support": "0.3.0", "bats-assert": "2.2.4", "bats-file": "0.4.0", "bats-mock": "1.2.5" },
+			]) {
+				const withBats = { ...example, setup: { runtimes: [], tools: { bats: { version: "1.14.0", libraries } } } };
+				const decoded = yield* decodeStrict(withBats);
+				assert.strictEqual(decoded.setup?.tools?.bats?.version, "1.14.0");
+				const encoded = yield* Schema.encodeUnknownEffect(RunResult)(decoded);
+				assert.deepStrictEqual(JSON.parse(JSON.stringify(encoded)), withBats);
+			}
+			// Biome and bats are reported side by side.
+			const both = yield* decodeStrict({
+				...example,
+				setup: {
+					runtimes: [],
+					tools: { biome: { version: "2.3.14", source: "plan" }, bats: { version: "1.14.0", libraries: {} } },
+				},
+			});
+			assert.strictEqual(both.setup?.tools?.biome?.version, "2.3.14");
+			assert.deepStrictEqual({ ...both.setup?.tools?.bats?.libraries }, {});
+		}),
+	);
+
+	it.effect("refuses a bats report that says more, less or something else", () =>
+		Effect.gen(function* () {
+			yield* refuse({ runtimes: [], tools: { bats: { version: "1.14.0" } } });
+			yield* refuse({ runtimes: [], tools: { bats: { libraries: {} } } });
+			yield* refuse({ runtimes: [], tools: { bats: { version: "latest", libraries: {} } } });
+			yield* refuse({ runtimes: [], tools: { bats: { version: "1.14.0", libraries: {}, source: "plan" } } });
+			yield* refuse({ runtimes: [], tools: { bats: { version: "1.14.0", libraries: { "bats-detik": "1.0.0" } } } });
+			yield* refuse({ runtimes: [], tools: { bats: { version: "1.14.0", libraries: { "bats-support": "latest" } } } });
+			yield* refuse({ runtimes: [], tools: { bats: { version: "1.14.0", libraries: { "bats-support": 3 } } } });
+			yield* refuse({ runtimes: [], tools: { bats: { version: "1.14.0", libraries: [] } } });
+		}),
+	);
+
 	it.effect("has no tools when none finished, and refuses a tool report that says more or less", () =>
 		Effect.gen(function* () {
 			assert.isUndefined((yield* decodeStrict({ ...example, setup: setupExample })).setup?.tools);
@@ -293,6 +332,11 @@ describe("RunResult setup", () => {
 			"setup.packageManager.version",
 			"setup.runtimes[].name",
 			"setup.runtimes[].version",
+			"setup.tools.bats.libraries.bats-assert",
+			"setup.tools.bats.libraries.bats-file",
+			"setup.tools.bats.libraries.bats-mock",
+			"setup.tools.bats.libraries.bats-support",
+			"setup.tools.bats.version",
 			"setup.tools.biome.source",
 			"setup.tools.biome.version",
 		]);

@@ -155,6 +155,73 @@
 			"title": "Setup Biome from the repository's configuration",
 			"description": "Biome, installed at the version the repository declares. The action reads biome.jsonc, or biome.json when there is no biome.jsonc, at the workspace root and takes the version from the schemas/<version>/schema.json in its top-level $schema. The version must be exact and its major version 2 or later. Setup fails when there is no such file, it cannot be read, or it names no usable version. This is the one version the action detects."
 		},
+		"SetupBatsLibrariesEncoded": {
+			"type": "object",
+			"properties": {
+				"bats-support": {
+					"type": "string",
+					"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+					"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused.",
+					"allOf": [
+						{
+							"description": "bats-support, installed at this exact version. bats-assert and bats-file need it."
+						}
+					]
+				},
+				"bats-assert": {
+					"type": "string",
+					"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+					"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused.",
+					"allOf": [
+						{
+							"description": "bats-assert, installed at this exact version. Needs bats-support."
+						}
+					]
+				},
+				"bats-file": {
+					"type": "string",
+					"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+					"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused.",
+					"allOf": [
+						{
+							"description": "bats-file, installed at this exact version. Needs bats-support."
+						}
+					]
+				},
+				"bats-mock": {
+					"type": "string",
+					"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+					"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused.",
+					"allOf": [
+						{
+							"description": "bats-mock, installed at this exact version."
+						}
+					]
+				}
+			},
+			"additionalProperties": false,
+			"title": "Setup BATS libraries",
+			"description": "The BATS helper libraries to install, each at an exact version, under the home directory's .local/share. A library left out is not installed. The action refuses libraries that name none, and bats-assert or bats-file without bats-support, which this document cannot state."
+		},
+		"SetupBatsEncoded": {
+			"type": "object",
+			"properties": {
+				"version": {
+					"type": "string",
+					"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+					"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
+				},
+				"libraries": {
+					"$ref": "#/$defs/SetupBatsLibrariesEncoded"
+				}
+			},
+			"required": [
+				"version"
+			],
+			"additionalProperties": false,
+			"title": "Setup BATS",
+			"description": "BATS (bats-core) installed at an exact version, with the helper libraries the plan names. The action gives the commands BATS_PATH, and BATS_LIB_PATH when it installed a library."
+		},
 		"SetupToolsEncoded": {
 			"type": "object",
 			"properties": {
@@ -173,11 +240,14 @@
 							"description": "Biome to install. Left out means it is not set up."
 						}
 					]
+				},
+				"bats": {
+					"$ref": "#/$defs/SetupBatsEncoded"
 				}
 			},
 			"additionalProperties": false,
 			"title": "Setup tools",
-			"description": "The tools to install, each on the PATH of the operations. A tool left out is not set up. The action refuses tools that name none, which this document cannot state."
+			"description": "The tools to install, each on the PATH of the operations, in this order: Biome, then BATS. A tool left out is not set up. The action refuses tools that name none, which this document cannot state."
 		},
 		"PlanSetupEncoded": {
 			"type": "object",
@@ -207,7 +277,7 @@
 			},
 			"additionalProperties": false,
 			"title": "Plan setup",
-			"description": "What to set up before the operations run, always in this order: runtimes, package manager, install, tools. A part left out is not set up. Every version is exact. The action refuses a plan that breaks a rule between fields, which this document cannot state: setup names at least one part, tools names at least one tool, a Biome has major version 2 or later, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity."
+			"description": "What to set up before the operations run, always in this order: runtimes, package manager, install, tools. A part left out is not set up. Every version is exact. The action refuses a plan that breaks a rule between fields, which this document cannot state: setup names at least one part, tools names at least one tool, a Biome has major version 2 or later, bats libraries name at least one library and bats-assert and bats-file need bats-support, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity."
 		},
 		"PlanCacheEncoded": {
 			"type": "object",

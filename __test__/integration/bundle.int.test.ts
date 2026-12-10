@@ -890,6 +890,101 @@ describe("dist/ run as the runner runs it", () => {
 			assert.notInclude(run.main.stdout, "$ echo one");
 			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
 		}, 30_000);
+
+		// BATS from a seeded tool cache, through the built bundle and the real file system: bats-core and the libraries are
+		// entries the kit counts as hits, the libraries are copied under a HOME of this run's own, and the commands receive
+		// both variables. `bats-mock` ships no `load.bash`, so the install writes one: the file on disk must hold the text of
+		// the loader exactly, `${BASH_SOURCE[0]}` included, the one place the bundler could have rewritten it.
+		it("installs bats and its libraries from the tool cache, and writes bats-mock's loader as plain text", async () => {
+			const home = mkdtempSync(join(tmpdir(), "silk-bundle-home-"));
+			try {
+				const batsBin =
+					"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'Bats 1.14.0\\n'; else printf 'FAKE-BATS-RAN\\n'; fi\n";
+				const plan = withSetup(
+					{
+						tools: {
+							bats: {
+								version: "1.14.0",
+								libraries: { "bats-support": "0.3.0", "bats-mock": "1.2.5" },
+							},
+						},
+					},
+					[
+						{ id: "vars", command: 'printf "BATS_PATH=%s\\nBATS_LIB_PATH=%s\\n" "$BATS_PATH" "$BATS_LIB_PATH"' },
+						{ id: "run", command: "bats --version && bats" },
+						{ id: "loader", command: 'cat "$BATS_LIB_PATH/bats-mock/load.bash"' },
+					],
+				);
+				const run = await runBundleAsync({
+					distDir,
+					inputs: runnerInputs({ plan: JSON.stringify(plan) }),
+					runner: { HOME: home },
+					toolCache: [
+						{ tool: "bats", version: "1.14.0", files: { "bin/bats": batsBin } },
+						{ tool: "bats-support", version: "0.3.0", files: { "load.bash": "# support\n" } },
+						{
+							tool: "bats-mock",
+							version: "1.2.5",
+							files: { "stub.bash": "# stub\n", binstub: "#!/usr/bin/env bash\n# binstub\n" },
+						},
+					],
+				});
+				assert.strictEqual(run.main.status, 0, run.main.stdout + run.main.stderr);
+				const result = await resultOf(run, "bats from the cache");
+				assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:success", "operations:success"]);
+				assert.deepStrictEqual(result.setup, {
+					runtimes: [],
+					tools: { bats: { version: "1.14.0", libraries: { "bats-support": "0.3.0", "bats-mock": "1.2.5" } } },
+				});
+				assert.include(run.main.stdout, "Set up bats 1.14.0 (bats-support 0.3.0, bats-mock 1.2.5)");
+				const libraries = `${home}/.local/share`;
+				const lines = linesOf(run.main.stdout);
+				assert.match(
+					lines.find((line) => line.startsWith("BATS_PATH=")) ?? "",
+					/^BATS_PATH=.*[\\/]toolcache[\\/]bats[\\/]1\.14\.0[\\/]x64[\\/]bin[\\/]bats$/u,
+				);
+				assert.include(lines, `BATS_LIB_PATH=${libraries}`);
+				assert.include(lines, "Bats 1.14.0");
+				assert.include(lines, "FAKE-BATS-RAN");
+				// The file the install wrote, byte for byte, and what a command read from it.
+				// biome-ignore lint/suspicious/noTemplateCurlyInString: shell interpolation for the installed file, not a JavaScript template
+				const loader = 'source "$(dirname "${BASH_SOURCE[0]}")/stub.bash"\n';
+				assert.strictEqual(readFileSync(`${libraries}/bats-mock/load.bash`, "utf8"), loader);
+				assert.include(lines, loader.trimEnd());
+				assert.strictEqual(readFileSync(`${libraries}/bats-support/load.bash`, "utf8"), "# support\n");
+				assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+			} finally {
+				rmSync(home, { recursive: true, force: true });
+			}
+		}, 30_000);
+
+		// Without a usable HOME the libraries have nowhere to go: the built bundle refuses before any request, and a plan
+		// that names no library needs no HOME at all.
+		it("bats libraries with no HOME fail setup with the fixed message, before anything is requested", async () => {
+			const run = await runBundleAsync({
+				distDir,
+				inputs: runnerInputs({
+					plan: JSON.stringify(
+						withSetup({ tools: { bats: { version: "1.14.0", libraries: { "bats-mock": "1.2.5" } } } }, [
+							{ id: "one", command: "echo one" },
+						]),
+					),
+				}),
+				runner: { HOME: "" },
+			});
+			assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
+			const result = await resultOf(run, "bats libraries, no HOME");
+			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:failure"]);
+			const errors = linesOf(run.main.stdout).filter((line) => line.startsWith("::error::"));
+			assert.strictEqual(errors.length, 1);
+			assert.include(
+				errors[0] ?? "",
+				"Cannot install the BATS libraries: HOME is not an absolute path on this runner.",
+			);
+			assert.notInclude(run.main.stdout, "github.com/bats-core");
+			assert.notInclude(run.main.stdout, "$ echo one");
+			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+		}, 30_000);
 	});
 
 	// `RUNNER_ARCH` is only the setup phase's business. The kit's tool installers read it too, optionally,
@@ -1612,6 +1707,49 @@ describe("the fake bot verifies for real", () => {
 		} finally {
 			await bot.close();
 		}
+	});
+});
+
+describe("dist/ carries bats-mock's loader as inert text", () => {
+	// The loader holds a literal `${BASH_SOURCE[0]}`: bash for the installed file to evaluate. A minifier once turned
+	// such text, spelled as a template literal, into a live JavaScript substitution, and the bundle then died at
+	// load with `ReferenceError: BASH_SOURCE is not defined`. The source holds it as a plain string literal, and the
+	// minifier may spell that as it likes, so long as the substitution stays inert: in a quoted string it is plain
+	// text, and in a template literal it must be escaped (`\${`). The one wrong spelling is an unescaped `${` in a
+	// template literal. What the install writes is pinned byte for byte by the run above; this reads the built text.
+	const loader = /(.)source "\$\(dirname "(\\?)\$\{BASH_SOURCE\[0\]\}"\)\/stub\.bash"/u;
+
+	/** Whether the loader in `source` is inert, or `undefined` when it is not there at all. */
+	const inertIn = (source: string): boolean | undefined => {
+		const found = loader.exec(source);
+		if (found === null) return undefined;
+		const [, opener, slash] = found;
+		return slash === "\\" ? opener === "`" : opener === "'" || opener === '"';
+	};
+
+	it("the rule tells the spellings apart: quoted and escaped are inert, an unescaped template is live", () => {
+		const text = (opener: string, slash: string) =>
+			`x=${opener}source "$(dirname "${slash}\${BASH_SOURCE[0]}")/stub.bash"${opener}`;
+		assert.strictEqual(inertIn(text("'", "")), true);
+		assert.strictEqual(inertIn(text('"', "")), true);
+		assert.strictEqual(inertIn(text("`", "\\")), true);
+		assert.strictEqual(inertIn(text("`", "")), false);
+		assert.isUndefined(inertIn("nothing"));
+	});
+
+	it("main.js holds the loader with the substitution inert", () => {
+		const [main] = bundles;
+		const source = main?.source ?? "";
+		// The control: the bats code is in this bundle, so the text is where it is meant to be.
+		assert.include(source, "bats-core/bats-core/archive/refs/tags", "the BATS installer is not in main.js");
+		assert.isDefined(inertIn(source), "the loader text is not in main.js");
+		assert.isTrue(inertIn(source), "the loader's BASH_SOURCE substitution is live in main.js");
+	});
+
+	it("post.js holds neither the loader nor the installer: setup is main's alone", () => {
+		const [, post] = bundles;
+		assert.notInclude(post?.source, "stub.bash");
+		assert.notInclude(post?.source, "bats-core/bats-core");
 	});
 });
 

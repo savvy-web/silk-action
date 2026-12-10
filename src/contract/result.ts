@@ -106,6 +106,20 @@ const SetupResult = Schema.Struct({
 					}),
 				}).annotate({ description: "Biome, set up at this version." }),
 			).annotateKey({ description: "Absent when Biome was not named or it did not finish." }),
+			bats: Schema.optionalKey(
+				Schema.Struct({
+					version: ExactVersion,
+					libraries: Schema.Struct({
+						"bats-support": Schema.optionalKey(ExactVersion),
+						"bats-assert": Schema.optionalKey(ExactVersion),
+						"bats-file": Schema.optionalKey(ExactVersion),
+						"bats-mock": Schema.optionalKey(ExactVersion),
+					}).annotate({
+						description:
+							"The helper libraries that were installed, each at its exact version. Empty when none was named.",
+					}),
+				}).annotate({ description: "BATS, set up at this version, with the helper libraries installed beside it." }),
+			).annotateKey({ description: "Absent when BATS was not named or it did not finish." }),
 		}).annotate({ description: "The tools that were set up." }),
 	).annotateKey({ description: "Absent when the plan named no tool or none finished." }),
 }).annotate({

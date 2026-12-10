@@ -181,22 +181,87 @@ export const SetupBiome = Schema.Union([SetupBiomeVersion, SetupBiomeConfig]).an
 /** The Biome to set up: at an exact version the plan names, or at the version the repository's configuration declares. */
 export type SetupBiome = typeof SetupBiome.Type;
 
+/** The BATS helper libraries a plan may name, in the order they are installed. */
+export const BATS_LIBRARIES = ["bats-support", "bats-assert", "bats-file", "bats-mock"] as const;
+
+/** The BATS helper libraries a plan may name. */
+export type BatsLibraryName = (typeof BATS_LIBRARIES)[number];
+
+/** The BATS helper libraries to install, each at an exact version. */
+export class SetupBatsLibraries extends Schema.Class<SetupBatsLibraries>("SetupBatsLibraries")(
+	Schema.Struct({
+		"bats-support": Schema.optionalKey(ExactVersion).annotateKey({
+			description: "bats-support, installed at this exact version. bats-assert and bats-file need it.",
+		}),
+		"bats-assert": Schema.optionalKey(ExactVersion).annotateKey({
+			description: "bats-assert, installed at this exact version. Needs bats-support.",
+		}),
+		"bats-file": Schema.optionalKey(ExactVersion).annotateKey({
+			description: "bats-file, installed at this exact version. Needs bats-support.",
+		}),
+		"bats-mock": Schema.optionalKey(ExactVersion).annotateKey({
+			description: "bats-mock, installed at this exact version.",
+		}),
+	})
+		.annotate({
+			title: "Setup BATS libraries",
+			description:
+				"The BATS helper libraries to install, each at an exact version, under the home directory's .local/share. A library left out is not installed. The action refuses libraries that name none, and bats-assert or bats-file without bats-support, which this document cannot state.",
+		})
+		.check(
+			Schema.makeFilter(
+				(libraries) => {
+					if (BATS_LIBRARIES.every((name) => libraries[name] === undefined)) {
+						return "bats libraries names no library";
+					}
+					for (const name of ["bats-assert", "bats-file"] as const) {
+						if (libraries[name] !== undefined && libraries["bats-support"] === undefined) {
+							return `${name} needs bats-support`;
+						}
+					}
+					return undefined;
+				},
+				{ description: "Libraries name at least one library. bats-assert and bats-file need bats-support." },
+			),
+		),
+) {}
+
+/** BATS at an exact version, and the helper libraries a plan wants beside it. */
+export class SetupBats extends Schema.Class<SetupBats>("SetupBats")(
+	Schema.Struct({
+		version: ExactVersion,
+		libraries: Schema.optionalKey(SetupBatsLibraries).annotateKey({
+			description:
+				"The helper libraries to install. Left out means none is installed, and the action needs no home directory.",
+		}),
+	}).annotate({
+		title: "Setup BATS",
+		description:
+			"BATS (bats-core) installed at an exact version, with the helper libraries the plan names. The action gives the commands BATS_PATH, and BATS_LIB_PATH when it installed a library.",
+	}),
+) {}
+
 /** The tools a plan may set up beside the runtimes, the package manager and the install. */
 export class SetupTools extends Schema.Class<SetupTools>("SetupTools")(
 	Schema.Struct({
 		biome: Schema.optionalKey(SetupBiome).annotateKey({
 			description: "Biome to install. Left out means it is not set up.",
 		}),
+		bats: Schema.optionalKey(SetupBats).annotateKey({
+			description: "BATS to install, with its helper libraries. Left out means it is not set up.",
+		}),
 	})
 		.annotate({
 			title: "Setup tools",
 			description:
-				"The tools to install, each on the PATH of the operations. A tool left out is not set up. The action refuses tools that name none, which this document cannot state.",
+				"The tools to install, each on the PATH of the operations, in this order: Biome, then BATS. A tool left out is not set up. The action refuses tools that name none, which this document cannot state.",
 		})
 		.check(
-			Schema.makeFilter((tools) => (tools.biome === undefined ? "tools names nothing to set up" : undefined), {
-				description: "Tools names at least one tool.",
-			}),
+			Schema.makeFilter(
+				(tools) =>
+					tools.biome === undefined && tools.bats === undefined ? "tools names nothing to set up" : undefined,
+				{ description: "Tools names at least one tool." },
+			),
 		),
 ) {}
 
@@ -278,7 +343,7 @@ export class PlanSetup extends Schema.Class<PlanSetup>("PlanSetup")(
 		.annotate({
 			title: "Plan setup",
 			description:
-				"What to set up before the operations run, always in this order: runtimes, package manager, install, tools. A part left out is not set up. Every version is exact. The action refuses a plan that breaks a rule between fields, which this document cannot state: setup names at least one part, tools names at least one tool, a Biome has major version 2 or later, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity.",
+				"What to set up before the operations run, always in this order: runtimes, package manager, install, tools. A part left out is not set up. Every version is exact. The action refuses a plan that breaks a rule between fields, which this document cannot state: setup names at least one part, tools names at least one tool, a Biome has major version 2 or later, bats libraries name at least one library and bats-assert and bats-file need bats-support, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity.",
 		})
 		.check(
 			Schema.makeFilter(
