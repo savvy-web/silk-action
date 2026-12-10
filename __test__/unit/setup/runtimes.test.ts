@@ -242,7 +242,7 @@ describe("installRuntime: the cache", () => {
 		}),
 	);
 
-	it.live("an install that leaves no declared binary leaves an empty file, which cannot be run, and says so", () =>
+	it.live("an install that leaves no declared binary leaves an empty file, which is no runtime, and setup fails", () =>
 		Effect.scoped(
 			Effect.gen(function* () {
 				// The double's changed behaviour: an install nothing declared records an empty file at each checked path.
@@ -252,7 +252,13 @@ describe("installRuntime: the cache", () => {
 				const exit = yield* Effect.exit(
 					installRuntime(runtimeOf("node"), LINUX, {}, CWD).pipe(Effect.provide(cache.layer)),
 				);
-				assert.include(setupErrorOf(exit).message, "could not be run");
+				// An empty file with the executable bit is not a program, and what happens to it depends on the host.
+				// macOS refuses the spawn. On Linux the C library hands the file to `sh`, which exits 0 having printed
+				// nothing. Either way the probe fails setup, with one of its two fixed sentences.
+				assert.match(
+					setupErrorOf(exit).message,
+					/^The installed node .+ (could not be run to check its version|reported a version that could not be read)\.$/,
+				);
 			}),
 		).pipe(Effect.provide(NodeServices.layer)),
 	);
