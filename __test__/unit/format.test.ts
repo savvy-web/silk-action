@@ -105,6 +105,23 @@ describe("run headlines", () => {
 		);
 	});
 
+	it("says when the Biome version was detected from the repository, and says nothing more for one the plan named", () => {
+		assert.strictEqual(
+			formatSetUp({ runtimes: [], tools: { biome: { version: "2.6.9", source: "config" } } }),
+			"Set up biome 2.6.9 (from the repository)",
+		);
+		assert.strictEqual(
+			formatSetUp({
+				runtimes: [],
+				tools: {
+					biome: { version: "2.6.9", source: "config" },
+					bats: { version: "1.14.0", libraries: {} },
+				},
+			}),
+			"Set up biome 2.6.9 (from the repository), bats 1.14.0",
+		);
+	});
+
 	it("names bats and the libraries installed with it, after Biome", () => {
 		assert.strictEqual(
 			formatSetUp({ runtimes: [], tools: { bats: { version: "1.14.0", libraries: {} } } }),

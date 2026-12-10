@@ -6,12 +6,15 @@
  * Three steps, in order (the first only for a plan that asks for it):
  *
  * 0. **Detect.** A plan that says `{ "source": "config" }` names no version:
- *    {@link detectBiomeVersion} reads the workspace's own `biome.jsonc` (or,
- *    when there is none, `biome.json`) and takes the version from the
- *    top-level `$schema`. That file belongs to the repository under test, so
- *    only a version of the exact shape ever leaves it: every failure is fixed
- *    text naming one of the two constant file names, never a path, a value or
- *    a parser message from the file.
+ *    {@link chooseBiome} has {@link detectBiomeVersion} read the workspace's own
+ *    `biome.jsonc` (or, when there is none, `biome.json`) and take the version
+ *    from the top-level `$schema`. The setup phase does this first, before it
+ *    downloads anything, and installs the choice later ({@link installBiomeAt});
+ *    {@link installBiome} is the two together. That file belongs to the
+ *    repository under test, so only a version of the exact shape ever leaves
+ *    it: every failure is fixed text naming one of the two constant file names,
+ *    never a path, a value or a parser message from the file. The read has a
+ *    deadline, and one that does not finish in time is "could not be read".
  * 1. **Provision.** `ToolInstaller.provisionFile` finds the runner's tool cache
  *    entry first and downloads only on a miss. Biome ships as one bare
  *    executable per host, so there is no archive: the release asset is cached
@@ -39,7 +42,7 @@
 
 import { ToolInstaller } from "@effected/github-actions";
 import { Jsonc } from "@effected/jsonc";
-import { Effect, FileSystem, Option, Path, Predicate, Stream } from "effect";
+import { Duration, Effect, FileSystem, Option, Path, Predicate, Stream } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 import type { SetupBiome } from "../contract/setup.js";
 import { BIOME_MAJOR_FLOOR, EXACT_VERSION } from "../contract/setup.js";
@@ -104,6 +107,13 @@ export const BIOME_CONFIG_FILES = ["biome.jsonc", "biome.json"] as const;
 /** The largest configuration file that is read: one MiB. A larger one is refused without being parsed. */
 export const BIOME_CONFIG_MAX_BYTES = 1_048_576;
 
+/**
+ * How long reading one configuration file may take, in seconds. A file the checked-out repository can make block (a
+ * symbolic link to a device, say) must not hold the setup phase with no limit; one that is not read in time is
+ * unreadable, like any other.
+ */
+export const BIOME_CONFIG_DEADLINE_SECONDS = 10;
+
 /** What the version in a `$schema` looks like: Biome publishes its schema at `schemas/<version>/schema.json`. */
 const SCHEMA_VERSION = /schemas\/([^/]+)\/schema\.json/u;
 
@@ -148,7 +158,8 @@ const absentOrDangling = (
  *
  * @remarks
  * The read is capped, not the file measured first: a file that grows or is not a regular file cannot make the
- * action read more than the bound and a byte.
+ * action read more than the bound and a byte, and it has a deadline ({@link BIOME_CONFIG_DEADLINE_SECONDS}): a read
+ * that does not finish in it is `unreadable`.
  */
 const readConfig = (
 	fs: FileSystem.FileSystem,
@@ -158,14 +169,15 @@ const readConfig = (
 	fs.stream(path, { bytesToRead: BIOME_CONFIG_MAX_BYTES + 1 }).pipe(
 		Stream.runCollect,
 		Effect.map((chunks) => Buffer.concat(chunks)),
+		Effect.timeoutOption(Duration.seconds(BIOME_CONFIG_DEADLINE_SECONDS)),
 		Effect.matchEffect({
 			onFailure: (error) =>
 				error.reason._tag === "NotFound" ? absentOrDangling(fs, path, file) : Effect.fail(unreadable(file)),
-			onSuccess: (bytes) =>
-				bytes.length > BIOME_CONFIG_MAX_BYTES
+			onSuccess: (read) =>
+				Option.isNone(read) || read.value.length > BIOME_CONFIG_MAX_BYTES
 					? Effect.fail(unreadable(file))
 					: Effect.try({
-							try: () => Option.some(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
+							try: () => Option.some(new TextDecoder("utf-8", { fatal: true }).decode(read.value)),
 							catch: () => unreadable(file),
 						}),
 		}),
@@ -204,41 +216,56 @@ export const detectBiomeVersion = (
 		return yield* failed(NO_CONFIG);
 	});
 
+/** The Biome a plan asked for, with its version settled: named by the plan, or detected from the repository's configuration. */
+export interface BiomeChoice {
+	readonly version: string;
+	/** Where the version came from: the plan named it, or the repository's own configuration did. */
+	readonly source: "plan" | "config";
+}
+
 /**
- * Installs Biome for this host: provisions the release binary in the tool
- * cache and checks it reports the version asked for.
+ * Settles which Biome a plan asks for: the version it names, or, for `{ source: "config" }`, the one the repository's
+ * own configuration declares ({@link detectBiomeVersion}).
  *
  * @remarks
- * A plan that names the version (`{ version }`) reads nothing from the workspace. One that says `{ source: "config" }`
- * has it detected from the repository's own configuration ({@link detectBiomeVersion}) first, and what comes back
- * says `source: "config"`.
+ * A plan that names the version reads nothing from the workspace. The setup phase calls this first, before it
+ * downloads anything, so a plan that cannot be satisfied fails before the work and the version is the one the
+ * checked-out commit declares, before a lifecycle script of the install could rewrite the file; it then installs the
+ * choice ({@link installBiomeAt}) in its place in the order.
+ */
+export const chooseBiome = (
+	tool: SetupBiome,
+	workspace: string,
+): Effect.Effect<BiomeChoice, SetupError, FileSystem.FileSystem | Path.Path> =>
+	"version" in tool
+		? Effect.succeed({ version: tool.version, source: "plan" })
+		: Effect.map(detectBiomeVersion(workspace), (version) => ({ version, source: "config" }));
+
+/** Where and for whom Biome is installed. */
+export interface BiomeContext {
+	readonly host: Host;
+	readonly environment: Readonly<Record<string, string>>;
+	readonly tempDirectory: string;
+}
+
+/**
+ * Installs a Biome whose version is settled: provisions the release binary in the tool cache and checks it reports
+ * that version.
  *
- * `workspace` is the repository's root. `environment` is the action's whole environment (`ActionEnvironment`'s `all`),
- * read once by the caller: the probe's
+ * @remarks
+ * `environment` is the action's whole environment (`ActionEnvironment`'s `all`), read once by the caller: the probe's
  * own environment is that, with the action's inputs, state and credentials removed, and `tempDirectory` is the
  * directory it runs in (the runner's temp directory, never the plan's repository). Fails with a `SetupError` for the
  * `tools` component. See the module doc for what a message may carry.
  */
-export const installBiome = (
-	tool: SetupBiome,
-	context: {
-		readonly host: Host;
-		readonly environment: Readonly<Record<string, string>>;
-		readonly workspace: string;
-		readonly tempDirectory: string;
-	},
+export const installBiomeAt = (
+	choice: BiomeChoice,
+	context: BiomeContext,
 	limits: ProbeLimits = DEFAULT_PROBE_LIMITS,
-): Effect.Effect<
-	InstalledBiome,
-	SetupError,
-	ToolInstaller | ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
-> =>
+): Effect.Effect<InstalledBiome, SetupError, ToolInstaller | ChildProcessSpawner.ChildProcessSpawner> =>
 	Effect.gen(function* () {
-		const { host, environment, workspace, tempDirectory } = context;
-		const [version, source] =
-			"version" in tool
-				? ([tool.version, "plan"] as const)
-				: ([yield* detectBiomeVersion(workspace), "config"] as const);
+		const { host, environment, tempDirectory } = context;
+		const { version, source } = choice;
 		const installer = yield* ToolInstaller;
 		const { binDir } = yield* installer
 			.provisionFile({ tool: BINARY, version, ...biomeDownload(version, host) })
@@ -254,3 +281,24 @@ export const installBiome = (
 		}).pipe(Effect.mapError(failed));
 		return { version, source, binDir };
 	});
+
+/**
+ * Installs Biome for this host: settles the version ({@link chooseBiome}), provisions the release binary in the tool
+ * cache and checks it reports that version.
+ *
+ * @remarks
+ * A plan that names the version (`{ version }`) reads nothing from the workspace. One that says `{ source: "config" }`
+ * has it detected from the repository's own configuration first, and what comes back says `source: "config"`. The
+ * setup phase does not call this: it settles the choice at the start and installs it later ({@link installBiomeAt}).
+ *
+ * `workspace` is the repository's root; the rest is {@link installBiomeAt}'s.
+ */
+export const installBiome = (
+	tool: SetupBiome,
+	context: BiomeContext & { readonly workspace: string },
+	limits: ProbeLimits = DEFAULT_PROBE_LIMITS,
+): Effect.Effect<
+	InstalledBiome,
+	SetupError,
+	ToolInstaller | ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
+> => chooseBiome(tool, context.workspace).pipe(Effect.flatMap((choice) => installBiomeAt(choice, context, limits)));

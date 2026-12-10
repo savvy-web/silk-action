@@ -1,7 +1,8 @@
 import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
 import type { Layer, Scope } from "effect";
-import { Cause, Duration, Effect, Exit, Fiber, FileSystem, Option } from "effect";
+import { Cause, Duration, Effect, Exit, Fiber, FileSystem, Option, Stream } from "effect";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { SetupInstall } from "../../../src/contract/setup.js";
 import { formatCommandLine } from "../../../src/format.js";
 import { SetupError } from "../../../src/setup/error.js";
@@ -70,6 +71,43 @@ const recording = (out: string, rest = ""): string =>
 		`/usr/bin/env > '${out}/env'`,
 		rest,
 	].join("\n");
+
+/**
+ * Runs `effect` with each command it spawns having its stdout and stderr piped instead of inherited, and read: what the
+ * child printed goes here and not to the test run's own output, and the test can say it was printed.
+ */
+const capturingOutput = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+	Effect.gen(function* () {
+		const real = yield* ChildProcessSpawner.ChildProcessSpawner;
+		// The test's own scope: the readers outlive the child's, so what it wrote just before it exited is still read.
+		const outer = yield* Effect.scope;
+		const captured: { stdout: string; stderr: string } = { stdout: "", stderr: "" };
+		const spawner = ChildProcessSpawner.make((command) =>
+			Effect.gen(function* () {
+				assert.strictEqual(command._tag, "StandardCommand");
+				if (command._tag !== "StandardCommand") throw new Error("unreachable");
+				const handle = yield* real.spawn(
+					ChildProcess.make(command.command, command.args, { ...command.options, stdout: "pipe", stderr: "pipe" }),
+				);
+				const read = (stream: "stdout" | "stderr") =>
+					handle[stream].pipe(
+						Stream.decodeText(),
+						Stream.runForEach((text) =>
+							Effect.sync(() => {
+								captured[stream] += text;
+							}),
+						),
+					);
+				yield* Effect.forkIn(read("stdout"), outer);
+				yield* Effect.forkIn(read("stderr"), outer);
+				return handle;
+			}),
+		);
+		const exit = yield* Effect.exit(
+			effect.pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)),
+		);
+		return { exit, captured };
+	});
 
 /** Runs a test body in a scope with the real Node services. */
 const live = <A, E>(effect: Effect.Effect<A, E, Scope.Scope | Layer.Success<typeof NodeServices.layer>>) =>
@@ -360,7 +398,18 @@ describe("installDependencies", () => {
 				const a = yield* arrange({
 					script: (out) => recording(out, "printf 'SECRET-STDOUT\\n'\nprintf 'SECRET-STDERR\\n' >&2\nexit 1"),
 				});
-				const message = installErrorOf(yield* Effect.exit(call(a))).message;
+				const { exit, captured } = yield* capturingOutput(call(a));
+				// The child did print them, to the sinks the install gives it: the control for the assertion below.
+				for (
+					let attempt = 0;
+					attempt < 100 && !(captured.stdout.includes("SECRET-STDOUT") && captured.stderr.includes("SECRET-STDERR"));
+					attempt++
+				) {
+					yield* sleepReal(20);
+				}
+				assert.include(captured.stdout, "SECRET-STDOUT");
+				assert.include(captured.stderr, "SECRET-STDERR");
+				const message = installErrorOf(exit).message;
 				assert.include(message, "pnpm install --frozen-lockfile");
 				assert.include(message, "exit code 1");
 				assert.notInclude(message, "SECRET");

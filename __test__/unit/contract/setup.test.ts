@@ -620,6 +620,30 @@ describe("the generated document", () => {
 		assert.include(document, "bats-assert or bats-file without bats-support, which this document cannot state");
 	});
 
+	it("states that setup, tools and the libraries each name at least one part (minProperties)", () => {
+		const titles: Array<string> = [];
+		const walk = (node: unknown): void => {
+			if (Array.isArray(node)) {
+				node.forEach(walk);
+			} else if (node !== null && typeof node === "object") {
+				if ("minProperties" in node) {
+					assert.strictEqual(node.minProperties, 1);
+					titles.push("title" in node ? String(node.title) : "");
+				}
+				Object.values(node).forEach(walk);
+			}
+		};
+		walk(JSON.parse(document));
+		assert.deepStrictEqual(titles.sort(), ["Plan setup", "Setup BATS libraries", "Setup tools"]);
+	});
+
+	it("does not say it cannot state a rule it states", () => {
+		assert.notInclude(document, "tools that name none, which this document cannot state");
+		assert.notInclude(document, "setup names at least one part, tools names at least one tool, a Biome");
+		// What it still cannot state stays in words.
+		assert.include(document, "which this document cannot state: a Biome has major version 2 or later");
+	});
+
 	it("says no wall clock and no auto", () => {
 		assert.notMatch(`${document}${cacheDocument}`, /wall[- ]clock/i);
 		assert.notInclude(`${document}${cacheDocument}`, '"auto"');

@@ -3,13 +3,16 @@
  *
  * @remarks
  * Failure posture: fail-the-job, the checkout's. A plan that asked for a
- * runtime, a package manager or an install and cannot have it has nothing
+ * runtime, a package manager, an install or a tool and cannot have it has nothing
  * trustworthy to run, so the first component that fails ends the phase. The
  * failure carries the report of what finished before it ({@link SetupStepError}),
  * and the program publishes that report with the failed phase.
  *
  * The action owns the order: runtimes, then the package manager, then the
- * install, then the tools. The plan never states it. A part the plan leaves out is not set up.
+ * install, then the tools. The plan never states it. A part the plan leaves out is not set up. Two things a
+ * plan can fail on with nothing downloaded are settled before the first runtime: the `HOME` for BATS libraries
+ * and the version of a Biome that says `{ source: "config" }`, which is read from the commit as checked out
+ * and installed later, in its place.
  *
  * The runtimes component installs each runtime in plan order through
  * `installRuntime` (`setup/runtimes.ts`): the tool cache first, a download on a
@@ -46,7 +49,7 @@ import { formatCacheProblem, formatCacheRestored, formatCacheStateUnsaved, forma
 import type { InstalledBats } from "../setup/bats.js";
 import { installBats, libraryRoot, namedLibraries } from "../setup/bats.js";
 import type { InstalledBiome } from "../setup/biome.js";
-import { installBiome } from "../setup/biome.js";
+import { chooseBiome, installBiomeAt } from "../setup/biome.js";
 import type { CacheOutcome } from "../setup/dependency-cache.js";
 import { DependencyCache, DependencyCacheState, storeDirectory, storeEnvironment } from "../setup/dependency-cache.js";
 import { SetupError } from "../setup/error.js";
@@ -320,6 +323,13 @@ export const runSetup = (
 		if (setup.tools?.bats !== undefined && namedLibraries(setup.tools.bats).length > 0) {
 			yield* libraryRoot(context.environment.HOME).pipe(Effect.mapError((cause) => stopped(cause)));
 		}
+		// A plan that asks for the version its repository declares gets it read now, before anything is downloaded:
+		// it fails here when it cannot be satisfied, and it is the version the checked-out commit holds, not one a
+		// lifecycle script of the install has rewritten. Biome is still installed in its place in the order.
+		const chosenBiome =
+			setup.tools?.biome === undefined
+				? undefined
+				: yield* chooseBiome(setup.tools.biome, context.workspace).pipe(Effect.mapError((cause) => stopped(cause)));
 		for (const runtime of setup.runtimes ?? []) {
 			installed.push(
 				yield* installRuntime(runtime, context.host, context.environment, context.tempDirectory).pipe(
@@ -388,12 +398,11 @@ export const runSetup = (
 		const afterInstall = setup.install === undefined ? undefined : yield* runInstall(setup.install);
 		const finishedInstall = afterInstall?.finished;
 		const biome =
-			setup.tools?.biome === undefined
+			chosenBiome === undefined
 				? undefined
-				: yield* installBiome(setup.tools.biome, {
+				: yield* installBiomeAt(chosenBiome, {
 						host: context.host,
 						environment: context.environment,
-						workspace: context.workspace,
 						tempDirectory: context.tempDirectory,
 					}).pipe(Effect.mapError((cause) => stopped(cause, { packageManager: manager, install: finishedInstall })));
 		const withBiome: InstalledTools = biome === undefined ? {} : { biome };

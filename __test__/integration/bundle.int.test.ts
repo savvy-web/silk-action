@@ -855,27 +855,29 @@ describe("dist/ run as the runner runs it", () => {
 			assert.strictEqual(errors.length, 1);
 			assert.include(errors[0] ?? "", "The plan is not valid at setup.tools.biome.");
 			assert.notInclude(run.main.stdout, "Set up");
-			assert.notInclude(run.main.stdout, "github.com/biomejs");
 			assert.notInclude(run.main.stdout, "$ echo one");
 			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
 		}, 30_000);
 
 		// `{ source: "config" }` over the harness's empty workspace: the built bundle reads the real filesystem, finds no
-		// configuration, and fails setup with the fixed message before anything is requested. The unit suites hold the
-		// detection rules; this is the one place the bundle's own filesystem and path services are proven to be there.
+		// configuration, and fails setup with the fixed message before anything else is done. The plan also names a node
+		// that is not in the (empty) tool cache, so a detection that ran after the runtimes would try to download it and
+		// not end here: the report holds nothing finished. The unit suites hold the detection rules; this is the one place
+		// the bundle's own filesystem and path services are proven to be there.
 		it("a Biome from the repository's configuration, in a workspace with none, fails setup with the fixed message", async () => {
 			const run = await runBundleAsync({
 				distDir,
 				inputs: runnerInputs({
 					plan: JSON.stringify({
 						...planOf([{ id: "one", command: "echo one" }]),
-						setup: { tools: { biome: { source: "config" } } },
+						setup: { runtimes: [{ name: "node", version: "22.11.0" }], tools: { biome: { source: "config" } } },
 					}),
 				}),
 			});
 			assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
 			const result = await resultOf(run, "biome from the configuration, with none");
 			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:failure"]);
+			assert.deepStrictEqual(result.setup, { runtimes: [] });
 			assert.deepStrictEqual(
 				(result.operations as ReadonlyArray<{ conclusion: string }>).map((operation) => operation.conclusion),
 				["skipped"],
@@ -886,7 +888,6 @@ describe("dist/ run as the runner runs it", () => {
 				errors[0] ?? "",
 				"Cannot detect the Biome version: the workspace has no biome.jsonc or biome.json. Name the version in the plan.",
 			);
-			assert.notInclude(run.main.stdout, "github.com/biomejs");
 			assert.notInclude(run.main.stdout, "$ echo one");
 			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
 		}, 30_000);
@@ -965,9 +966,14 @@ describe("dist/ run as the runner runs it", () => {
 				distDir,
 				inputs: runnerInputs({
 					plan: JSON.stringify(
-						withSetup({ tools: { bats: { version: "1.14.0", libraries: { "bats-mock": "1.2.5" } } } }, [
-							{ id: "one", command: "echo one" },
-						]),
+						// The node is not in the (empty) tool cache: a HOME check that ran after the runtimes would try to download it.
+						withSetup(
+							{
+								runtimes: [{ name: "node", version: "22.11.0" }],
+								tools: { bats: { version: "1.14.0", libraries: { "bats-mock": "1.2.5" } } },
+							},
+							[{ id: "one", command: "echo one" }],
+						),
 					),
 				}),
 				runner: { HOME: "" },
@@ -975,13 +981,13 @@ describe("dist/ run as the runner runs it", () => {
 			assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
 			const result = await resultOf(run, "bats libraries, no HOME");
 			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:failure"]);
+			assert.deepStrictEqual(result.setup, { runtimes: [] });
 			const errors = linesOf(run.main.stdout).filter((line) => line.startsWith("::error::"));
 			assert.strictEqual(errors.length, 1);
 			assert.include(
 				errors[0] ?? "",
 				"Cannot install the BATS libraries: HOME is not an absolute path on this runner.",
 			);
-			assert.notInclude(run.main.stdout, "github.com/bats-core");
 			assert.notInclude(run.main.stdout, "$ echo one");
 			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
 		}, 30_000);

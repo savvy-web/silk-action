@@ -16,6 +16,9 @@
  * out of the document and the decoder enforces them. Uniqueness of runtime
  * names is one of them too, because it is by name and not by value.
  *
+ * Every class of a plan section in this file must be exported: `KNOWN_KEYS` in `plan.ts` reads the field names of
+ * what the module exports, so one left unexported would show its keys quoted as if they were the plan's own text.
+ *
  * `src/contract/` imports only `effect`, `@effected/schemastore` and relative
  * files; the run result (`result.ts`) reuses these patterns so no field
  * the action publishes can carry free text.
@@ -256,7 +259,7 @@ export class SetupTools extends Schema.Class<SetupTools>("SetupTools")(
 		.annotate({
 			title: "Setup tools",
 			description:
-				"The tools to install, each on the PATH of the operations, in this order: Biome, then BATS. A tool left out is not set up. The action refuses tools that name none, which this document cannot state.",
+				"The tools to install, each on the PATH of the operations, in this order: Biome, then BATS. A tool left out is not set up. At least one tool is named.",
 		})
 		.check(
 			Schema.makeFilter(
@@ -264,6 +267,8 @@ export class SetupTools extends Schema.Class<SetupTools>("SetupTools")(
 					tools.biome === undefined && tools.bats === undefined ? "tools names nothing to set up" : undefined,
 				{ description: "Tools names at least one tool." },
 			),
+			// After the filter, so the filter's own message is the one a decode failure carries; this one is for the document.
+			Schema.isMinProperties(1),
 		),
 ) {}
 
@@ -345,7 +350,7 @@ export class PlanSetup extends Schema.Class<PlanSetup>("PlanSetup")(
 		.annotate({
 			title: "Plan setup",
 			description:
-				"What to set up before the operations run, always in this order: runtimes, package manager, install, tools. A part left out is not set up. Every version is exact. The action refuses a plan that breaks a rule between fields, which this document cannot state: setup names at least one part, tools names at least one tool, a Biome has major version 2 or later, bats-assert and bats-file need bats-support, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity.",
+				"What to set up before the operations run, always in this order: runtimes, package manager, install, tools. A part left out is not set up. Every version is exact. At least one part is named. The action refuses a plan that breaks a rule between fields, which this document cannot state: a Biome has major version 2 or later, bats-assert and bats-file need bats-support, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity.",
 		})
 		.check(
 			Schema.makeFilter(
@@ -370,6 +375,8 @@ export class PlanSetup extends Schema.Class<PlanSetup>("PlanSetup")(
 						"Setup names something. An install needs a package manager. A pnpm package manager has major version 12 or later and an npm one major version 11 or later. An npm or pnpm package manager needs the node runtime. A bun package manager needs the bun runtime at the same version and takes no integrity.",
 				},
 			),
+			// After the filter, so the filter's own message is the one a decode failure carries; this one is for the document.
+			Schema.isMinProperties(1),
 		),
 ) {}
 

@@ -4,9 +4,11 @@ import { assert, describe, it } from "@effect/vitest";
 import { ToolInstaller, ToolInstallerError } from "@effected/github-actions";
 import type { MemoryFileSystemFaultsFactory, MemoryFileSystemOptions, MemoryFileSystemSeed } from "@effected/memfs";
 import { MemoryFileSystem } from "@effected/memfs";
-import { Cause, Effect, Exit, FileSystem, Option, PlatformError } from "effect";
+import { Cause, Effect, Exit, Fiber, FileSystem, Option, PlatformError } from "effect";
+import { TestClock } from "effect/testing";
 import { SetupBiomeConfig, SetupBiomeVersion } from "../../../src/contract/setup.js";
 import {
+	BIOME_CONFIG_DEADLINE_SECONDS,
 	BIOME_CONFIG_FILES,
 	BIOME_CONFIG_MAX_BYTES,
 	BIOME_VERSION_MAX_LENGTH,
@@ -568,6 +570,37 @@ describe("detectBiomeVersion: the size bound", () => {
 				requested.reduce((sum, size) => sum + size, 0),
 				BIOME_CONFIG_MAX_BYTES + 1,
 			);
+		}),
+	);
+});
+
+describe("detectBiomeVersion: the deadline", () => {
+	/** Faults for a file whose reads never finish, as a device that blocks would. */
+	const hangs: MemoryFileSystemFaultsFactory = (base) => ({
+		open: (path, options) =>
+			Effect.map(base.open(path, options), (file) =>
+				MemoryFileSystem.wrapFile(file, { readAlloc: () => Effect.never, read: () => Effect.never }),
+			),
+	});
+
+	it.effect("a read that does not finish in ten seconds is unreadable, and biome.json is not tried", () =>
+		Effect.gen(function* () {
+			assert.strictEqual(BIOME_CONFIG_DEADLINE_SECONDS, 10);
+			const seed = {
+				"/ws/biome.jsonc": withSchema(schemaUrl("2.3.14")),
+				"/ws/biome.json": withSchema(schemaUrl("2.3.14")),
+			};
+			const fiber = yield* Effect.forkChild(detectionFailure(seed, { faults: hangs }));
+			yield* TestClock.adjust("9 seconds");
+			assert.isUndefined(fiber.pollUnsafe(), "the read was given up on before its time");
+			yield* TestClock.adjust("2 seconds");
+			assert.strictEqual(yield* Fiber.join(fiber), unreadable("biome.jsonc"));
+		}),
+	);
+
+	it.effect("a read that finishes in time is not cut short", () =>
+		Effect.gen(function* () {
+			assert.strictEqual(yield* detected({ "/ws/biome.json": withSchema(schemaUrl("2.3.14")) }), "2.3.14");
 		}),
 	);
 });

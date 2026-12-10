@@ -921,19 +921,58 @@ describe("runSetup", () => {
 			);
 
 			it.live(
-				"a workspace with no configuration fails the tools component with the fixed text, asking for nothing",
+				"a workspace with no configuration fails the tools component with the fixed text before anything is installed",
 				() =>
 					Effect.gen(function* () {
-						const { exit, fileCalls } = yield* setUp(new PlanSetup({ runtimes: [node], tools: configTools }));
+						// A runtime, a package manager and an install are all in the plan: none of them is asked for.
+						const { exit, calls, fileCalls, managerCalls } = yield* setUp(
+							new PlanSetup({
+								runtimes: [node],
+								packageManager: pnpm,
+								install: new SetupInstall({ mode: "frozen", ignoreScripts: true }),
+								tools: configTools,
+							}),
+						);
 						const error = stepErrorOf(exit);
 						assert.strictEqual(error.cause.component, "tools");
 						assert.strictEqual(
 							error.message,
 							"Cannot detect the Biome version: the workspace has no biome.jsonc or biome.json. Name the version in the plan.",
 						);
+						assert.deepStrictEqual(calls, []);
 						assert.deepStrictEqual(fileCalls, []);
-						assert.deepStrictEqual(error.report, { runtimes: [{ name: "node", version: "22.11.0" }] });
+						assert.deepStrictEqual(managerCalls, []);
+						assert.deepStrictEqual(error.report, { runtimes: [] });
 					}),
+			);
+
+			it.live("the version is read once, before the install: a file the install rewrites does not change it", () =>
+				Effect.gen(function* () {
+					const { exit, fileCalls, written } = yield* setUp(
+						new PlanSetup({
+							runtimes: [node],
+							packageManager: pnpm,
+							install: new SetupInstall({ mode: "frozen", ignoreScripts: true }),
+							tools: configTools,
+						}),
+						{
+							workspaceFiles: declared("2.3.14"),
+							// The install runs in the workspace and, as a lifecycle script could, rewrites the configuration.
+							managerScript: managerWithInstallScript(
+								"12.10.1",
+								`printf '{ "$schema": "https://biomejs.dev/schemas/2.0.1/schema.json" }' > biome.jsonc; echo ran > installed`,
+							),
+						},
+					);
+					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+					if (!Exit.isSuccess(exit)) return;
+					assert.include(written["biome.jsonc"] ?? "", "2.0.1", "the install rewrote the file");
+					assert.deepStrictEqual(
+						fileCalls.map((call) => [call.tool, call.version]),
+						[["biome", "2.3.14"]],
+					);
+					assert.deepStrictEqual(exit.value.report.tools, { biome: { version: "2.3.14", source: "config" } });
+				}),
 			);
 
 			it.live("a configuration that names a Biome older than 2 fails the tools component", () =>

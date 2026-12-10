@@ -248,7 +248,8 @@
 			},
 			"additionalProperties": false,
 			"title": "Setup tools",
-			"description": "The tools to install, each on the PATH of the operations, in this order: Biome, then BATS. A tool left out is not set up. The action refuses tools that name none, which this document cannot state."
+			"description": "The tools to install, each on the PATH of the operations, in this order: Biome, then BATS. A tool left out is not set up. At least one tool is named.",
+			"minProperties": 1
 		},
 		"PlanSetupEncoded": {
 			"type": "object",
@@ -278,7 +279,8 @@
 			},
 			"additionalProperties": false,
 			"title": "Plan setup",
-			"description": "What to set up before the operations run, always in this order: runtimes, package manager, install, tools. A part left out is not set up. Every version is exact. The action refuses a plan that breaks a rule between fields, which this document cannot state: setup names at least one part, tools names at least one tool, a Biome has major version 2 or later, bats-assert and bats-file need bats-support, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity."
+			"description": "What to set up before the operations run, always in this order: runtimes, package manager, install, tools. A part left out is not set up. Every version is exact. At least one part is named. The action refuses a plan that breaks a rule between fields, which this document cannot state: a Biome has major version 2 or later, bats-assert and bats-file need bats-support, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity.",
+			"minProperties": 1
 		},
 		"PlanCacheEncoded": {
 			"type": "object",
