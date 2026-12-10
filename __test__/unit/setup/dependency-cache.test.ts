@@ -12,6 +12,7 @@ import {
 	DependencyCacheState,
 	RESTORE_DEADLINE,
 	SAVE_DEADLINE,
+	isOwnState,
 	lockfileNames,
 	storeDirectory,
 	storeEnvironment,
@@ -349,6 +350,32 @@ describe("DependencyCache restore over the Actions cache", () => {
 				);
 			}).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
 			assert.strictEqual(cache.restores[0]?.key, `main-store-linux-x64-npm@11.2.0-${generationOf("n")}`);
+		}),
+	);
+
+	// The real-runner cache chain checks this repository out under `action/` in the same workspace, so lockfiles sit
+	// below the root. The name is matched at the root only (probed with the kit's `CacheKey.hashMatching`).
+	it.live("only the workspace root's lockfile counts: one nested below it changes nothing", () =>
+		Effect.gen(function* () {
+			const keyFor = (files: Readonly<Record<string, string>>) =>
+				Effect.gen(function* () {
+					const cache = recordingCache();
+					yield* Effect.gen(function* () {
+						const workspace = yield* workspaceWith({ "pnpm-lock.yaml": "root" });
+						const fs = yield* FileSystem.FileSystem;
+						for (const [name, content] of Object.entries(files)) {
+							yield* fs.makeDirectory(`${workspace}/${name.split("/").slice(0, -1).join("/")}`, { recursive: true });
+							yield* fs.writeFileString(`${workspace}/${name}`, content);
+						}
+						return yield* withCache(cache, (service) => service.restore(request(workspace, both)));
+					}).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+					return cache.restores[0]?.key;
+				});
+			const alone = yield* keyFor({});
+			assert.strictEqual(alone, `main-store-linux-x64-pnpm@12.10.1-${generationOf("root")}`);
+			assert.strictEqual(yield* keyFor({ "sub/pnpm-lock.yaml": "nested" }), alone);
+			assert.strictEqual(yield* keyFor({ "sub/pnpm-lock.yaml": "another nested" }), alone);
+			assert.strictEqual(yield* keyFor({ "action/sub/deeper/pnpm-lock.yaml": "deep" }), alone);
 		}),
 	);
 
@@ -721,5 +748,128 @@ describe("DependencyCache paths", () => {
 				);
 				assert.deepStrictEqual(cache.saves[0]?.paths, [ActionCache.literalPath(real)]);
 			}).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+	);
+});
+
+describe("isOwnState", () => {
+	const home = "/home/runner";
+
+	/** The state `main` writes, derived by running the code that writes it, not by hand. */
+	const writtenBy = (cache: PlanCache, over: Partial<CacheRequest> = {}) =>
+		Effect.gen(function* () {
+			const recording = recordingCache();
+			const restored = yield* Effect.gen(function* () {
+				const workspace = yield* workspaceWith({});
+				return yield* withCache(recording, (service) =>
+					service.restore(request(workspace, cache, { store: storeDirectory("pnpm", linux, home), ...over })),
+				);
+			}).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+			return yield* Option.match(restored.state, {
+				onNone: () => Effect.die(new Error("the restore left no state")),
+				onSome: Effect.succeed,
+			});
+		});
+
+	const changed = (state: DependencyCacheState, over: Partial<ConstructorParameters<typeof DependencyCacheState>[0]>) =>
+		new DependencyCacheState({ ...state, ...over });
+
+	it.live("the state main writes passes, for each manager, host and a pre-release version", () =>
+		Effect.gen(function* () {
+			for (const [manager, host, version] of [
+				["pnpm", linux, "12.10.1"],
+				["npm", linux, "11.1.0"],
+				["bun", linux, "1.2.3"],
+				["pnpm", { platform: "darwin", arch: "arm64" }, "12.10.1"],
+				["pnpm", linux, "12.10.1-beta.1"],
+			] as const) {
+				const state = yield* writtenBy(both, {
+					host,
+					manager: { name: manager, version, binDir: Option.none(), verified: false },
+					store: storeDirectory(manager, host, home),
+				});
+				assert.isTrue(isOwnState(state, host, home), `${manager} ${version} on ${host.platform}: ${state.key}`);
+			}
+		}),
+	);
+
+	it("a namespace that holds a `-` is written encoded, and the state main wrote for it passes", () => {
+		// The plan's own pattern has no `-`; the key function accepts one, writing it with `encodeSegment`.
+		const key = storeKey(
+			{ namespace: "a-b", platform: "linux", arch: "x64", manager: "pnpm", version: "12.10.1" },
+			"nolock",
+		);
+		assert.strictEqual(key, "a%2Db-store-linux-x64-pnpm@12.10.1-nolock");
+		const state = new DependencyCacheState({
+			paths: [storeDirectory("pnpm", linux, home)],
+			key,
+			exact: false,
+			installed: true,
+		});
+		assert.isTrue(isOwnState(state, linux, home));
+		// The raw spelling is not the one main writes: a `-` in the namespace would add a segment.
+		assert.isFalse(isOwnState(changed(state, { key: "a-b-store-linux-x64-pnpm@12.10.1-nolock" }), linux, home));
+	});
+
+	it.live("refuses what main does not write", () =>
+		Effect.gen(function* () {
+			const state = yield* writtenBy(both);
+			const store = storeDirectory("pnpm", linux, home);
+			const refused: ReadonlyArray<
+				readonly [string, DependencyCacheState, typeof linux | { platform: "darwin"; arch: "x64" }, string]
+			> = [
+				["a second path", changed(state, { paths: [store, "/home/runner/.ssh"] }), linux, home],
+				["a path that is not the store", changed(state, { paths: ["/home/runner/.ssh"] }), linux, home],
+				["the store of the home it does not run in", state, linux, "/home/other"],
+				["no path", changed(state, { paths: [] }), linux, home],
+				["another platform", changed(state, { key: state.key.replace("-linux-", "-darwin-") }), linux, home],
+				["another architecture", changed(state, { key: state.key.replace("-x64-", "-arm64-") }), linux, home],
+				["a host that is not the key's", state, { platform: "darwin", arch: "x64" }, home],
+				["an unknown manager", changed(state, { key: state.key.replace("pnpm@", "yarn@") }), linux, home],
+				[
+					"a manager other than the one whose store the path is",
+					changed(state, { key: state.key.replace("pnpm@", "npm@") }),
+					linux,
+					home,
+				],
+				["a key with no -store- segment", changed(state, { key: "setup-node-linux-x64-anything" }), linux, home],
+				["a key with an extra segment", changed(state, { key: `${state.key}-more` }), linux, home],
+				["a key with no generation", changed(state, { key: state.key.replace(/-[^-]+$/u, "-") }), linux, home],
+				[
+					"a key with no manager version",
+					changed(state, { key: state.key.replace("pnpm@12.10.1", "pnpm@") }),
+					linux,
+					home,
+				],
+				["a key with no namespace", changed(state, { key: state.key.replace(/^[^-]+/u, "") }), linux, home],
+				[
+					"a key with a comma in its namespace",
+					changed(state, { key: state.key.replace(/^[^-]+/u, "a,b") }),
+					linux,
+					home,
+				],
+				[
+					"an encoding spelt in lower case",
+					changed(state, { key: "a%2db-store-linux-x64-pnpm@12.10.1-nolock" }),
+					linux,
+					home,
+				],
+				[
+					"a manager with no version separator",
+					changed(state, { key: state.key.replace("pnpm@12.10.1", "pnpmX") }),
+					linux,
+					home,
+				],
+				[
+					"a key too long for the kit to build",
+					changed(state, { key: `${"x".repeat(600)}${state.key.slice(state.key.indexOf("-store-"))}` }),
+					linux,
+					home,
+				],
+				["an empty key", changed(state, { key: "" }), linux, home],
+			];
+			for (const [name, forged, host, directory] of refused) {
+				assert.isFalse(isOwnState(forged, host, directory), name);
+			}
+		}),
 	);
 });

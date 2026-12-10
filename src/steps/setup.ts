@@ -41,19 +41,13 @@ import { Data, Effect, Option, Result } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 import type { RunResult } from "../contract/result.js";
 import type { PlanCache, PlanSetup, SetupInstall } from "../contract/setup.js";
-import {
-	formatCacheProblem,
-	formatCacheRestored,
-	formatCacheStateUnsaved,
-	formatCacheUnlocated,
-	formatCommandLine,
-} from "../format.js";
+import { formatCacheProblem, formatCacheRestored, formatCacheStateUnsaved, formatCacheUnlocated } from "../format.js";
 import type { CacheOutcome } from "../setup/dependency-cache.js";
-import { DependencyCache, DependencyCacheState, storeDirectory } from "../setup/dependency-cache.js";
+import { DependencyCache, DependencyCacheState, storeDirectory, storeEnvironment } from "../setup/dependency-cache.js";
 import { SetupError } from "../setup/error.js";
 import type { Host } from "../setup/host.js";
 import { hostOf } from "../setup/host.js";
-import { installCommand, installDependencies } from "../setup/install.js";
+import { installDependencies } from "../setup/install.js";
 import type { InstalledPackageManager } from "../setup/package-manager.js";
 import { installPackageManager } from "../setup/package-manager.js";
 import type { InstalledRuntime } from "../setup/runtimes.js";
@@ -69,6 +63,12 @@ export interface SetupOutcome {
 	readonly report: SetupReport;
 	/** Directories to put in front of a command's `PATH`, first wins: the package manager's, then each runtime's in plan order. */
 	readonly pathPrepends: ReadonlyArray<string>;
+	/**
+	 * Variables to add to a command's environment, under its own `env`: the store directory the install was told, in
+	 * every spelling the manager reads, so a `pnpm install` or `pnpm add` a command runs opens the store the install
+	 * wrote and the cache saves, not a second one. Empty for a plan whose install was told no store.
+	 */
+	readonly environment: Readonly<Record<string, string>>;
 }
 
 /**
@@ -299,7 +299,6 @@ export const runSetup = (
 			}
 			const restored =
 				context.cache === undefined ? undefined : yield* restoreStore(context.cache, manager.installed, context);
-			yield* Effect.logInfo(formatCommandLine(installCommand(manager.installed.name, setup.install).join(" ")));
 			yield* installDependencies({
 				manager: manager.installed,
 				runtimes: installed,
@@ -314,7 +313,11 @@ export const runSetup = (
 			if (restored !== undefined && Option.isSome(restored.state)) {
 				yield* saveState(new DependencyCacheState({ ...restored.state.value, installed: true }));
 			}
-			return { report: reportOf(installed, manager, setup.install, restored?.outcome), pathPrepends };
+			return {
+				report: reportOf(installed, manager, setup.install, restored?.outcome),
+				pathPrepends,
+				environment: restored?.store === undefined ? {} : storeEnvironment(manager.installed.name, restored.store),
+			};
 		}
-		return { report: reportOf(installed, manager, setup.install), pathPrepends };
+		return { report: reportOf(installed, manager, setup.install), pathPrepends, environment: {} };
 	});

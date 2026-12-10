@@ -27,7 +27,7 @@ import type {
 } from "@effected/github-actions";
 import { ActionEnvironment, ActionLogger, ActionState } from "@effected/github-actions";
 import type { Config, FileSystem, Layer, Path } from "effect";
-import { Clock, Data, Effect, Option, Result } from "effect";
+import { Clock, Data, Effect, Result } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 import type { PlanSourceError } from "./bot/plan-source.js";
 import { PlanSource } from "./bot/plan-source.js";
@@ -95,8 +95,11 @@ type ProgramError =
 	| UnsupportedRunnerError
 	| RunFailedError;
 
-/** What a run with no setup puts in front of a command's `PATH`. */
-const NO_PATH_PREPENDS: ReadonlyArray<string> = [];
+/** What a run with no setup hands the operations: nothing in front of `PATH` and nothing added to the environment. */
+const NO_SETUP: {
+	readonly pathPrepends: ReadonlyArray<string>;
+	readonly setupEnvironment: Readonly<Record<string, string>>;
+} = { pathPrepends: [], setupEnvironment: {} };
 
 /** A phase that ended the run: the state to publish and the error that fails the job. */
 interface Stopped<E> {
@@ -183,7 +186,7 @@ const runPhases = (
 			return yield* finish(withPhase(emptyRun, planned.phase("failure")), () => reportPlanFailure(failure), failure);
 		}
 		const plan = planned.outcome.success;
-		const announce = (result: RunResult) => report(result, Option.some(plan));
+		const announce = (result: RunResult) => report(result, plan);
 		/** The run stopped before any operation could start: every operation is skipped. */
 		const stopped = (from: RunState, phase: PhaseResult): RunState => ({
 			...withPhase(from, phase),
@@ -252,7 +255,7 @@ const runPhases = (
 				const spec = plan.setup;
 				if (spec === undefined) {
 					yield* Effect.logInfo(formatSkipped("Setup", "the plan has no setup section"));
-					return Result.succeed({ state: from, pathPrepends: NO_PATH_PREPENDS });
+					return Result.succeed({ state: from, ...NO_SETUP });
 				}
 				const attempt = yield* timedPhase(
 					"setup",
@@ -276,10 +279,10 @@ const runPhases = (
 					const error = attempt.outcome.failure;
 					return stop({ ...from, setup: error.report }, attempt.phase("failure"), error);
 				}
-				const { report: finished, pathPrepends } = attempt.outcome.success;
+				const { report: finished, pathPrepends, environment: setupEnvironment } = attempt.outcome.success;
 				const next: RunState = { ...withPhase(from, attempt.phase("success")), setup: finished };
 				yield* interim(next);
-				return Result.succeed({ state: next, pathPrepends });
+				return Result.succeed({ state: next, pathPrepends, setupEnvironment });
 			});
 		const setUp = yield* setupPhase(checkedOut.success);
 		if (Result.isFailure(setUp)) {
@@ -290,7 +293,14 @@ const runPhases = (
 		// so the phase around them is a heading.
 		const ran = yield* timedPhase(
 			"operations",
-			logger.phase("Operations", runOperations(plan, { ...context, pathPrepends: setUp.success.pathPrepends })),
+			logger.phase(
+				"Operations",
+				runOperations(plan, {
+					...context,
+					pathPrepends: setUp.success.pathPrepends,
+					setupEnvironment: setUp.success.setupEnvironment,
+				}),
+			),
 		);
 		// `runOperations` has no typed failure, so the outcome is a success; `merge` reads it without a dead branch.
 		const operations = Result.merge(ran.outcome);

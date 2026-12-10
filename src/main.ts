@@ -10,8 +10,8 @@
  *
  * No `layer` option is passed: `Action.run`'s default runtime provides
  * everything `program` requires, and the input-dependent app layer (the plan
- * source, the reporter and `Checkout`) is provided inside `program` itself from
- * the decoded inputs.
+ * source, the reporter, `Checkout`, `ToolInstaller`, `PackageManagerInstaller` and
+ * `DependencyCache`) is provided inside `program` itself from the decoded inputs.
  *
  * @module main
  */

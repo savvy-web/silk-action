@@ -20,7 +20,7 @@
  * `const` instead: layers memoize by reference.
  *
  * `post` saves the package manager's store, so it needs the dependency cache and nothing else beyond the default
- * runtime: (`layers/dependency-cache.ts`, which `post` imports on its own).
+ * runtime (`layers/dependency-cache.ts`, which `post` imports on its own).
  *
  * @module layers/app
  */

@@ -98,6 +98,7 @@ describe("what a command and the install hand the spawner", () => {
 						environment: { PATH: "/usr/bin:/bin" },
 						os: "Linux",
 						pathPrepends: [],
+						setupEnvironment: {},
 					}),
 					commands,
 				);

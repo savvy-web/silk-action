@@ -2,8 +2,8 @@
  * The events the action posts to the bot while a plan runs.
  *
  * @remarks
- * Each event carries ids, a conclusion, an exit code and a duration. None has
- * a field that could carry command output.
+ * Each event carries ids, a conclusion, an exit code and a duration, and `run-finished` carries the run result
+ * (which names what setup did, by name, version and closed words). None has a field that could carry command output.
  *
  * @module contract/event
  */
@@ -53,7 +53,7 @@ export class EventEnvelope extends Schema.Class<EventEnvelope>("EventEnvelope")(
 	}).annotate({
 		title: "Silk plan event",
 		description: [
-			"An event the silk-action executor posts to the bot while a plan runs. It carries ids, conclusions, exit codes and durations, never command output.",
+			"An event the silk-action executor posts to the bot while a plan runs. It carries ids, conclusions, exit codes and durations, and run-finished carries the run result, which names what setup did by name, version and closed words. It never carries command output.",
 			"https://github.com/savvy-web/silk-action",
 		].join("\n"),
 	}),

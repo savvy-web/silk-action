@@ -396,6 +396,8 @@ describe("runSetup", () => {
 					packageManager: { name: "pnpm", version: "12.10.1", verified: false },
 					install: { mode: "frozen", ignoreScripts: true, cache: "off" },
 				});
+				// No cache, so no store was named and the commands are told nothing about one.
+				assert.deepStrictEqual(exit.value.environment, {});
 				assert.strictEqual(written.cwd, `${where}\n`);
 				// The manager's own binary ran, with the table's arguments.
 				assert.strictEqual(
@@ -508,6 +510,35 @@ describe("runSetup", () => {
 					const env = (written.env ?? "").split("\n");
 					assert.include(env, `pnpm_config_store_dir=${store}`);
 					assert.include(env, `PNPM_CONFIG_STORE_DIR=${store}`);
+				}),
+			);
+
+			it.live("hands the store environment on for the plan's commands, the same the install was told", () =>
+				Effect.gen(function* () {
+					const { exit, written } = yield* run(() => answer("miss"));
+					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+					if (!Exit.isSuccess(exit)) return;
+					assert.deepStrictEqual(exit.value.environment, {
+						pnpm_config_store_dir: store,
+						PNPM_CONFIG_STORE_DIR: store,
+					});
+					const env = (written.env ?? "").split("\n");
+					for (const [name, value] of Object.entries(exit.value.environment)) {
+						assert.include(env, `${name}=${value}`);
+					}
+				}),
+			);
+
+			it.live("hands nothing on when the store could not be placed (no HOME): the install ran without one", () =>
+				Effect.gen(function* () {
+					const { exit } = yield* setUp(withInstall("frozen", true), {
+						managerScript: managerWithInstallScript("12.10.1", recordsInstall),
+						cache: plan,
+						restore: () => answer("miss"),
+						environment: {},
+					});
+					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+					if (Exit.isSuccess(exit)) assert.deepStrictEqual(exit.value.environment, {});
 				}),
 			);
 
@@ -697,8 +728,8 @@ describe("detectHost", () => {
 	);
 
 	for (const [name, environment, os, named] of [
-		["an unsupported arch", { RUNNER_ARCH: "ARM" }, "Linux", "ARM"],
-		["an unsupported OS", { RUNNER_ARCH: "X64" }, "Windows", "Windows"],
+		["an unsupported arch", { RUNNER_ARCH: "S390X" }, "Linux", '"S390X"'],
+		["an unsupported OS", { RUNNER_ARCH: "X64" }, "Windows", '"Windows"'],
 		["an unreadable RUNNER_ARCH", { RUNNER_ARCH: "" }, "Linux", "RUNNER_ARCH"],
 	] as const) {
 		it.effect(`${name} is a host failure that names it, with an empty report`, () =>

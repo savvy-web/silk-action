@@ -8,6 +8,9 @@
  * kit's `GitHubMarkdown` (escaping, not string-joins), never a hand-rolled
  * markdown helper.
  *
+ * One exception, on purpose: `src/setup/` builds its own messages (fixed text plus plan values and the kit's
+ * reason literals), because it must stay extractable into a shared package and so may not import this module.
+ *
  * @module format
  */
 
@@ -128,6 +131,17 @@ export const formatCacheUnlocated = (): string =>
  */
 export const formatCacheStateUnsaved = (): string =>
 	"Dependency cache: the state the post step saves from could not be written, so the store may not be saved.";
+
+/**
+ * The warning for state `post` read that is not the state `main` writes for this runner: nothing is saved. The
+ * state is foreign text (a command can republish it), so neither its paths nor its key are shown.
+ */
+export const formatCacheStateForeign = (): string =>
+	"Dependency cache: not saved, the recorded state is not one this action wrote. Nothing was saved.";
+
+/** The warning for a state `post` cannot check because the runner's operating system, architecture or `HOME` cannot be read. */
+export const formatCacheStateUnchecked = (): string =>
+	"Dependency cache: not saved, the runner or its HOME could not be read, so the recorded state could not be checked.";
 
 /** Why a save did nothing, as the line `post` logs. */
 const NOT_SAVED: Readonly<Record<Extract<CacheSaved, { readonly _tag: "Skipped" }>["reason"], string>> = {

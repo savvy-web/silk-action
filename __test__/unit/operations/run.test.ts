@@ -72,6 +72,7 @@ const run = (arrange: Arrange) =>
 			environment: { ...base, PIDFILE: `${root}/pid`, ...arrange.environment },
 			os: process.platform === "darwin" ? "macOS" : "Linux",
 			pathPrepends: [],
+			setupEnvironment: {},
 		};
 		const log: Array<LogLine> = [];
 		const recorder = Logger.make<unknown, void>(({ logLevel, message }) => {
@@ -497,6 +498,7 @@ describe("runOperation in an action process", () => {
 							environment: { ...base, PIDFILE: `${root}/pid` },
 							os: process.platform === "darwin" ? "macOS" : "Linux",
 							pathPrepends: [],
+							setupEnvironment: {},
 						},
 						resultFile: `${root}/result.json`,
 					};

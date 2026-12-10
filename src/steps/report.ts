@@ -15,7 +15,7 @@
  */
 
 import { ActionOutputs } from "@effected/github-actions";
-import { Data, Effect, Option } from "effect";
+import { Data, Effect } from "effect";
 import { Reporter } from "../bot/reporter.js";
 import type { Plan } from "../contract/plan.js";
 import type { RunResult } from "../contract/result.js";
@@ -60,21 +60,13 @@ export const reportPlanFailure = (failure: PlanFailure): Effect.Effect<void, nev
  * `result`. Never fails.
  *
  * @remarks
- * Operation names come from the plan; with `Option.none()` (the plan was never
- * obtained) the summary names operations by id.
+ * Operation names come from the plan. A run whose plan was never obtained has
+ * no result to report (see {@link reportPlanFailure}).
  */
-export const report = (
-	result: RunResult,
-	plan: Option.Option<Plan>,
-): Effect.Effect<void, never, ActionOutputs | Reporter> =>
+export const report = (result: RunResult, plan: Plan): Effect.Effect<void, never, ActionOutputs | Reporter> =>
 	Effect.gen(function* () {
 		const reporter = yield* Reporter;
-		const names = Object.fromEntries(
-			Option.match(plan, {
-				onNone: () => [],
-				onSome: (value) => value.operations.map((operation) => [operation.id, operation.name] as const),
-			}),
-		);
+		const names = Object.fromEntries(plan.operations.map((operation) => [operation.id, operation.name] as const));
 		yield* writeSummary(buildRunSummary(result, names));
 		yield* reporter.emit({ type: "run-finished", result });
 	});

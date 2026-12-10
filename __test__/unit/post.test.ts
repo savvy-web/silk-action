@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import { Action, ActionState, ActionStateError } from "@effected/github-actions";
+import { Action, ActionEnvironment, ActionState, ActionStateError } from "@effected/github-actions";
 import { Effect, Exit, Layer, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { post } from "../../src/post.js";
@@ -9,6 +9,10 @@ import { STATE_KEYS, StartTimeState } from "../../src/state.js";
 import type { ActionStateRecording, LogLine } from "../utils/doubles.js";
 import { actionStateTestLayer, captureLogger } from "../utils/doubles.js";
 
+/** The runner `seedCache`'s state was written on: Linux, X64, and the home its store directory is under. */
+const runnerEnvironment = (over: Readonly<Record<string, string>> = {}) =>
+	ActionEnvironment.layerTest({ RUNNER_OS: "Linux", RUNNER_ARCH: "X64", HOME: "/home/runner", ...over });
+
 /**
  * `debug`: run at the `Debug` minimum level, as `Action.run` does under `RUNNER_DEBUG=1`. `cache` is the dependency
  * cache; left out it is the double that dies on any call, so a test that does not mean to save proves it did not.
@@ -17,12 +21,15 @@ const runPost = (
 	state: Layer.Layer<ActionState>,
 	debug = false,
 	cache: Layer.Layer<DependencyCache> = DependencyCache.layerTest(),
+	environment: Layer.Layer<ActionEnvironment> = runnerEnvironment(),
 ) =>
 	Effect.gen(function* () {
 		const lines: Array<LogLine> = [];
 		const exit = yield* Effect.exit(
 			post.pipe(
-				Effect.provide(Layer.mergeAll(state, cache, captureLogger(lines), debug ? Action.layerStepDebug : Layer.empty)),
+				Effect.provide(
+					Layer.mergeAll(state, cache, environment, captureLogger(lines), debug ? Action.layerStepDebug : Layer.empty),
+				),
 			),
 		);
 		return { exit, lines };
@@ -206,5 +213,105 @@ describe("post", () => {
 				assert.isTrue(lines.some((line) => line.level === "Warn" && line.message.includes("Post-action warning")));
 			}),
 		);
+
+		// What a plan's command can reach: it can print `::save-state` or write the step's state file, so the state `post`
+		// reads is only trusted when it is the shape `main` writes for this runner. Anything else is one warning and no save.
+		describe("state main did not write", () => {
+			const FOREIGN =
+				"Dependency cache: not saved, the recorded state is not one this action wrote. Nothing was saved.";
+
+			/** `main`'s state with fields replaced, as a command could have republished it. */
+			const forge = (recording: ActionStateRecording, fields: Record<string, unknown>) =>
+				Effect.gen(function* () {
+					const genuine = yield* Schema.encodeUnknownEffect(DependencyCacheState)(
+						new DependencyCacheState({
+							paths: ["/home/runner/.local/share/pnpm/store"],
+							key: "deps-store-linux-x64-pnpm@12.10.1-new",
+							exact: false,
+							installed: true,
+						}),
+					);
+					recording.entries.set(STATE_KEYS.dependencyCache, JSON.stringify({ ...genuine, ...fields }));
+				});
+
+			/** Runs `post` over the recorded state with a cache that records what it is asked to save. */
+			const refused = (recording: ActionStateRecording, environment = runnerEnvironment()) =>
+				Effect.gen(function* () {
+					const saves: Array<DependencyCacheState> = [];
+					const result = yield* runPost(
+						actionStateTestLayer(recording),
+						false,
+						DependencyCache.layerTest({
+							save: (saved) =>
+								Effect.sync(() => {
+									saves.push(saved);
+									return { _tag: "Saved", key: saved.key, result: "written" } as const;
+								}),
+						}),
+						environment,
+					);
+					return { ...result, saves };
+				});
+
+			for (const [name, fields] of [
+				["another directory under another key", { paths: ["/home/runner/.ssh"], key: "setup-node-linux-x64-anything" }],
+				["the real store under a key that is not a store key", { key: "setup-node-linux-x64-anything" }],
+				["another directory under a store key", { paths: ["/home/runner/work"] }],
+				["a second path beside the store", { paths: ["/home/runner/.local/share/pnpm/store", "/home/runner/.ssh"] }],
+				["another architecture's key", { key: "deps-store-linux-arm64-pnpm@12.10.1-new" }],
+			] as const) {
+				it.effect(`${name} is one warning and no save`, () =>
+					Effect.gen(function* () {
+						const recording: ActionStateRecording = { entries: new Map() };
+						yield* forge(recording, fields);
+						const { exit, lines, saves } = yield* refused(recording);
+						assert.isTrue(Exit.isSuccess(exit));
+						assert.deepStrictEqual(saves, []);
+						assert.deepStrictEqual(
+							lines.filter((line) => line.level === "Warn").map((line) => line.message),
+							[FOREIGN],
+						);
+						// Foreign text is not echoed.
+						for (const line of lines) {
+							assert.notInclude(line.message, ".ssh");
+							assert.notInclude(line.message, "anything");
+						}
+					}),
+				);
+			}
+
+			it.effect("the control: the state main wrote on this runner is saved, with no warning", () =>
+				Effect.gen(function* () {
+					const recording: ActionStateRecording = { entries: new Map() };
+					yield* forge(recording, {});
+					const { exit, lines, saves } = yield* refused(recording);
+					assert.isTrue(Exit.isSuccess(exit));
+					assert.strictEqual(saves.length, 1);
+					assert.isFalse(lines.some((line) => line.level === "Warn"));
+				}),
+			);
+
+			for (const [name, environment] of [
+				["no HOME", runnerEnvironment({ HOME: "" })],
+				["an unsupported RUNNER_OS", runnerEnvironment({ RUNNER_OS: "Windows" })],
+				["an unsupported RUNNER_ARCH", runnerEnvironment({ RUNNER_ARCH: "ARM" })],
+			] as const) {
+				it.effect(`${name}: nothing can be checked, so nothing is saved, with one warning`, () =>
+					Effect.gen(function* () {
+						const recording: ActionStateRecording = { entries: new Map() };
+						yield* forge(recording, {});
+						const { exit, lines, saves } = yield* refused(recording, environment);
+						assert.isTrue(Exit.isSuccess(exit));
+						assert.deepStrictEqual(saves, []);
+						assert.deepStrictEqual(
+							lines.filter((line) => line.level === "Warn").map((line) => line.message),
+							[
+								"Dependency cache: not saved, the runner or its HOME could not be read, so the recorded state could not be checked.",
+							],
+						);
+					}),
+				);
+			}
+		});
 	});
 });

@@ -58,6 +58,8 @@ export interface OperationContext {
 	readonly os: string;
 	/** Directories the setup phase put in front of the command's `PATH`, first wins; empty when there was no setup. */
 	readonly pathPrepends: ReadonlyArray<string>;
+	/** Variables the setup phase adds to the command's environment; the operation's own `env` wins over them. Empty when there was no setup. */
+	readonly setupEnvironment: Readonly<Record<string, string>>;
 }
 
 /** How an operation ended, before its duration is known. */
@@ -77,7 +79,7 @@ const execute = (operation: RunOperation, context: OperationContext) =>
 				base: context.environment,
 				platform: platformOf(context.os),
 				files,
-				extra: operation.env ?? {},
+				extra: { ...context.setupEnvironment, ...operation.env },
 				pathPrepends: context.pathPrepends,
 			});
 			const command = inheritedCommand("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", operation.command], {

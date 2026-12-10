@@ -232,7 +232,7 @@
 										"miss",
 										"off"
 									],
-									"description": "How the cache served the install: exact, a partial restore from another namespace, a miss, or off when the plan named no cache."
+									"description": "How the cache served the install: exact (the store of this very key), partial (any other hit: an older store of the same identity, as after a lockfile change, or one from another namespace, or a hit the service did not name), miss (nothing restored, and also a restore that failed or a store that could not be placed because HOME is not set), or off when the plan named no cache."
 								}
 							},
 							"required": [
@@ -406,7 +406,7 @@
 			],
 			"additionalProperties": false,
 			"title": "Silk plan event",
-			"description": "An event the silk-action executor posts to the bot while a plan runs. It carries ids, conclusions, exit codes and durations, never command output.\nhttps://github.com/savvy-web/silk-action"
+			"description": "An event the silk-action executor posts to the bot while a plan runs. It carries ids, conclusions, exit codes and durations, and run-finished carries the run result, which names what setup did by name, version and closed words. It never carries command output.\nhttps://github.com/savvy-web/silk-action"
 		}
 	}
 }

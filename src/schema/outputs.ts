@@ -19,7 +19,7 @@ export const OUTPUT_NAMES = ["conclusion", "result"] as const;
 export type OutputName = (typeof OUTPUT_NAMES)[number];
 
 /**
- * Publishes every `action.yml` output exactly once, from a run result.
+ * Publishes every `action.yml` output once per call, from a run result.
  *
  * @remarks
  * `conclusion` is a flat string via `set`; `result` is the structured contract

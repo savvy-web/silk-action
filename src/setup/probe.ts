@@ -5,8 +5,8 @@
  * @remarks
  * The one probe the setup phase's components share (a runtime's and a package
  * manager's). `<file> --version` runs by absolute path with the action's
- * inputs, state, credentials and runner command files (`GITHUB_OUTPUT`,
- * `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_STATE`, `GITHUB_STEP_SUMMARY`) removed
+ * inputs, state, credentials and runner command files (the kit's
+ * `ChildEnv.runnerFiles`: the output, environment, path, state, step summary and attestation files) removed
  * from its environment (the kit's `ChildEnv.actionAndStepPrivate`). A binary that
  * has not yet been vouched for has no business with the step's outputs, state,
  * environment or `PATH`, so it is given none at all, not throwaway ones (a plan's

@@ -1,6 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 import { ActionOutputs, RunnerFileWriteError } from "@effected/github-actions";
-import { Effect, Layer, Option } from "effect";
+import { Effect, Layer } from "effect";
 import type { PlanEvent } from "../../../src/contract/event.js";
 import { PlanIdentity, ResultIdentity } from "../../../src/contract/identity.js";
 import { Plan, RunOperation } from "../../../src/contract/plan.js";
@@ -34,7 +34,7 @@ describe("report", () => {
 		Effect.gen(function* () {
 			const recording: ActionOutputsRecording = { sets: [], summaries: [] };
 			const events: Array<PlanEvent> = [];
-			yield* report(result, Option.some(plan)).pipe(
+			yield* report(result, plan).pipe(
 				Effect.provide(Layer.mergeAll(actionOutputsTestLayer(recording), reporterRecordingLayer(events))),
 			);
 			assert.strictEqual(recording.summaries.length, 1);
@@ -49,20 +49,6 @@ describe("report", () => {
 		}),
 	);
 
-	it.effect("names the operations by id when the plan was never obtained", () =>
-		Effect.gen(function* () {
-			const recording: ActionOutputsRecording = { sets: [], summaries: [] };
-			const events: Array<PlanEvent> = [];
-			yield* report(result, Option.none()).pipe(
-				Effect.provide(Layer.mergeAll(actionOutputsTestLayer(recording), reporterRecordingLayer(events))),
-			);
-			const summary = recording.summaries[0] ?? "";
-			assert.include(summary, "`a`");
-			assert.include(summary, "`b`");
-			assert.strictEqual(events.length, 1);
-		}),
-	);
-
 	it.effect("a summary write failure is a warning and run-finished is still emitted", () =>
 		Effect.gen(function* () {
 			const lines: Array<LogLine> = [];
@@ -70,7 +56,7 @@ describe("report", () => {
 			const failing = ActionOutputs.layerTest({
 				summary: () => Effect.fail(new RunnerFileWriteError({ file: "GITHUB_STEP_SUMMARY" })),
 			});
-			yield* report(result, Option.some(plan)).pipe(
+			yield* report(result, plan).pipe(
 				Effect.provide(Layer.mergeAll(failing, reporterRecordingLayer(events), captureLogger(lines))),
 			);
 			const warnings = lines.filter((line) => line.level === "Warn");
@@ -85,7 +71,7 @@ describe("report", () => {
 		Effect.gen(function* () {
 			const recording: ActionOutputsRecording = { sets: [], summaries: [] };
 			const empty = new RunResult({ ...result, operations: [], conclusion: "failure" });
-			yield* report(empty, Option.none()).pipe(
+			yield* report(empty, plan).pipe(
 				Effect.provide(Layer.mergeAll(actionOutputsTestLayer(recording), reporterRecordingLayer([]))),
 			);
 			assert.deepStrictEqual(recording.summaries, ["## Silk: failure"]);

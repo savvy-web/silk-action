@@ -105,7 +105,10 @@ export interface RunBundleOptions {
 	readonly inputs: Readonly<Record<string, string>>;
 	/** Extra runner variables (`RUNNER_DEBUG`, `ACTIONS_ID_TOKEN_REQUEST_URL`, …); these win over the harness's own. */
 	readonly runner?: Readonly<Record<string, string>>;
-	/** Runner variables to leave out entirely (unset, not empty), after the harness's and `runner`'s are applied. */
+	/**
+	 * Runner variables to leave out entirely (unset, not empty), after the harness's and `runner`'s are applied. A name
+	 * the run does not have throws, and so does `RUNNER_TOOL_CACHE` or `RUNNER_ARCH` with `toolCache` (it reads both).
+	 */
 	readonly unset?: ReadonlyArray<string>;
 	/**
 	 * Sends `SIGINT` to the `main` process once this file exists and is not empty (polled every 50 ms), if
@@ -121,6 +124,12 @@ export interface RunBundleOptions {
 	 * empty otherwise, so a plan with `setup.runtimes` downloads them.
 	 */
 	readonly toolCache?: ReadonlyArray<ToolCacheEntry>;
+	/**
+	 * Republishes to `post` what `main`'s stdout saved with the workflow command `::save-state name=<key>::<value>`,
+	 * after what `GITHUB_STATE` held, as the runner still does with that deprecated command. For a test that plays a
+	 * plan's command forging the state `post` reads; off otherwise, so no other run depends on it.
+	 */
+	readonly honorStdoutSaveState?: boolean;
 	/** Counts each phase's stdout bytes without keeping them, for a command that writes tens of megabytes. */
 	readonly discardStdout?: boolean;
 	/**
@@ -386,6 +395,14 @@ export const runBundleAsync = async (options: RunBundleOptions): Promise<ActionR
 			...options.inputs,
 		};
 		for (const name of options.unset ?? []) {
+			// A name that is not there is a typo, or a variable the harness never sets: either way the line proves nothing.
+			if (!Object.hasOwn(base, name)) {
+				throw new Error(`runBundleAsync: unset names ${name}, which the run does not have`);
+			}
+			// The tool cache is seeded from these two after the unset, so removing either would seed the wrong place.
+			if (options.toolCache !== undefined && (name === "RUNNER_TOOL_CACHE" || name === "RUNNER_ARCH")) {
+				throw new Error(`runBundleAsync: ${name} cannot be unset in a run that seeds the tool cache`);
+			}
 			delete base[name];
 		}
 		if (options.toolCache !== undefined) {
@@ -394,6 +411,12 @@ export const runBundleAsync = async (options: RunBundleOptions): Promise<ActionR
 		const main = await runPhase(directory, "main", join(options.distDir, "main.js"), base, options);
 		const republished: Record<string, string> = {};
 		for (const [key, value] of Object.entries(main.state)) republished[`STATE_${key}`] = value;
+		if (options.honorStdoutSaveState === true) {
+			for (const line of main.stdout.split("\n")) {
+				const saved = /^::save-state name=([^:]+)::(.*)$/u.exec(line);
+				if (saved?.[1] !== undefined) republished[`STATE_${saved[1]}`] = saved[2] ?? "";
+			}
+		}
 		const post = await runPhase(
 			directory,
 			"post",

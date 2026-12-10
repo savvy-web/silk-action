@@ -235,11 +235,14 @@ const isDebugInputs = (line: LogLine) => line.level === "Debug" && line.message.
  * that prints `v22.11.0`), with the temp files a command can write to for the
  * test to read back.
  */
-const runStaged = (build: (paths: { readonly pathFile: string; readonly versionFile: string }) => Plan) =>
+const runStaged = (
+	build: (paths: { readonly pathFile: string; readonly versionFile: string }) => Plan,
+	script = versionScript("node", "22.11.0"),
+) =>
 	Effect.scoped(
 		Effect.gen(function* () {
 			const fs = yield* FileSystem.FileSystem;
-			const staged = yield* stageRuntime("node", versionScript("node", "22.11.0"));
+			const staged = yield* stageRuntime("node", script);
 			const out = yield* fs.makeTempDirectoryScoped({ prefix: "silk-program-out-" });
 			const paths = { pathFile: `${out}/path`, versionFile: `${out}/version` };
 			const calls: Array<ProvisionCall> = [];
@@ -352,19 +355,23 @@ describe("program", () => {
 		// result: with a bot that is down, `run-finished` can spend its whole
 		// delivery budget retrying, and a cancel in that window must not leave the
 		// baseline in place of a finished result.
-		const paths: ReadonlyArray<readonly [string, Arrangement]> = [
-			["a successful run", { plan: planOf([op("a", "true")], withCheckout) }],
+		// `writes` is how many outputs each path writes, a `conclusion` and a `result` per publication: the baseline, an
+		// interim result after the plan (and after the checkout when it landed), and the final one. A duplicated final
+		// pair would pass a lower bound.
+		const paths: ReadonlyArray<readonly [string, Arrangement, number]> = [
+			["a successful run", { plan: planOf([op("a", "true")], withCheckout) }, 8],
 			[
 				"a checkout failure",
 				{
 					plan: planOf([op("a", "true")], withCheckout),
 					checkout: Checkout.recording(new CheckoutRefNotFoundError({ ref: REF })),
 				},
+				6,
 			],
-			["a failed operation (RunFailedError)", { plan: planOf([op("a", "exit 1")]) }],
-			["an unsupported runner", { plan: planOf([op("a", "true")]), runner: { RUNNER_OS: "Windows" } }],
+			["a failed operation (RunFailedError)", { plan: planOf([op("a", "exit 1")]) }, 6],
+			["an unsupported runner", { plan: planOf([op("a", "true")]), runner: { RUNNER_OS: "Windows" } }, 6],
 		];
-		for (const [name, arrangement] of paths) {
+		for (const [name, arrangement, writes] of paths) {
 			it.live(name, () =>
 				Effect.gen(function* () {
 					const { events, atRunFinished, outputs } = yield* runProgram(arrangement);
@@ -372,7 +379,7 @@ describe("program", () => {
 					const written = atRunFinished[0] ?? [];
 					// Pairs of `conclusion` and `result`: the baseline first, any interim
 					// results, and the final pair last, all already recorded.
-					assert.isAtLeast(written.length, 4);
+					assert.strictEqual(written.length, writes);
 					assert.deepStrictEqual(
 						written.map((entry) => entry.name),
 						written.map((_, index) => (index % 2 === 0 ? "conclusion" : "result")),
@@ -698,6 +705,47 @@ describe("program", () => {
 		}),
 	);
 
+	// A plan with `setup` whose run ends before the setup phase must not reach it: nothing is installed for a plan
+	// that cannot run, and no phase after the failed one is recorded.
+	it.live("a plan with setup whose checkout fails never reaches the setup phase: nothing is installed", () =>
+		Effect.gen(function* () {
+			const calls: Array<ProvisionCall> = [];
+			const { exit, outputs, groups } = yield* runProgram({
+				plan: planOf([op("a", "true")], { ...withCheckout, ...withSetup }),
+				checkout: Checkout.recording(new CheckoutRefNotFoundError({ ref: REF })),
+				installer: recordingInstaller(
+					calls,
+					() => new ToolInstallerError({ reason: "downloadFailed", subject: "node" }),
+				),
+			});
+			assert.instanceOf(failureOf(exit), CheckoutStepError);
+			assert.deepStrictEqual(calls, []);
+			assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "checkout:failure"]);
+			assert.isUndefined(resultPayload(outputs).setup);
+			assert.deepStrictEqual(groups, ["Plan", "Checkout"]);
+		}),
+	);
+
+	it.live("a plan with setup on a refused runner never reaches the checkout or the setup phase", () =>
+		Effect.gen(function* () {
+			const calls: Array<ProvisionCall> = [];
+			const { exit, outputs, checkout, groups } = yield* runProgram({
+				runner: { RUNNER_OS: "Windows" },
+				plan: planOf([op("a", "true")], { ...withCheckout, ...withSetup }),
+				installer: recordingInstaller(
+					calls,
+					() => new ToolInstallerError({ reason: "downloadFailed", subject: "node" }),
+				),
+			});
+			assert.instanceOf(failureOf(exit), UnsupportedRunnerError);
+			assert.deepStrictEqual(calls, []);
+			assert.strictEqual(checkout.checkouts().length, 0);
+			assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "operations:failure"]);
+			assert.isUndefined(resultPayload(outputs).setup);
+			assert.deepStrictEqual(groups, ["Plan"]);
+		}),
+	);
+
 	for (const name of ["GITHUB_WORKSPACE", "RUNNER_TEMP"]) {
 		it.live(`an unreadable ${name} fails the operations phase with every operation skipped`, () =>
 			Effect.gen(function* () {
@@ -892,6 +940,19 @@ describe("program", () => {
 				}),
 			);
 
+			// `--version` alone cannot tell the staged node from a real Node 22.11.0 on the machine running the suite, so
+			// the staged one answers anything else with a marker no real node prints, and the operation runs it.
+			it.live("an operation that runs node (not only asks its version) runs the installed one", () =>
+				Effect.gen(function* () {
+					const { exit, version } = yield* runStaged(
+						(paths) => planOf([op("a", `node -e 1 > '${paths.versionFile}'`)], { setup: SETUP_NODE }),
+						"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'v22.11.0\\n'; else printf 'FAKE-NODE-RAN\\n'; fi\n",
+					);
+					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+					assert.strictEqual(version, "FAKE-NODE-RAN\n");
+				}),
+			);
+
 			it.live("a plan without a setup puts nothing in front of PATH", () =>
 				Effect.gen(function* () {
 					const { path, outputs } = yield* runStaged((paths) =>
@@ -1051,7 +1112,7 @@ describe("program", () => {
 								[
 									op(
 										"a",
-										`printf 'operation\\n' >> '${out}/order' && cat marker > '${out}/seen' && pwd -P > '${out}/opcwd'`,
+										`printf 'operation\\n' >> '${out}/order' && cat marker > '${out}/seen' && pwd -P > '${out}/opcwd' && printf '%s|%s' "$PNPM_CONFIG_STORE_DIR" "$pnpm_config_store_dir" > '${out}/storeenv'`,
 									),
 								],
 								{
@@ -1072,6 +1133,7 @@ describe("program", () => {
 							seen: yield* read("seen"),
 							cwd: yield* read("cwd"),
 							operationCwd: yield* read("opcwd"),
+							storeEnv: yield* read("storeenv"),
 						};
 					}),
 				).pipe(Effect.provide(NodeServices.layer));
@@ -1209,6 +1271,46 @@ describe("program", () => {
 					}),
 			);
 
+			it.live(
+				"the install and the operations are told the same store: a command that runs pnpm does not open a second one",
+				() =>
+					Effect.gen(function* () {
+						const store = "/home/runner/.local/share/pnpm/store";
+						const recordsStore = (out: string) =>
+							`${installing(out)}\nprintf '%s|%s' "$PNPM_CONFIG_STORE_DIR" "$pnpm_config_store_dir" > '${out}/installenv'`;
+						const cache = DependencyCache.layerTest({
+							restore: (request) =>
+								Effect.succeed({
+									outcome: "miss",
+									state: Option.some(
+										new DependencyCacheState({
+											paths: [request.store],
+											key: "deps-store-linux-x64-pnpm@12.10.1-new",
+											exact: false,
+											installed: false,
+										}),
+									),
+									matched: Option.none(),
+									problem: Option.none(),
+								}),
+						});
+						const { exit, storeEnv } = yield* runWithInstall(recordsStore, {
+							cache: new PlanCache({ write: "deps", read: [] }),
+							dependencyCache: cache,
+						});
+						assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+						assert.strictEqual(storeEnv, `${store}|${store}`);
+					}),
+			);
+
+			it.live("a plan with no cache tells the operations nothing about the store", () =>
+				Effect.gen(function* () {
+					const { exit, storeEnv } = yield* runWithInstall(installing);
+					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+					assert.strictEqual(storeEnv, "|");
+				}),
+			);
+
 			it.live("a restore that goes wrong is a warning and the run still succeeds", () =>
 				Effect.gen(function* () {
 					const cache = DependencyCache.layerTest({
@@ -1235,14 +1337,15 @@ describe("program", () => {
 		it.live("an unsupported RUNNER_ARCH fails the setup phase and names the value", () =>
 			Effect.gen(function* () {
 				const { exit, outputs, events } = yield* runProgram({
-					runner: { RUNNER_ARCH: "ARM" },
+					runner: { RUNNER_ARCH: "S390X" },
 					plan: planOf([op("a", "true")], withSetup),
 				});
 				const error = failureOf(exit);
 				assert.instanceOf(error, SetupStepError);
 				if (error instanceof SetupStepError) {
 					assert.strictEqual(error.cause.component, "host");
-					assert.include(error.message, "ARM");
+					// The quoted value, which the message's fixed text ("X64 and ARM64") cannot supply.
+					assert.include(error.message, '"S390X"');
 				}
 				assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "setup:failure"]);
 				assert.deepStrictEqual(resultPayload(outputs).setup, { runtimes: [] });

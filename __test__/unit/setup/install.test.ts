@@ -3,10 +3,13 @@ import { assert, describe, it } from "@effect/vitest";
 import type { Layer, Scope } from "effect";
 import { Cause, Duration, Effect, Exit, Fiber, FileSystem, Option } from "effect";
 import { SetupInstall } from "../../../src/contract/setup.js";
+import { formatCommandLine } from "../../../src/format.js";
 import { SetupError } from "../../../src/setup/error.js";
 import { installCommand, installDependencies } from "../../../src/setup/install.js";
 import type { InstalledPackageManager } from "../../../src/setup/package-manager.js";
 import type { InstalledRuntime } from "../../../src/setup/runtimes.js";
+import type { LogLine } from "../../utils/doubles.js";
+import { captureLogger } from "../../utils/doubles.js";
 import { stageManager } from "../../utils/package-manager.js";
 import { stageRuntime } from "../../utils/runtimes.js";
 
@@ -388,12 +391,30 @@ describe("installDependencies", () => {
 		),
 	);
 
-	it.live("a workspace that is not there fails and says the install could not be started", () =>
+	it.live(
+		"logs the command line before it runs, in the form a command's line has, and a failure names the same line",
+		() =>
+			live(
+				Effect.gen(function* () {
+					const a = yield* arrange({ script: (out) => `${recording(out)}\nexit 3` });
+					const logged: Array<LogLine> = [];
+					const exit = yield* Effect.exit(call(a).pipe(Effect.provide(captureLogger(logged))));
+					const line = installCommand("pnpm", a.install).join(" ");
+					assert.deepStrictEqual(
+						logged.filter((entry) => entry.level === "Info").map((entry) => entry.message),
+						[formatCommandLine(line)],
+					);
+					assert.include(installErrorOf(exit).message, `\`${line}\``);
+				}),
+			),
+	);
+
+	it.live("a workspace that is not there fails and says the install could not be run", () =>
 		live(
 			Effect.gen(function* () {
 				const a = yield* arrange({ workspaceExists: false });
 				const message = installErrorOf(yield* Effect.exit(call(a))).message;
-				assert.include(message, "could not be started");
+				assert.include(message, "could not be run");
 				assert.include(message, "pnpm install --frozen-lockfile");
 				assert.notInclude(message, a.workspace);
 			}),
@@ -411,10 +432,15 @@ describe("installDependencies", () => {
 					});
 					const fiber = yield* Effect.forkChild(call(a, { killGrace: Duration.millis(300) }));
 					// The script writes its pid after it ignores SIGTERM, so interrupting once the file exists cannot beat the trap.
-					for (let attempt = 0; attempt < 400 && !(yield* a.fs.exists(`${a.out}/pid`)); attempt++) {
+					// The shell creates the file before it writes the pid, so wait for a non-empty file, not for the file.
+					const readPid = a.fs.readFileString(`${a.out}/pid`).pipe(
+						Effect.map((text) => text.trim()),
+						Effect.orElseSucceed(() => ""),
+					);
+					for (let attempt = 0; attempt < 400 && (yield* readPid) === ""; attempt++) {
 						yield* sleepReal(25);
 					}
-					const pid = Number((yield* a.fs.readFileString(`${a.out}/pid`)).trim());
+					const pid = Number(yield* readPid);
 					assert.isAbove(pid, 1);
 					yield* Effect.addFinalizer(() =>
 						Effect.sync(() => {

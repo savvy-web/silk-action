@@ -3,8 +3,9 @@
  * `run-finished` event, the `result` output and the job summary.
  *
  * @remarks
- * Ids, conclusions, exit codes, durations and the checked-out ref and sha only.
- * No field here carries command output: the runner masks secrets in its own
+ * Ids, conclusions, exit codes, durations, the checked-out ref and sha, and the names, versions and closed
+ * words of what setup did (the package manager's integrity as the plan gave it, `verified`, the install's mode and
+ * cache outcome) only. No field here carries command output: the runner masks secrets in its own
  * log but cannot mask a body this action posts elsewhere, so output never
  * leaves the runner.
  *
@@ -91,7 +92,7 @@ const SetupResult = Schema.Struct({
 			ignoreScripts: Schema.Boolean.annotate({ description: "Whether lifecycle scripts were skipped." }),
 			cache: Schema.Literals(["exact", "partial", "miss", "off"]).annotate({
 				description:
-					"How the cache served the install: exact, a partial restore from another namespace, a miss, or off when the plan named no cache.",
+					"How the cache served the install: exact (the store of this very key), partial (any other hit: an older store of the same identity, as after a lockfile change, or one from another namespace, or a hit the service did not name), miss (nothing restored, and also a restore that failed or a store that could not be placed because HOME is not set), or off when the plan named no cache.",
 			}),
 		}).annotate({ description: "The dependency install that finished." }),
 	).annotateKey({ description: "Absent when none was named or it did not finish." }),

@@ -554,8 +554,8 @@ describe("dist/ run as the runner runs it", () => {
 						distDir,
 						inputs: runnerInputs({ plan: JSON.stringify(cachedPlan([{ id: "seen", command: "cat installed" }])) }),
 						toolCache: [...seeded, seededPnpm("12.10.1", "store")],
+						// The harness never sets `ACTIONS_RESULTS_URL` or `ACTIONS_RUNTIME_TOKEN`, so no cache service is reachable.
 						runner: { HOME: home, GITHUB_WORKSPACE: workspace },
-						unset: ["ACTIONS_RESULTS_URL", "ACTIONS_RUNTIME_TOKEN"],
 					});
 					assert.strictEqual(run.main.status, 0, run.main.stdout + run.main.stderr);
 					const result = await resultOf(run, "setup, cache without a backend");
@@ -646,6 +646,46 @@ describe("dist/ run as the runner runs it", () => {
 					await service.close();
 				}
 			}, 90_000);
+
+			it("a plan's command that forges the cache state gets nothing saved: post refuses it with one warning and exits 0", async () => {
+				const service = await startFakeCache();
+				try {
+					await scratch(async ({ home, workspace }) => {
+						// A directory worth stealing, and the state a command would print to have `post` save it: a valid shape
+						// naming another directory under a key another workflow of the repository restores.
+						mkdirSync(join(home, "forged"));
+						writeFileSync(join(home, "forged", "secret"), "do not archive");
+						const forged = JSON.stringify({
+							paths: [join(home, "forged")],
+							key: "setup-node-linux-x64-anything",
+							exact: false,
+							installed: true,
+						});
+						const run = await runBundleAsync({
+							distDir,
+							inputs: runnerInputs({
+								plan: JSON.stringify(
+									planOf([{ id: "forge", command: `echo '::save-state name=dependencyCache::${forged}'` }]),
+								),
+							}),
+							runner: { HOME: home, GITHUB_WORKSPACE: workspace, ...service.runnerEnv },
+							honorStdoutSaveState: true,
+						});
+						assert.strictEqual(run.main.status, 0, run.main.stdout + run.main.stderr);
+						assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+						assert.deepStrictEqual(warningsOf(run), [
+							"::warning::Dependency cache: not saved, the recorded state is not one this action wrote. Nothing was saved.",
+						]);
+						// Nothing reached the service: no reserve, no upload, no lookup.
+						assert.deepStrictEqual(service.calls(), []);
+						assert.deepStrictEqual(service.entries(), []);
+						assert.notInclude(run.post.stdout + run.post.stderr, "setup-node-linux-x64-anything");
+						assert.notInclude(run.post.stdout + run.post.stderr, join(home, "forged"));
+					});
+				} finally {
+					await service.close();
+				}
+			}, 60_000);
 
 			it("a key the service already holds is saved as exists: the post line says nothing was written", async () => {
 				const service = await startFakeCache();
@@ -1039,6 +1079,34 @@ describe("the runner harness", () => {
 			for (const pid of pids) if (alive(pid)) process.kill(pid, "SIGKILL");
 			rmSync(directory, { recursive: true, force: true });
 		}
+	}, 30_000);
+
+	it("refuses an unset of a name the run does not have, and of what the tool cache is seeded from", async () => {
+		const inputs = runnerInputs({ plan: JSON.stringify(planOf([{ id: "hello", command: "true" }])) });
+		let thrown: unknown;
+		try {
+			await runBundleAsync({ distDir, inputs, unset: ["ACTIONS_RUNTIME_TOKEN"] });
+		} catch (error) {
+			thrown = error;
+		}
+		assert.include(String(thrown), "ACTIONS_RUNTIME_TOKEN");
+		for (const name of ["RUNNER_TOOL_CACHE", "RUNNER_ARCH"]) {
+			thrown = undefined;
+			try {
+				await runBundleAsync({
+					distDir,
+					inputs,
+					unset: [name],
+					toolCache: [{ tool: "node", version: "1.0.0", files: {} }],
+				});
+			} catch (error) {
+				thrown = error;
+			}
+			assert.include(String(thrown), "cannot be unset");
+		}
+		// The control: a name the run has is unset.
+		const run = await runBundleAsync({ distDir, inputs, unset: ["RUNNER_ARCH"] });
+		assert.strictEqual(run.main.status, 0, run.main.stdout + run.main.stderr);
 	}, 30_000);
 
 	it("gives each run its own workspace and removes it afterwards", async () => {

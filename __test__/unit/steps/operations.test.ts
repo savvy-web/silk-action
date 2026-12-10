@@ -43,7 +43,12 @@ interface Observed {
 	readonly trail: ReadonlyArray<string>;
 }
 
-const arrange = (subject: Plan, os = "Linux", pathPrepends: ReadonlyArray<string> = []) =>
+const arrange = (
+	subject: Plan,
+	os = "Linux",
+	pathPrepends: ReadonlyArray<string> = [],
+	setupEnvironment: Readonly<Record<string, string>> = {},
+) =>
 	Effect.gen(function* () {
 		const fs = yield* FileSystem.FileSystem;
 		const root = yield* fs.makeTempDirectoryScoped({ prefix: "silk-ops-" });
@@ -55,6 +60,7 @@ const arrange = (subject: Plan, os = "Linux", pathPrepends: ReadonlyArray<string
 			environment: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
 			os,
 			pathPrepends,
+			setupEnvironment,
 		};
 		const events: Array<PlanEvent> = [];
 		const trail: Array<string> = [];
@@ -107,6 +113,35 @@ describe("runOperations PATH", () => {
 				const segments = seen.split(":");
 				assert.deepStrictEqual(segments.slice(0, 2), ["/silk-first", "/silk-second"]);
 				assert.strictEqual(seen, `/silk-first:/silk-second:${process.env.PATH ?? "/usr/bin:/bin"}`);
+			}).pipe(Effect.provide(NodeServices.layer)),
+		),
+	);
+});
+
+describe("runOperations environment from setup", () => {
+	/** An operation that writes `NAME` and `OTHER` as the command saw them. */
+	const reading = (env?: Readonly<Record<string, string>>) =>
+		plan([{ ...op("a", 'printf "%s|%s" "$NAME" "$OTHER" > "$PWD/seen"'), ...(env === undefined ? {} : { env }) }]);
+
+	it.live("a command sees what setup added, and a plan's own env wins over it", () =>
+		Effect.scoped(
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const added = { NAME: "from-setup", OTHER: "from-setup" };
+				const plain = yield* arrange(reading(), "Linux", [], added);
+				assert.strictEqual(yield* fs.readFileString(`${plain.root}/workspace/seen`), "from-setup|from-setup");
+				const overridden = yield* arrange(reading({ NAME: "from-plan" }), "Linux", [], added);
+				assert.strictEqual(yield* fs.readFileString(`${overridden.root}/workspace/seen`), "from-plan|from-setup");
+			}).pipe(Effect.provide(NodeServices.layer)),
+		),
+	);
+
+	it.live("with nothing added a command sees nothing", () =>
+		Effect.scoped(
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const none = yield* arrange(reading());
+				assert.strictEqual(yield* fs.readFileString(`${none.root}/workspace/seen`), "|");
 			}).pipe(Effect.provide(NodeServices.layer)),
 		),
 	);

@@ -64,7 +64,7 @@
 import type { ActionCacheError } from "@effected/github-actions";
 import { ActionCache, CacheKey } from "@effected/github-actions";
 import { PackageManagerCache } from "@effected/npm";
-import { Context, Duration, Effect, FileSystem, Layer, Option, Path, Result, Schema } from "effect";
+import { Array as Arr, Context, Duration, Effect, FileSystem, Layer, Option, Path, Result, Schema } from "effect";
 import type { PackageManagerName, PlanCache } from "../contract/setup.js";
 import type { Host } from "./host.js";
 import type { InstalledPackageManager } from "./package-manager.js";
@@ -109,8 +109,11 @@ export const storeKey = (identity: StoreIdentity, generation: string): string =>
  * backend, so it cannot be a prefix of another identity's keys (see the module doc).
  */
 export const storeRung = (identity: StoreIdentity): string => {
-	const [rung] = keyOf(identity, NO_LOCKFILE).withRestoreDepths([IDENTITY_SEGMENTS]).restoreKeys;
-	return rung ?? "";
+	// One depth gives exactly one rung. An absent one throws, and so dies: an empty key would match every entry.
+	return Option.getOrThrowWith(
+		Arr.head(keyOf(identity, NO_LOCKFILE).withRestoreDepths([IDENTITY_SEGMENTS]).restoreKeys),
+		() => new Error("A restore depth of the identity gave no restore key"),
+	);
 };
 
 /**
@@ -162,6 +165,54 @@ export const lockfileNames = (manager: PackageManagerName): ReadonlyArray<string
 		case "bun":
 			return ["bun.lock", "bun.lockb"];
 	}
+};
+
+/** The package managers a store is kept for: every `PackageManagerName`. */
+const MANAGERS: ReadonlyArray<PackageManagerName> = ["npm", "pnpm", "bun"];
+
+/** Undoes `CacheKey.encodeSegment`: each of the five escapes it writes, and nothing else. */
+const decodeSegment = (segment: string): string =>
+	segment.replaceAll(/%(25|2D|2C|0A|0D)/gu, (_, code: string) => String.fromCharCode(Number.parseInt(code, 16)));
+
+/**
+ * Whether the state `post` read is one `main` wrote for this runner: one path, the manager's store directory for
+ * this host and `HOME`, under a key `main` builds for that manager on this host.
+ *
+ * @remarks
+ * `post` spends the Actions cache credentials on this state, and a plan's own command can republish it (it can
+ * print `::save-state` or write the step's state file), so it is checked before anything is saved. The check
+ * parses the key into the identity it names, builds the key back with {@link storeKey} (the function `main` builds it
+ * with, so the segments, their order and their encoding are `main`'s and not a second grammar) and requires the
+ * result to be the key it was given, byte for byte. The path is compared with {@link storeDirectory} for the key's
+ * manager, the plain directory `main` keeps in the state.
+ *
+ * What it does not settle: a command, being trusted, can still change the store before `post` saves it, and can
+ * replace the state with another of this shape (the store saved under another namespace's store key). The check
+ * refuses a state that names another directory or another kind of key.
+ */
+export const isOwnState = (saved: DependencyCacheState, host: Host, home: string): boolean => {
+	const [path, ...others] = saved.paths;
+	if (path === undefined || others.length > 0) return false;
+	const segments = saved.key.split("-");
+	const [namespace, , , , managerAt, generation] = segments;
+	if (namespace === undefined || managerAt === undefined || generation === undefined) return false;
+	const at = managerAt.indexOf("@");
+	const manager = MANAGERS.find((candidate) => candidate === managerAt.slice(0, at));
+	const version = managerAt.slice(at + 1);
+	if (at < 0 || manager === undefined || [namespace, version, generation].includes("")) return false;
+	const rebuilt = Result.try(() =>
+		storeKey(
+			{
+				namespace: decodeSegment(namespace),
+				platform: host.platform,
+				arch: host.arch,
+				manager,
+				version: decodeSegment(version),
+			},
+			generation,
+		),
+	);
+	return Result.isSuccess(rebuilt) && rebuilt.success === saved.key && path === storeDirectory(manager, host, home);
 };
 
 /**
@@ -341,12 +392,7 @@ export class DependencyCache extends Context.Service<DependencyCache, Dependency
 							if (Result.isFailure(answer)) {
 								// No state, whatever the reason: a restore that did not complete may have left a store half
 								// extracted (`archiveFailed`), and `post` must not save it under a key that cannot be replaced.
-								return {
-									outcome: "miss" as const,
-									state: Option.none(),
-									matched: Option.none(),
-									problem: Option.some(problemOf("restore", answer.failure)),
-								};
+								return problem(problemOf("restore", answer.failure));
 							}
 							const exact = Option.exists(answer.success, (hit) => hit.exact);
 							return {

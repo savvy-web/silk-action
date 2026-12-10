@@ -29,7 +29,7 @@
  * `SIGTERM` cannot outlive the action. Its throwaway runner files are under `<temp>/silk/_install/`, a name no
  * operation id can have.
  *
- * **What a failure says.** Fixed text, the command line from the table and the exit code or signal. Never
+ * **What a failure says.** Fixed text, the command line from the table and the exit code or signal, or that it could not be run. Never
  * the child's output, and no path.
  *
  * Imports from `src/setup/`, `src/contract/`, `operations/child-env.ts` and `operations/spawn.ts` only (a structure
@@ -134,7 +134,7 @@ const executableOf = (
 type Ended =
 	| { readonly _tag: "Exited"; readonly code: number }
 	| { readonly _tag: "Signaled"; readonly signal: string }
-	| { readonly _tag: "CouldNotStart" };
+	| { readonly _tag: "CouldNotRun" };
 
 /**
  * Installs the plan's dependencies with the package manager that was set up.
@@ -167,6 +167,8 @@ export const installDependencies = (params: {
 		const argv = installCommand(params.manager.name, params.install);
 		const line = argv.join(" ");
 		const executable = yield* Effect.fromResult(executableOf(params.manager, params.runtimes));
+		// The same line `formatCommandLine` makes for a command (`src/setup/` may not import `format.ts`).
+		yield* Effect.logInfo(`$ ${line}`);
 		const ended: Ended = yield* Effect.scoped(
 			Effect.gen(function* () {
 				const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -199,8 +201,8 @@ export const installDependencies = (params: {
 			// Only what the platform raised: a spawn that failed or a file that could not be written.
 			// Interruption is not an error here and passes through.
 			Effect.catch((error) =>
-				Effect.as(Effect.logDebug(`The install could not be started: ${String(error)}`), {
-					_tag: "CouldNotStart",
+				Effect.as(Effect.logDebug(`The install could not be run: ${String(error)}`), {
+					_tag: "CouldNotRun",
 				} as const),
 			),
 		);
@@ -215,7 +217,7 @@ export const installDependencies = (params: {
 				return yield* Effect.fail(
 					failed(`Installing dependencies failed: \`${line}\` was ended by the signal ${ended.signal}.`),
 				);
-			case "CouldNotStart":
-				return yield* Effect.fail(failed(`Installing dependencies failed: \`${line}\` could not be started.`));
+			case "CouldNotRun":
+				return yield* Effect.fail(failed(`Installing dependencies failed: \`${line}\` could not be run.`));
 		}
 	});
