@@ -160,16 +160,19 @@ const recordingArchive = (
 /**
  * A `ToolInstaller` whose `provisionArchive` records its options and answers
  * `answer(options)`: a staged runtime, or the error to fail with. `files` does the same for `provisionFile`, so one
- * installer serves a setup phase that provisions both. Every other member dies, as the kit's double does.
+ * installer serves a setup phase that provisions both. `place` is the member a test hands in (a recording one, or a
+ * kit double's own, which copies on a real disk). Every other member dies, as the kit's double does.
  */
 export const recordingInstaller = (
 	calls: Array<ProvisionCall>,
 	answer: (options: ProvisionCall) => ProvisionAnswer,
 	files?: FileProvisioning,
+	place?: ToolInstallerShape["place"],
 ): Layer.Layer<ToolInstaller> =>
 	ToolInstaller.layerTest({
 		provisionArchive: recordingArchive(calls, answer),
 		...(files === undefined ? {} : { provisionFile: recordingFile(files.calls, files.answer) }),
+		...(place === undefined ? {} : { place }),
 	});
 
 /**

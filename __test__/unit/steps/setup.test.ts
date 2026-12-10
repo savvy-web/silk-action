@@ -5,6 +5,7 @@ import {
 	ActionState,
 	ActionStateError,
 	PackageManagerInstallerError,
+	ToolInstaller,
 	ToolInstallerError,
 } from "@effected/github-actions";
 import { Cause, Effect, Exit, FileSystem, Layer, Option, Schema } from "effect";
@@ -41,6 +42,7 @@ import {
 	biomeVersionScript,
 	printing,
 	recordingInstaller,
+	seededToolCache,
 	stageBats,
 	stageBinary,
 	stageLibrary,
@@ -150,6 +152,8 @@ const setUp = (
 			const calls: Array<ProvisionCall> = [];
 			const fileCalls: Array<ProvisionFileCall> = [];
 			const managerCalls: Array<InstallCall> = [];
+			// The kit's double over a scratch root: its `place` copies a library on this disk, as the live one does.
+			const kit = yield* ToolInstaller.pipe(Effect.provide((yield* seededToolCache([])).layer));
 			const installer = Layer.merge(
 				recordingInstaller(
 					calls,
@@ -165,6 +169,7 @@ const setUp = (
 											readonly binDir: string;
 										}),
 					{ calls: fileCalls, answer: () => options.toolFailing ?? stagedTool },
+					kit.place,
 				),
 				recordingManagerInstaller(
 					managerCalls,

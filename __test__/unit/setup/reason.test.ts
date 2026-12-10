@@ -197,6 +197,44 @@ describe("installerFailed over the kit's real ToolInstaller", () => {
 		}),
 	);
 
+	// Round 9: a library names a file it must hold (`requires`) instead of a binary, so a release without it is a
+	// `layoutUnexpected` that says which file, and nothing is made executable.
+	it.live("a layoutUnexpected for a required file the real installer raises: the archive holds no load.bash", () =>
+		Effect.gen(function* () {
+			const exit = yield* provisioned((installer, origin) =>
+				installer.provisionArchive({
+					tool: "fake-lib",
+					version: "1.0.0",
+					url: `${origin}/ok.tgz`,
+					format: "tar",
+					subdirectory: "wrapper",
+					requires: ["load.bash"],
+				}),
+			);
+			const error = errorOf(exit);
+			assert.strictEqual(error.reason, "layoutUnexpected");
+			const message = said(error);
+			assert.match(
+				message,
+				/^Cannot install tool 1\.2\.3 on linux x64: the installer failed \(layoutUnexpected: "http:\/\/127\.0\.0\.1:\d+\/ok\.tgz": required file "load\.bash"\)\.$/,
+			);
+			assert.include(message, ToolInstaller.show(error));
+		}),
+	);
+
+	it.live("a placeFailed the real installer raises: the line names the target and nothing the file system said", () =>
+		Effect.gen(function* () {
+			const target = join(tmpdir(), "silk-place-target", "bats-support");
+			const exit = yield* provisioned((installer) => installer.place(join(tmpdir(), "silk-no-such-entry"), target));
+			const error = errorOf(exit);
+			assert.strictEqual(error.reason, "placeFailed");
+			assert.strictEqual(
+				said(error),
+				`Cannot install tool 1.2.3 on linux x64: the installer failed (placeFailed: "${target}").`,
+			);
+		}),
+	);
+
 	it.live("a downloadFailed the real installer raises: the status is in the line and the body is not", () =>
 		Effect.gen(function* () {
 			const exit = yield* provisioned((installer, origin) =>

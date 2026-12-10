@@ -20,20 +20,24 @@
  *    starts with `#!/usr/bin/env bash`. A failing probe ends the install before any library is downloaded.
  * 3. **Each library**, in the contract's order (`BATS_LIBRARIES`). It is provisioned through the same
  *    `provisionArchive`, under its own name in the tool cache, with `load.bash` (`stub.bash` for `bats-mock`) as the
- *    binary the kit requires inside the entry. Then `<root>/<name>` is removed if it is there and the entry is
- *    copied to it: the copy is never merged over what a previous install or the runner left. `bats-mock`
+ *    file the kit requires inside the entry (`requires`: a library ships no executable, so the kit checks the file
+ *    and makes nothing executable; a release without it is the kit's `layoutUnexpected`). Then the kit's
+ *    `ToolInstaller.place` puts a copy of the entry at `<root>/<name>`: the parents are made, whatever is there is
+ *    moved aside whole (a link as a link, what it points at untouched) and deleted, so the copy is never merged over
+ *    what a previous install or the runner left, and every file keeps its mode. `bats-mock`
  *    (`jasonkarns/bats-mock`, a flat layout) may ship no `load.bash`, and `bats_load_library` wants one, so one is
- *    written when the copy has none, and `binstub`, which is run and not sourced, is made executable. Every library
- *    must then hold a `load.bash`.
+ *    written when the copy has none, and `binstub`, which is run and not sourced, is made executable: the two things
+ *    `place` does not do, since the release does not carry `binstub` executable.
  *
  * **What the commands receive.** `BATS_PATH`, the `bats` executable, always; `BATS_LIB_PATH`, the directory that
  * holds the libraries, only when at least one was installed.
  *
  * **What a failure says.** Every message is fixed text plus the names and versions the plan gave, the host and, for
- * a failed provision, the kit's own `ToolInstaller.show` line for the error (`reason.ts`: the reason, the subject
- * quoted with a URL's userinfo, query and fragment removed, and the HTTP status of a download that failed). It never
- * carries a child's `stderr`, a `cause`, a response body, a file system error or a child's output; a library that
- * cannot be placed is one of three fixed messages. The version a probe reported is named only when it has the shape
+ * a failed provision or placement, the kit's own `ToolInstaller.show` line for the error (`reason.ts`: the reason, the
+ * subject quoted with a URL's userinfo, query and fragment removed, and the HTTP status of a download that failed; for
+ * a library that could not be placed, the target path under `HOME`). It never carries a child's `stderr`, a `cause`, a
+ * response body, a file system error or a child's output; the one failure the kit does not say is `bats-mock`'s
+ * loader and `binstub`, a fixed message. The version a probe reported is named only when it has the shape
  * of an exact version.
  *
  * Imports nothing from `bot/`, `steps/` or `program.ts`.
@@ -115,15 +119,15 @@ const batsCoreArchive = (version: string) =>
 
 /**
  * Where a library's source release is, for an exact version: the three the bats-core organisation maintains, and
- * `bats-mock` from `jasonkarns`. The binary is the file the kit requires inside the entry: the one `bats_load_library`
- * sources, or for `bats-mock` the one its own loader sources.
+ * `bats-mock` from `jasonkarns`. A library ships no executable, so what the kit requires inside the entry is a file,
+ * not a binary: the one `bats_load_library` sources, or for `bats-mock` the one its own loader sources.
  */
 const libraryArchive = (name: BatsLibraryName, version: string) =>
 	({
 		url: `https://github.com/${name === "bats-mock" ? "jasonkarns" : "bats-core"}/${name}/archive/refs/tags/v${version}.tar.gz`,
 		format: "tar",
 		subdirectory: `${name}-${version}`,
-		binary: name === "bats-mock" ? "stub.bash" : "load.bash",
+		requires: [name === "bats-mock" ? "stub.bash" : "load.bash"],
 	}) as const;
 
 /** The libraries the plan names, with their versions, in the contract's order. */
@@ -152,8 +156,11 @@ export const libraryRoot = (home: string | undefined): Effect.Effect<string, Set
  * Provisions one library and puts it at `<root>/<name>`, replacing what is there.
  *
  * @remarks
- * Every file system failure is fixed text naming the library and its version, in one of three words: it could not be
- * copied, it could not be made loadable (`bats-mock`'s loader and `binstub`), or it holds no `load.bash`.
+ * A library that cannot be provisioned or placed says what the kit's installer failed with ({@link installerFailed}:
+ * for a placement, the `placeFailed` line naming the target). The two things the kit's `place` does not do can fail
+ * on their own, in one fixed message naming the library and its version: `bats-mock`'s loader and the `binstub` mode.
+ * That the entry holds `load.bash` is the kit's check (`requires`), and for `bats-mock` the loader is written here, so
+ * no check of ours follows.
  */
 const installLibrary = (
 	name: BatsLibraryName,
@@ -169,25 +176,16 @@ const installLibrary = (
 			.provisionArchive({ tool: name, version, ...libraryArchive(name, version) })
 			.pipe(Effect.mapError((error) => failed(installerFailed(name, version, host, error))));
 		const target = path.join(root, name);
-		yield* Effect.gen(function* () {
-			yield* fs.makeDirectory(root, { recursive: true });
-			// A link where the library goes is removed as a link; what it points at is not followed.
-			yield* fs.remove(target, { recursive: true, force: true });
-			yield* fs.copy(directory, target);
-		}).pipe(
-			Effect.mapError(() =>
-				failed(`Cannot install ${name} ${version}: it could not be copied into the BATS library directory.`),
-			),
-		);
-		const loader = path.join(target, "load.bash");
+		yield* installer
+			.place(directory, target)
+			.pipe(Effect.mapError((error) => failed(installerFailed(name, version, host, error))));
 		if (name === "bats-mock") {
 			yield* Effect.gen(function* () {
+				const loader = path.join(target, "load.bash");
 				if (!(yield* fs.exists(loader))) yield* fs.writeFileString(loader, BATS_MOCK_LOADER);
 				yield* fs.chmod(path.join(target, "binstub"), 0o755);
 			}).pipe(Effect.mapError(() => failed(`Cannot install ${name} ${version}: it could not be made loadable.`)));
 		}
-		const loadable = yield* fs.exists(loader).pipe(Effect.orElseSucceed(() => false));
-		if (!loadable) return yield* failed(`Cannot install ${name} ${version}: it has no load.bash.`);
 		yield* Effect.logDebug(`Installed ${name} ${version}`);
 	});
 
