@@ -43,17 +43,23 @@
  * `Die(finalizer defect)` and the interruption, and the kit's own un-veiling, which is skipped under a pending
  * interruption, leaves the caller the same stand-in. With the interruption pending and no finalizer dying, the span
  * ends with the stand-in failure and the interruption and the caller gets the interruption alone. The probe's own
- * mapping is written in the form the kit uses for its own (`Effect.uninterruptibleMask` around a restored
- * `Effect.catchCause`), so that it holds whatever raises the defect: no path through `Run.collect` is known on which a
- * plain `catchCause` is skipped while the real error is in flight (an interruption that arrives while the fiber is
- * interruptible replaces the failure in flight, and one already pending means the kit never un-veiled), so the form
- * is defence in depth, and `Effect.onExit` could not replace the cause it is shown. The child's run stays
- * interruptible, so the hard stop above is unchanged. No residual is known. `probe.test.ts` pins the path with a latch
- * (the finalizer waits until the interruption has been requested, so the order is certain, and both waits are bounded
- * under a case's own timeout) with a control that the finalizer's defect and the interruption are both in what leaves
- * and in the kit's span, pins the ending with no dying finalizer, and pins the form of the mapping with a constructed
- * error that dies in an uninterruptible region after the interruption was requested, which the plain form lets
- * through.
+ * mapping is the kit's `OutputVeil.catchCauseAlways`, so that it holds whatever raises the defect. It is defence in
+ * depth today, on one condition: it holds only while nothing uninterruptible sits between the kit's call and the
+ * mapping. Here only `Effect.map` and `Effect.catch` do, and neither is an uninterruptible region (`Effect.catch` is a
+ * failure continuation), so no interruption is known to skip a plain `catchCause` while the real error is in flight:
+ * one already pending means the kit never un-veiled, so the caller holds the stand-in, and one that arrives while the
+ * fiber is interruptible replaces the failure in flight. With an uninterruptible region between the two (an
+ * `Effect.ensuring` or `Effect.onExit` finalizer, a scope closing, a release), an interruption that arrives in that
+ * region is pending when the failure leaves it, a plain `catchCause` is skipped and the cause is the real error, with
+ * the child's stdout, beside the interruption. The kit's member is what closes that the day something is put there, so
+ * the form is not to be simplified to a plain `catchCause`, and nothing uninterruptible is to be added between them as
+ * if the order were free. `Effect.onExit` could not replace the cause it is shown. The child's run stays interruptible,
+ * so the hard stop above is unchanged. No residual is known. `probe.test.ts` pins the path with a latch (the finalizer
+ * waits until the interruption has been requested, so the order is certain, and both waits are bounded under a case's
+ * own timeout) with a control that the finalizer's defect and the interruption are both in what leaves and in the
+ * kit's span, pins the ending with no dying finalizer, and pins the form of the mapping with a constructed error that
+ * dies in an uninterruptible region after the interruption was requested (the kit's own scenario: a failure that
+ * leaves an uninterruptible region with an interruption pending), which the plain form lets through.
  *
  * Imports nothing from `bot/`, `steps/` or `program.ts`.
  *
@@ -139,18 +145,21 @@ const failure = (error: RunCollectError): Probe => {
  * after the child was ended by a signal the run did not send, core elects the failure beside it to a defect, which
  * `Effect.catch` never sees, and the kit hands its caller the real error.
  *
- * `run` stays interruptible, so an outside interruption still stops the child and the 2-second hard stop holds; only
- * the mapping is uninterruptible, the form the kit uses for its own (`Effect.uninterruptibleMask` around a restored
- * `Effect.catchCause`). It is defence in depth: a plain `Effect.catchCause` is skipped by core when an interruption of
- * the fiber is pending, and `probe.test.ts` pins that for a synthetic `run`, but no path through `Run.collect` is known
- * on which it would be skipped while the real error is in flight, because the kit's own un-veiling is skipped under
- * the same interruption and the caller then already holds the stand-in. `Effect.onExit` is no substitute, it cannot
- * change the cause it is shown. Exported for `probe.test.ts`; `probeVersion` is its only caller.
+ * The handler is the kit's `OutputVeil.catchCauseAlways` (`run` interruptible as the caller had it, only the handler
+ * uninterruptible), so an outside interruption still stops the child and the 2-second hard stop holds. It is defence in
+ * depth, on one condition: a plain `Effect.catchCause` is skipped by core when an interruption of the fiber is pending,
+ * and `probe.test.ts` pins that for a synthetic `run`, but with the mapping applied directly to the un-veiled effect (only
+ * `Effect.map` and `Effect.catch` between, neither an uninterruptible region) no path through `Run.collect` is known on
+ * which it would be skipped while the real error is in flight, because the kit's own un-veiling is skipped under the
+ * same interruption and the caller then already holds the stand-in. An uninterruptible region between the kit's call
+ * and this mapping (a finalizer, a scope closing, a release) would change that: an interruption arriving in it is
+ * pending when the failure leaves it, and the cause is the real error beside the interruption. So keep this form, and
+ * add nothing uninterruptible between them. `Effect.onExit` is no substitute, it cannot change the cause it is shown.
+ * Kept as a named seam, and exported, so that `probe.test.ts` pins this call (the kit's member is the kit's to test);
+ * `probeVersion` is its only caller.
  */
 export const withoutCommandOutput = <A, R>(run: Effect.Effect<A, never, R>): Effect.Effect<A, never, R> =>
-	Effect.uninterruptibleMask((restore) =>
-		Effect.catchCause(restore(run), (cause) => Effect.failCause(OutputVeil.commandStandInCause(cause))),
-	);
+	OutputVeil.catchCauseAlways(run, (cause) => Effect.failCause(OutputVeil.commandStandInCause(cause)));
 
 /** What a probe runs with. */
 export interface ProbeOptions {

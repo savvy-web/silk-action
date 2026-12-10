@@ -736,7 +736,10 @@ describe("probeVersion", () => {
 	 * `catchCause` does not (core pops every failure continuation of an interruptible region, up to the edge of an
 	 * uninterruptible one). This pins the form, not a path of the probe: no path through `Run.collect` is known on which
 	 * the plain form is skipped while the real error is in flight. The error here is constructed, carrying the marker in
-	 * its `stdout`, and dies in an uninterruptible region inside the call after the fiber was asked to stop.
+	 * its `stdout`, and dies in an uninterruptible region inside the call after the fiber was asked to stop. That is the
+	 * kit's own scenario for when a plain `catchCause` is skipped (a failure that leaves an uninterruptible region with an
+	 * interruption pending); the probe is defence in depth today because nothing uninterruptible sits between `Run.collect`
+	 * and its mapping, and this is the case that fails the day the form is simplified.
 	 */
 	describe("the probe's own mapping under a pending interruption", () => {
 		const real = CommandFailedError.signaled(ChildProcess.make("tool", ["--version"]), {
