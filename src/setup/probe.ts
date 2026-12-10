@@ -10,11 +10,11 @@
  * from its environment (the kit's `ChildEnv.actionAndStepPrivate`). A binary that
  * has not yet been vouched for has no business with the step's outputs, state,
  * environment or `PATH`, so it is given none at all, not throwaway ones (a plan's
- * command is, in `operations/child-env.ts`). It reads at most 1 KiB of what the
- * binary prints and gives up after 30 seconds. Either way its process group is
- * sent `SIGTERM` and, 2 seconds later, `SIGKILL`, so a binary that ignores
- * `SIGTERM` is gone too: without `forceKillAfter` the spawner waits for the exit with
- * no limit.
+ * command is, in `operations/child-env.ts`). It runs through the kit's `Run.collect` (`@effected/commands`) over a
+ * command with stdin and stderr ignored, so only stdout is read and counted: at most 1 KiB of it, and it gives up
+ * after 30 seconds. Either way the run sends the process group `SIGTERM` and, 2 seconds later, `SIGKILL`, so a binary
+ * that ignores `SIGTERM` is gone too. The grace is given to `Run` as its `killGrace`: the kit's default grace is five
+ * seconds under a timeout, and none at all for a command that sets its own `forceKillAfter`.
  *
  * It runs in a directory the caller names, never the action's own: after a
  * checkout that is the plan's repository, whose `packageManager`, `devEngines`
@@ -31,10 +31,13 @@
  * @module setup/probe
  */
 
+import type { CommandFailedError, CommandOutputError } from "@effected/commands";
+import { Run } from "@effected/commands";
 import type { WithheldEnv } from "@effected/github-actions";
 import { ChildEnv } from "@effected/github-actions";
-import { Duration, Effect, Option, Stream } from "effect";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { Duration, Effect, Option } from "effect";
+import type { ChildProcessSpawner } from "effect/process";
+import { ChildProcess } from "effect/process";
 import { EXACT_VERSION } from "../contract/setup.js";
 import type { Host } from "./host.js";
 
@@ -48,8 +51,8 @@ const PROBE_TIMEOUT = Duration.seconds(30);
  * How long a probe that was sent `SIGTERM` has to exit before its process group is sent `SIGKILL`.
  *
  * @remarks
- * Without it the spawner waits for the exit with no limit, so a binary that ignores `SIGTERM` would
- * hold the setup phase (and, past the job's end, outlive it) however short the deadline.
+ * Without it a binary that ignores `SIGTERM` would hold the setup phase (and, past the job's end, outlive it)
+ * however short the deadline. Given to `Run.collect` as `killGrace`, never left to the kit's five-second default.
  */
 const PROBE_KILL_GRACE = Duration.seconds(2);
 
@@ -74,56 +77,55 @@ export type Probe =
 	| { readonly _tag: "CouldNotRun" };
 
 /**
- * Runs `<file> --version` with `env` and reads at most {@link PROBE_LIMIT_BYTES} of its stdout.
+ * Runs `<file> --version` with `env` through the kit's `Run.collect` and answers how it ended.
  *
  * @remarks
- * Stdin and stderr are ignored. The read stops one chunk past the limit, so a
- * binary that never stops printing costs a bounded amount of memory, and the
- * scope that holds the process ends it: `SIGTERM` to its process group, then `SIGKILL` after
- * `killGrace` if anything in the group is still alive. The process's exit status is read only
- * when its output ended inside the limit.
+ * Stdin and stderr are ignored: a stream the command sends elsewhere is not captured and never counted, so only
+ * stdout is bounded, at {@link PROBE_LIMIT_BYTES}. The run fails the moment the extra byte arrives, before it is
+ * kept, so a binary that never stops printing costs a bounded amount of memory. The run's own `timeout` ends one
+ * that does not answer. Either way the run stops the child with `SIGTERM` to its process group and, after
+ * `killGrace`, `SIGKILL`. `killGrace` is given to `Run` itself, which also copies it onto the command as its
+ * `forceKillAfter` (the command sets none), so an interruption from outside the run is bounded too.
+ *
+ * Every failure is mapped to a {@link Probe} by its kind alone. The kit's errors carry the child's stdout and stderr
+ * and are dropped here: nothing the child printed is logged, rendered or attached as a cause.
  */
-const spawnProbe = (file: string, env: WithheldEnv, cwd: string, killGrace: Duration.Duration) =>
-	Effect.scoped(
-		Effect.gen(function* () {
-			const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-			const handle = yield* spawner.spawn(
-				ChildProcess.make(file, ["--version"], {
-					...env,
-					cwd,
-					stdin: "ignore",
-					stderr: "ignore",
-					forceKillAfter: killGrace,
-				}),
-			);
-			const read = yield* handle.stdout.pipe(
-				Stream.mapAccum(
-					() => 0,
-					(total: number, chunk: Uint8Array) => [total + chunk.length, [{ chunk, total: total + chunk.length }]],
-				),
-				Stream.takeUntil(({ total }) => total > PROBE_LIMIT_BYTES),
-				Stream.runCollect,
-			);
-			const total = read.at(-1)?.total ?? 0;
-			if (total > PROBE_LIMIT_BYTES) {
-				return { _tag: "TooLong" } as const;
-			}
-			const status = yield* handle.exitStatus;
-			if (status._tag === "Signaled") {
-				return { _tag: "Signaled" } as const;
-			}
-			if (status.code !== 0) {
-				return { _tag: "Failed", code: status.code } as const;
-			}
-			const bytes = new Uint8Array(total);
-			let offset = 0;
-			for (const { chunk } of read) {
-				bytes.set(chunk, offset);
-				offset += chunk.length;
-			}
-			return { _tag: "Reported", text: new TextDecoder().decode(bytes) } as const;
-		}),
+const spawnProbe = (file: string, env: WithheldEnv, cwd: string, limits: ProbeLimits) =>
+	Run.collect(ChildProcess.make(file, ["--version"], { ...env, cwd, stdin: "ignore", stderr: "ignore" }), {
+		timeout: limits.timeout,
+		killGrace: limits.killGrace,
+		maxOutputBytes: PROBE_LIMIT_BYTES,
+	}).pipe(
+		Effect.map(
+			(output): Probe =>
+				output.exitCode === 0 ? { _tag: "Reported", text: output.stdout } : { _tag: "Failed", code: output.exitCode },
+		),
+		Effect.catch(
+			(error): Effect.Effect<Probe> =>
+				Effect.succeed(error._tag === "CommandOutputError" ? outputFailure(error) : failure(error)),
+		),
 	);
+
+/** How a failed run ended, by its kind alone (never by what the child printed, which the error also carries). */
+const failure = (error: CommandFailedError): Probe => {
+	switch (error.kind) {
+		case "signaled":
+			return { _tag: "Signaled" };
+		case "timeout":
+			return { _tag: "TimedOut" };
+		case "spawn":
+			return { _tag: "CouldNotRun" };
+		case "nonZero":
+			// `Run.collect` reports a non-zero exit as a result, never as this failure.
+			return error.exitCode === undefined ? { _tag: "CouldNotRun" } : { _tag: "Failed", code: error.exitCode };
+		default:
+			return error.kind satisfies never;
+	}
+};
+
+/** `Run.collect` fails with this only for `tooLarge`; the other kinds belong to `Run.json` and are not reachable here. */
+const outputFailure = (error: CommandOutputError): Probe =>
+	error.kind === "tooLarge" ? { _tag: "TooLong" } : { _tag: "CouldNotRun" };
 
 /** What a probe runs with. */
 export interface ProbeOptions {
@@ -154,11 +156,7 @@ export const probeVersion = (
 			platform: host.platform,
 			prependPath: options.pathPrepends ?? [],
 		});
-		return yield* spawnProbe(file, env, options.cwd, limits.killGrace).pipe(
-			Effect.timeoutOption(limits.timeout),
-			Effect.map((finished) => Option.getOrElse(finished, (): Probe => ({ _tag: "TimedOut" }))),
-			Effect.orElseSucceed((): Probe => ({ _tag: "CouldNotRun" })),
-		);
+		return yield* spawnProbe(file, env, options.cwd, limits);
 	});
 
 /**

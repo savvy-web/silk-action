@@ -296,6 +296,9 @@ importers:
       '@effect/platform-node':
         specifier: catalog:effected
         version: 4.2.1(effect@4.2.1)(redis@6.4.0)
+      '@effected/commands':
+        specifier: file:../../spencerbeggs/effected/packages/commands/dist/prod/npm/pkg
+        version: file:../../spencerbeggs/effected/packages/commands/dist/prod/npm/pkg(effect@4.2.1)
       '@effected/git':
         specifier: file:../../spencerbeggs/effected/packages/git/dist/prod/npm/pkg
         version: file:../../spencerbeggs/effected/packages/git/dist/prod/npm/pkg(effect@4.2.1)
