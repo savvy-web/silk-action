@@ -1,15 +1,7 @@
-import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
 import { ChildEnv, ChildSpawn } from "@effected/github-actions";
-import { Duration, Effect, FileSystem, Option } from "effect";
-import type { ChildProcess } from "effect/process";
-import { ChildProcessSpawner } from "effect/process";
-import { RunOperation } from "../../../src/contract/plan.js";
-import { SetupInstall } from "../../../src/contract/setup.js";
+import { Duration } from "effect";
 import { childOptions, mergeCommandEnvironment, platformOf } from "../../../src/operations/child-env.js";
-import { runOperation } from "../../../src/operations/run.js";
-import { installDependencies } from "../../../src/setup/install.js";
-import { stageManager } from "../../utils/package-manager.js";
 
 /** A small runner environment: what every case starts from. */
 const base: Readonly<Record<string, string>> = {
@@ -350,92 +342,4 @@ describe("mergeCommandEnvironment: the BATS variables", () => {
 		assert.strictEqual(env.BATS_LIB_PATH, bats.BATS_LIB_PATH);
 		assert.strictEqual(env.BATS_PATH, "/own/bats");
 	});
-});
-
-/**
- * What a command and the setup phase's install hand the spawner.
- *
- * A test cannot tell `stdin: "ignore"` from an inherited stdin by watching a child: when the test process's own stdin
- * is `/dev/null` (a CI job, an agent) both read end-of-file at once. So these read the command each caller hands the
- * spawner, through a spawner that records it and spawns for real.
- */
-/** The options of a standard command; fails the test for a piped one. */
-const optionsOf = (command: ChildProcess.Command): ChildProcess.CommandOptions => {
-	assert.strictEqual(command._tag, "StandardCommand");
-	if (command._tag !== "StandardCommand") throw new Error("unreachable");
-	return command.options;
-};
-
-/** Every command spawned inside `effect` is recorded, and spawned for real. */
-const recording = <A, E, R>(effect: Effect.Effect<A, E, R>, commands: Array<ChildProcess.Command>) =>
-	Effect.gen(function* () {
-		const real = yield* ChildProcessSpawner.ChildProcessSpawner;
-		const spawner = ChildProcessSpawner.make((command) => {
-			commands.push(command);
-			return real.spawn(command);
-		});
-		return yield* effect.pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
-	});
-
-describe("what a command and the install hand the spawner", () => {
-	const expectShared = (command: ChildProcess.Command) => {
-		const options = optionsOf(command);
-		assert.strictEqual(options.stdin, "ignore", "stdin is not ignored");
-		assert.strictEqual(options.stdout, "inherit");
-		assert.strictEqual(options.stderr, "inherit");
-		assert.strictEqual(options.extendEnv, false);
-		assert.isDefined(options.forceKillAfter, "no forceKillAfter: a child that ignores SIGTERM would hold the action");
-	};
-
-	it.live("a plan's command", () =>
-		Effect.scoped(
-			Effect.gen(function* () {
-				const fs = yield* FileSystem.FileSystem;
-				const root = yield* fs.makeTempDirectoryScoped({ prefix: "silk-spawn-" });
-				yield* fs.makeDirectory(`${root}/workspace`);
-				const commands: Array<ChildProcess.Command> = [];
-				const result = yield* recording(
-					runOperation(new RunOperation({ kind: "run", id: "one", name: "One", command: "true" }), {
-						workspace: `${root}/workspace`,
-						tempDirectory: root,
-						environment: { PATH: "/usr/bin:/bin" },
-						os: "Linux",
-						pathPrepends: [],
-						setupEnvironment: {},
-					}),
-					commands,
-				);
-				assert.strictEqual(result.conclusion, "success");
-				assert.strictEqual(commands.length, 1);
-				expectShared(commands[0] as ChildProcess.Command);
-			}),
-		).pipe(Effect.provide(NodeServices.layer)),
-	);
-
-	it.live("the install", () =>
-		Effect.scoped(
-			Effect.gen(function* () {
-				const fs = yield* FileSystem.FileSystem;
-				const root = yield* fs.makeTempDirectoryScoped({ prefix: "silk-spawn-" });
-				yield* fs.makeDirectory(`${root}/workspace`);
-				const staged = yield* stageManager("pnpm", "#!/bin/sh\nexit 0\n");
-				const commands: Array<ChildProcess.Command> = [];
-				yield* recording(
-					installDependencies({
-						manager: { name: "pnpm", version: "1.0.0", binDir: Option.some(staged.binDir), verified: false },
-						runtimes: [],
-						install: new SetupInstall({ mode: "frozen", ignoreScripts: false }),
-						workspace: `${root}/workspace`,
-						tempDirectory: root,
-						environment: { PATH: "/usr/bin:/bin" },
-						platform: "linux",
-						pathPrepends: [],
-					}),
-					commands,
-				);
-				assert.strictEqual(commands.length, 1);
-				expectShared(commands[0] as ChildProcess.Command);
-			}),
-		).pipe(Effect.provide(NodeServices.layer)),
-	);
 });

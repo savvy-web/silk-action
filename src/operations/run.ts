@@ -37,14 +37,13 @@
  * @module operations/run
  */
 
-import { ChildSpawn } from "@effected/github-actions";
 import type { FileSystem } from "effect";
 import { Cause, Duration, Effect, Option, Path } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import type { RunOperation } from "../contract/plan.js";
 import { OperationResult } from "../contract/result.js";
 import { formatCommandLine } from "../format.js";
-import { childOptions, mergeCommandEnvironment, platformOf } from "./child-env.js";
+import { childOptions, mergeCommandEnvironment, platformOf, withRunnerFiles } from "./child-env.js";
 
 /** Where and with what one operation runs. */
 export interface OperationContext {
@@ -70,41 +69,44 @@ interface Outcome {
 
 /** Spawns the command and waits for it to exit or time out. Fails only when it cannot start or be observed. */
 const execute = (operation: RunOperation, context: OperationContext) =>
-	Effect.scoped(
-		Effect.gen(function* () {
-			const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-			const path = yield* Path.Path;
-			const files = yield* ChildSpawn.isolateRunnerFiles(path.join(context.tempDirectory, "silk", operation.id));
-			const command = ChildProcess.make(
-				"bash",
-				["--noprofile", "--norc", "-eo", "pipefail", "-c", operation.command],
-				childOptions({
-					base: context.environment,
-					platform: platformOf(context.os),
-					files,
-					extra: mergeCommandEnvironment(context.setupEnvironment, operation.env),
-					pathPrepends: context.pathPrepends,
-					cwd: path.resolve(context.workspace, operation.cwd ?? "."),
+	Effect.gen(function* () {
+		const path = yield* Path.Path;
+		return yield* withRunnerFiles(path.join(context.tempDirectory, "silk", operation.id), (files) =>
+			Effect.scoped(
+				Effect.gen(function* () {
+					const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+					const command = ChildProcess.make(
+						"bash",
+						["--noprofile", "--norc", "-eo", "pipefail", "-c", operation.command],
+						childOptions({
+							base: context.environment,
+							platform: platformOf(context.os),
+							files,
+							extra: mergeCommandEnvironment(context.setupEnvironment, operation.env),
+							pathPrepends: context.pathPrepends,
+							cwd: path.resolve(context.workspace, operation.cwd ?? "."),
+						}),
+					);
+					yield* Effect.logInfo(formatCommandLine(operation.command));
+					const handle = yield* spawner.spawn(command);
+					const status = yield* operation.timeoutSeconds === undefined
+						? Effect.map(handle.exitStatus, Option.some)
+						: Effect.timeoutOption(handle.exitStatus, Duration.seconds(operation.timeoutSeconds));
+					if (Option.isNone(status)) {
+						// Closing the scope terminates the process group, escalating after the kit's `ChildSpawn.defaultKillGrace`.
+						return { conclusion: "timed_out" } satisfies Outcome;
+					}
+					const exit = status.value;
+					if (exit._tag === "Signaled") {
+						// Otherwise an out-of-memory kill is a bare `failure` with no exit code.
+						yield* Effect.logInfo(`Operation ${operation.id} was terminated by ${exit.signal}`);
+						return { conclusion: "failure" } satisfies Outcome;
+					}
+					return { conclusion: exit.code === 0 ? "success" : "failure", exitCode: exit.code } satisfies Outcome;
 				}),
-			);
-			yield* Effect.logInfo(formatCommandLine(operation.command));
-			const handle = yield* spawner.spawn(command);
-			const status = yield* operation.timeoutSeconds === undefined
-				? Effect.map(handle.exitStatus, Option.some)
-				: Effect.timeoutOption(handle.exitStatus, Duration.seconds(operation.timeoutSeconds));
-			if (Option.isNone(status)) {
-				// Closing the scope terminates the process group, escalating after the kit's `ChildSpawn.defaultKillGrace`.
-				return { conclusion: "timed_out" } satisfies Outcome;
-			}
-			const exit = status.value;
-			if (exit._tag === "Signaled") {
-				// Otherwise an out-of-memory kill is a bare `failure` with no exit code.
-				yield* Effect.logInfo(`Operation ${operation.id} was terminated by ${exit.signal}`);
-				return { conclusion: "failure" } satisfies Outcome;
-			}
-			return { conclusion: exit.code === 0 ? "success" : "failure", exitCode: exit.code } satisfies Outcome;
-		}),
-	);
+			),
+		);
+	});
 
 /**
  * Runs one `run` operation's command and reports how it ended.

@@ -30,10 +30,12 @@
  * cannot be written each log one warning, read as a miss, and the install runs as it
  * would without a cache.
  *
- * A failure message is fixed text and the names and versions the plan gave; a
- * host failure also carries the runner's own `RUNNER_OS` or `RUNNER_ARCH` text,
- * or the name of the variable it could not read. It never carries a download
- * body or a child process's output.
+ * A failure message is fixed text, the names and versions the plan gave, the host
+ * and, for a failed install of a tool, the kit's own `show` line for the error
+ * (`setup/reason.ts`, `setup/package-manager.ts`); a host failure also carries the
+ * runner's own `RUNNER_OS` or `RUNNER_ARCH` text, or the name of the variable it
+ * could not read. It never carries a child's `stderr`, a `cause`, a response body
+ * or a child process's output.
  *
  * @module steps/setup
  */

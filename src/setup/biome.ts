@@ -30,10 +30,10 @@
  *    not put on `PATH`.
  *
  * **What a failure says.** Every message is fixed text plus the version the
- * plan named (or the file declared, once it has the shape of an exact version), the host, and the kit's reason
- * literal. It never carries a URL,
- * a download body, an installer's `subject`, `stderr` or `cause`, or a child's
- * output. The version a probe reported is named only when it has the shape of
+ * plan named (or the file declared, once it has the shape of an exact version), the host and, for a failed
+ * provision, the kit's own `ToolInstaller.show` line for the error (`reason.ts`: the reason, the subject quoted with
+ * a URL's userinfo, query and fragment removed, and the HTTP status of a download that failed). It never carries a
+ * child's `stderr`, a `cause`, a response body or a child's output. The version a probe reported is named only when it has the shape of
  * an exact version (`EXACT_VERSION`); anything else is "could not be read".
  *
  * Imports nothing from `bot/`, `steps/` or `program.ts`.

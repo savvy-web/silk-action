@@ -15,24 +15,17 @@
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { createServer } from "node:http";
 import { buffer } from "node:stream/consumers";
+import type { TestActionCacheServiceEntry } from "@effected/github-actions";
 import { TestActionCacheService } from "@effected/github-actions";
 import { Effect } from "effect";
 import { toHeaders } from "./http.js";
-
-/** One entry the service holds. */
-export interface FakeCacheEntry {
-	readonly key: string;
-	readonly version: string;
-	readonly finalized: boolean;
-	readonly bytes: number;
-}
 
 /** A running fake cache service. */
 export interface FakeCache {
 	/** `ACTIONS_RESULTS_URL` and `ACTIONS_RUNTIME_TOKEN`: pass as the runner's environment. */
 	readonly runnerEnv: Readonly<Record<string, string>>;
 	/** Every entry, in creation order. */
-	readonly entries: () => ReadonlyArray<FakeCacheEntry>;
+	readonly entries: () => ReadonlyArray<TestActionCacheServiceEntry>;
 	/** Every Twirp method called, in arrival order. */
 	readonly calls: () => ReadonlyArray<string>;
 	/** Answers the next `count` lookups as a miss whatever it holds: another job writing between a restore and a save. */
@@ -74,13 +67,7 @@ export const startFakeCache = async (): Promise<FakeCache> => {
 
 	return {
 		runnerEnv: service.envFor(origin),
-		entries: () =>
-			service.entries().map((entry) => ({
-				key: entry.key,
-				version: entry.version,
-				finalized: entry.finalized,
-				bytes: entry.size,
-			})),
+		entries: service.entries,
 		calls: () => service.calls(),
 		missNextLookups: service.missNextLookups,
 		close: () =>

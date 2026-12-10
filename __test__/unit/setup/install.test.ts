@@ -1,3 +1,4 @@
+import { chmodSync, existsSync, readdirSync } from "node:fs";
 import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
 import type { Layer, Scope } from "effect";
@@ -13,6 +14,7 @@ import type { LogLine } from "../../utils/doubles.js";
 import { captureLogger } from "../../utils/doubles.js";
 import { stageManager } from "../../utils/package-manager.js";
 import { stageRuntime } from "../../utils/runtimes.js";
+import { expectShared, recording as recordingSpawner } from "../../utils/spawner.js";
 
 const frozen = new SetupInstall({ mode: "frozen", ignoreScripts: false });
 const update = new SetupInstall({ mode: "update", ignoreScripts: false });
@@ -395,6 +397,18 @@ describe("installDependencies", () => {
 		),
 	);
 
+	it.live("hands the spawner stdin ignored, output inherited and a kill grace", () =>
+		live(
+			Effect.gen(function* () {
+				const a = yield* arrange({ script: () => "#!/bin/sh\nexit 0\n" });
+				const commands: Array<ChildProcess.Command> = [];
+				yield* recordingSpawner(call(a), commands);
+				assert.strictEqual(commands.length, 1);
+				expectShared(commands[0] as ChildProcess.Command);
+			}),
+		),
+	);
+
 	it.live("a non-zero exit fails with the command and the code, and never the output", () =>
 		live(
 			Effect.gen(function* () {
@@ -417,6 +431,24 @@ describe("installDependencies", () => {
 				assert.include(message, "exit code 1");
 				assert.notInclude(message, "SECRET");
 				assert.notInclude(message, a.staged.binDir);
+			}),
+		),
+	);
+
+	it.live("a runner-file directory the install made unremovable does not fail an install that succeeded", () =>
+		live(
+			Effect.gen(function* () {
+				const a = yield* arrange({
+					script: (out) => recording(out, 'chmod 555 "$(dirname "$GITHUB_OUTPUT")"'),
+				});
+				// Unlock what the install locked so the test's own temp directory can be removed.
+				const unlock = Effect.sync(() => {
+					const holder = `${a.temp}/silk/_install`;
+					if (!existsSync(holder)) return;
+					for (const entry of readdirSync(holder)) chmodSync(`${holder}/${entry}`, 0o755);
+				});
+				const exit = yield* Effect.exit(call(a)).pipe(Effect.ensuring(unlock));
+				assert.deepStrictEqual(exit, Exit.void);
 			}),
 		),
 	);

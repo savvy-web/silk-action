@@ -15,14 +15,16 @@
  * This is hygiene, not a boundary: a process on the same runner, as the same
  * user, can read the action's environment by other means.
  *
- * Pure: no service, nothing read from the ambient process.
+ * `childOptions` and the rest are pure: no service, nothing read from the ambient process. `withRunnerFiles` is the one
+ * effect here, over the kit's `ChildSpawn.isolateRunnerFiles`.
  *
  * @module operations/child-env
  */
 
 import type { ChildSpawnCommandOptions } from "@effected/github-actions";
 import { ChildEnv, ChildSpawn } from "@effected/github-actions";
-import type { Duration } from "effect";
+import type { Duration, FileSystem, Path, PlatformError } from "effect";
+import { Effect, Scope } from "effect";
 
 /** `RUNNER_OS` values and the Node platform each names. */
 const PLATFORMS: ReadonlyMap<string, string> = new Map([
@@ -119,3 +121,27 @@ export const childOptions = (params: {
 		...(params.killGrace === undefined ? {} : { killGrace: params.killGrace }),
 	});
 };
+
+/**
+ * Runs `use` with throwaway runner files in a directory of their own (the kit's `ChildSpawn.isolateRunnerFiles`) and
+ * removes the directory when `use` has ended.
+ *
+ * @remarks
+ * The kit's removal is core's, which dies when it cannot remove what it made: a child that took the directory's write
+ * permission away, or a process left behind writing into it, would turn a command that ran to the end into a failure.
+ * The files belong to a scope of their own that closes after `use`, so the child is already stopped, and a removal that
+ * fails is swallowed and logged at `Debug` as one fixed line (no path and no error text): cleaning up cannot decide how
+ * the work ended. `use` holds the child's own scope, so the process group is gone before the directory is removed.
+ */
+export const withRunnerFiles = <A, E, R>(
+	directory: string,
+	use: (files: Readonly<Record<string, string>>) => Effect.Effect<A, E, R>,
+): Effect.Effect<A, E | PlatformError.PlatformError, R | FileSystem.FileSystem | Path.Path> =>
+	Effect.acquireUseRelease(
+		Scope.make(),
+		(scope) => ChildSpawn.isolateRunnerFiles(directory).pipe(Scope.provide(scope), Effect.flatMap(use)),
+		(scope, exit) =>
+			Scope.close(scope, exit).pipe(
+				Effect.catchCause(() => Effect.logDebug("The throwaway runner files could not be removed")),
+			),
+	);

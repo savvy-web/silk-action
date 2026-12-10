@@ -1,4 +1,4 @@
-import { closeSync, openSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, openSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
@@ -7,6 +7,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { RunOperation } from "../../../src/contract/plan.js";
 import type { OperationContext } from "../../../src/operations/run.js";
 import { runOperation } from "../../../src/operations/run.js";
+import { expectShared, recording } from "../../utils/spawner.js";
 
 /**
  * `runOperation` against real `bash` and the real Node services.
@@ -182,6 +183,31 @@ describe("runOperation", () => {
 			),
 	);
 
+	it.live("hands the spawner stdin ignored, output inherited and a kill grace", () =>
+		live(
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const root = yield* fs.makeTempDirectoryScoped({ prefix: "silk-spawn-" });
+				yield* fs.makeDirectory(`${root}/workspace`);
+				const commands: Array<ChildProcess.Command> = [];
+				const result = yield* recording(
+					runOperation(new RunOperation({ kind: "run", id: "one", name: "One", command: "true" }), {
+						workspace: `${root}/workspace`,
+						tempDirectory: root,
+						environment: { PATH: "/usr/bin:/bin" },
+						os: "Linux",
+						pathPrepends: [],
+						setupEnvironment: {},
+					}),
+					commands,
+				);
+				assert.strictEqual(result.conclusion, "success");
+				assert.strictEqual(commands.length, 1);
+				expectShared(commands[0] as ChildProcess.Command);
+			}),
+		),
+	);
+
 	it.live("a non-zero exit is failure with its code", () =>
 		live(
 			Effect.gen(function* () {
@@ -288,6 +314,52 @@ describe("runOperation", () => {
 				assert.strictEqual(result.conclusion, "failure");
 				assert.isUndefined(result.exitCode);
 				cannotStartReason(log);
+			}),
+		),
+	);
+
+	it.live("a runner-file directory the command made unremovable does not change how the command ended", () =>
+		live(
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const root = yield* fs.makeTempDirectoryScoped({ prefix: "silk-locked-" });
+				const temp = `${root}/temp`;
+				yield* fs.makeDirectory(temp);
+				// The command removes its throwaway directory's write permission, so the end of the operation cannot remove it.
+				// Unlock it afterwards so the test's own temp directory can go.
+				const unlock = Effect.sync(() => {
+					const holder = `${temp}/silk/${ID}`;
+					if (!existsSync(holder)) return;
+					for (const entry of readdirSync(holder)) chmodSync(`${holder}/${entry}`, 0o755);
+				});
+				const { result, log } = yield* run({
+					command: 'chmod 555 "$(dirname "$GITHUB_OUTPUT")"',
+					tempDirectory: () => temp,
+					debug: true,
+				}).pipe(Effect.ensuring(unlock));
+				assert.strictEqual(result.conclusion, "success");
+				assert.strictEqual(result.exitCode, 0);
+				assert.deepStrictEqual(
+					log.filter((line) => line.level === "Error"),
+					[],
+				);
+				// The failed removal is one fixed line at Debug: no path and no error text.
+				assert.deepStrictEqual(
+					log.filter((line) => line.message.includes("could not be removed")),
+					[{ level: "Debug", message: "The throwaway runner files could not be removed" }],
+				);
+			}),
+		),
+	);
+
+	it.live("the command receives the job's own summary file, not a throwaway one", () =>
+		live(
+			Effect.gen(function* () {
+				// The context's environment names `/dev/null`; the kit's throwaway stand-in would be a path in the holder.
+				const { result } = yield* run({
+					command: 'test "$GITHUB_STEP_SUMMARY" = /dev/null && test -z "$(printenv GITHUB_ARTIFACTS)"',
+				});
+				assert.strictEqual(result.conclusion, "success");
 			}),
 		),
 	);

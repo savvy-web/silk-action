@@ -29,9 +29,11 @@
  * **What the commands receive.** `BATS_PATH`, the `bats` executable, always; `BATS_LIB_PATH`, the directory that
  * holds the libraries, only when at least one was installed.
  *
- * **What a failure says.** Every message is fixed text plus the names and versions the plan gave, the host and the
- * kit's reason literal. It never carries a URL, a path, a download body, an installer's `subject`, `stderr` or
- * `cause`, a file system error or a child's output. The version a probe reported is named only when it has the shape
+ * **What a failure says.** Every message is fixed text plus the names and versions the plan gave, the host and, for
+ * a failed provision, the kit's own `ToolInstaller.show` line for the error (`reason.ts`: the reason, the subject
+ * quoted with a URL's userinfo, query and fragment removed, and the HTTP status of a download that failed). It never
+ * carries a child's `stderr`, a `cause`, a response body, a file system error or a child's output; a library that
+ * cannot be placed is one of three fixed messages. The version a probe reported is named only when it has the shape
  * of an exact version.
  *
  * Imports nothing from `bot/`, `steps/` or `program.ts`.

@@ -8,8 +8,8 @@
  * kit's `GitHubMarkdown` (escaping, not string-joins), never a hand-rolled
  * markdown helper.
  *
- * One exception, on purpose: `src/setup/` builds its own messages (fixed text plus plan values and the kit's
- * reason literals), because it must stay extractable into a shared package and so may not import this module.
+ * One exception, on purpose: `src/setup/` builds its own messages (fixed text, plan values, the host and the kit's
+ * own `show` line for an installer failure), because it must stay extractable into a shared package and so may not import this module.
  *
  * @module format
  */

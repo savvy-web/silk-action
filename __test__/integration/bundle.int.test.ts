@@ -606,7 +606,7 @@ describe("dist/ run as the runner runs it", () => {
 							service.entries().map(({ key: saved, finalized }) => ({ key: saved, finalized })),
 							[{ key, finalized: true }],
 						);
-						assert.isAbove(service.entries()[0]?.bytes ?? 0, 0);
+						assert.isAbove(service.entries()[0]?.size ?? 0, 0);
 						assert.deepStrictEqual(warningsOf(first), []);
 
 						// 2. The store is gone from the runner and the cache holds it: an exact hit puts it back, and the

@@ -185,14 +185,18 @@ describe("installPackageManager: the kit fails", () => {
 		const failure = (
 			reason: "integrityMismatch" | "integrityUnverifiable" | "integrityMissing",
 			artifact: "package" | "native",
-			fields: { readonly expected?: string; readonly actual?: string } = {},
+			fields: { readonly expected?: string; readonly actual?: string; readonly subject?: string } = {},
 		) =>
 			new PackageManagerInstallerError({
 				reason,
 				artifact,
 				name: "pnpm",
 				version: "12.10.1",
-				subject: "https://registry.example.test/x.tgz?sig=SECRET-SIG",
+				// The kit names the downloaded file for a `package` check, and the address for the `native` one.
+				subject:
+					artifact === "package"
+						? "/home/runner/work/_temp/pnpm-12.10.1.tgz"
+						: "https://registry.example.test/x.tgz?sig=SECRET-SIG",
 				...fields,
 			});
 		const said = (manager: SetupPackageManager, failWith: PackageManagerInstallerError) =>
@@ -213,7 +217,7 @@ describe("installPackageManager: the kit fails", () => {
 				assert.include(message, "does not match the integrity the plan gave");
 				assert.include(
 					message,
-					`(integrityMismatch: pnpm@12.10.1 (package) "https://registry.example.test/x.tgz": expected ${INTEGRITY}, got ${MEASURED})`,
+					`(integrityMismatch: pnpm@12.10.1 (package) "/home/runner/work/_temp/pnpm-12.10.1.tgz": expected ${INTEGRITY}, got ${MEASURED})`,
 				);
 			}),
 		);

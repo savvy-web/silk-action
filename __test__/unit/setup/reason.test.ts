@@ -93,13 +93,11 @@ describe("installerFailed: the kit's own line is the tail", () => {
 const archiveWithoutBinary = (): Buffer => {
 	const root = mkdtempSync(join(tmpdir(), "silk-layout-"));
 	try {
-		mkdirSync(join(root, "wrapper", "bin"), { recursive: true });
-		writeFileSync(join(root, "wrapper", "bin", "something-else"), "#!/bin/sh\n");
-		const archive = join(tmpdir(), `silk-layout-${process.pid}-${Date.now()}.tgz`);
-		execFileSync("tar", ["-czf", archive, "-C", root, "wrapper"]);
-		const bytes = readFileSync(archive);
-		rmSync(archive);
-		return bytes;
+		mkdirSync(join(root, "src", "wrapper", "bin"), { recursive: true });
+		writeFileSync(join(root, "src", "wrapper", "bin", "something-else"), "#!/bin/sh\n");
+		const archive = join(root, "layout.tgz");
+		execFileSync("tar", ["-czf", archive, "-C", join(root, "src"), "wrapper"]);
+		return readFileSync(archive);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
