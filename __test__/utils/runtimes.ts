@@ -14,9 +14,9 @@
 import type {
 	ProvisionArchiveOptions,
 	ProvisionFileOptions,
-	ProvisionedFile,
 	ToolInstallerShape,
 	ToolInstallerTestEntry,
+	ToolInstallerTestOverrides,
 } from "@effected/github-actions";
 import { ToolInstaller, ToolInstallerError } from "@effected/github-actions";
 import { Effect, FileSystem, Layer } from "effect";
@@ -74,26 +74,20 @@ export const stageRuntime = (name: RuntimeName, script: string) =>
 	});
 
 /**
- * One `provisionArchive` call a recording installer saw.
- *
- * @remarks
- * The kit's options are generic in the error and requirements of the `verify` a call may carry. A recorder holds calls
- * of every `verify`, so it records them as `unknown`: `Effect` is covariant in both, so a call with any `verify` is
- * assignable to it, where `<never, never>` (the default) takes none.
+ * One `provisionArchive` call a recording installer saw: the call's options without `verify`, which is what the kit's
+ * double hands an override (it runs `verify` itself, over the answer).
  */
-export type ProvisionCall = ProvisionArchiveOptions<unknown, unknown>;
+export type ProvisionCall = Omit<ProvisionArchiveOptions, "verify">;
 
-/** One `provisionFile` call a recording installer saw (`unknown` for the same reason as {@link ProvisionCall}). */
-export type ProvisionFileCall = ProvisionFileOptions<unknown, unknown>;
+/** One `provisionFile` call a recording installer saw (without `verify`, for the same reason as {@link ProvisionCall}). */
+export type ProvisionFileCall = Omit<ProvisionFileOptions, "verify">;
+
+/** The two members a recording installer overrides, as the kit's double takes them: plain functions. */
+type ProvisionFileMember = NonNullable<ToolInstallerTestOverrides["provisionFile"]>;
+type ProvisionArchiveMember = NonNullable<ToolInstallerTestOverrides["provisionArchive"]>;
 
 /** What a recording installer answers a call with: a staged tool, or the error to fail with. */
 export type ProvisionAnswer = StagedTool | ToolInstallerError;
-
-/**
- * What the kit's answer holds besides the binary: the staged directories and a fresh install (`hit` and `replaced`
- * are `false`). The one place a `ProvisionedFile` is begun, so a field the kit adds is added here and not in each suite.
- */
-const freshInstall = (staged: StagedTool) => ({ ...staged, hit: false, replaced: false }) as const;
 
 /** What a recording installer answers `provisionFile` with, and where it records the calls. */
 export interface FileProvisioning {
@@ -102,64 +96,45 @@ export interface FileProvisioning {
 }
 
 /**
- * A `provisionFile` member that records its options and answers `answer(options)`.
+ * A `provisionFile` override that records its options and answers `answer(options)`: a fresh install (`hit: false`).
  *
  * @remarks
- * The kit's member is generic (`<E, R>`, for the `verify` a call may carry). This double never runs a call's `verify`
- * and always answers `hit: false` and `replaced: false`: nothing in `src/` passes `verify`, so that is exact today, but
- * a suite on this double would pass without a check ever running. It must be extended (run `verify` on a hit and on
- * the fresh install, answer `replaced`) before `src/` adopts `verify`.
+ * A plain function, which the kit's double accepts (`ToolInstallerTestOverrides`). The double runs a call's `verify`
+ * over the answer and sets `replaced` itself, so this one never sees `verify` and nothing in `src/` passes one. A suite
+ * that needs a hit answers one with a seeded tool cache (`seededToolCache`), where the double's own model does.
  */
 const recordingFile =
-	(calls: Array<ProvisionFileCall>, answer: FileProvisioning["answer"]): ToolInstallerShape["provisionFile"] =>
-	<E, R>(options: ProvisionFileOptions<E, R>) =>
+	(calls: Array<ProvisionFileCall>, answer: FileProvisioning["answer"]): ProvisionFileMember =>
+	(options) =>
 		Effect.suspend(() => {
 			calls.push(options);
 			const staged = answer(options);
 			return staged instanceof ToolInstallerError
 				? Effect.fail(staged)
-				: Effect.succeed({ ...freshInstall(staged), binary: `${staged.binDir}/${options.binary}` });
+				: Effect.succeed({ ...staged, binary: `${staged.binDir}/${options.binary}`, hit: false });
 		});
 
 /**
- * A `provisionArchive` member that records its options and answers `answer(options)`.
+ * A `provisionArchive` override that records its options and answers `answer(options)`: a fresh install (`hit: false`),
+ * its `binary` following the call's (`undefined` for a call that named only `requires`).
  *
  * @remarks
- * The kit's member is two generic overloads (a call that names a `binary` answers it typed present, a call that names
- * only `requires` answers `undefined`). One function cannot be both without a cast, and the answer's `binary` follows
- * the call's, so the overloads are stated once here, as a function declaration whose signatures are the kit's. Like
- * {@link recordingFile} it never runs a call's `verify` and answers `hit: false`, `replaced: false`: extend it before
- * `src/` adopts `verify`.
+ * A plain function, like {@link recordingFile}: the kit's double runs `verify` and sets `replaced`.
  */
-const recordingArchive = (
-	calls: Array<ProvisionCall>,
-	answer: (options: ProvisionCall) => ProvisionAnswer,
-): ToolInstallerShape["provisionArchive"] => {
-	function provisionArchive<E, R>(
-		options: ProvisionArchiveOptions<E, R, string> & { readonly binary: string },
-	): Effect.Effect<ProvisionedFile, ToolInstallerError>;
-	function provisionArchive<E, R>(
-		options: ProvisionArchiveOptions<E, R, undefined> & {
-			readonly binary?: undefined;
-			readonly requires: readonly [string, ...Array<string>];
-		},
-	): Effect.Effect<ProvisionedFile<string | undefined>, ToolInstallerError>;
-	function provisionArchive(
-		options: ProvisionCall,
-	): Effect.Effect<ProvisionedFile<string | undefined>, ToolInstallerError> {
-		return Effect.suspend(() => {
+const recordingArchive =
+	(calls: Array<ProvisionCall>, answer: (options: ProvisionCall) => ProvisionAnswer): ProvisionArchiveMember =>
+	(options) =>
+		Effect.suspend(() => {
 			calls.push(options);
 			const staged = answer(options);
 			return staged instanceof ToolInstallerError
 				? Effect.fail(staged)
 				: Effect.succeed({
-						...freshInstall(staged),
+						...staged,
 						binary: options.binary === undefined ? undefined : `${staged.binDir}/${options.binary}`,
+						hit: false,
 					});
 		});
-	}
-	return provisionArchive;
-};
 
 /**
  * A `ToolInstaller` whose `provisionArchive` records its options and answers
@@ -251,7 +226,7 @@ export const stageLibrary = (name: string, version: string) =>
  */
 export const seededToolCache = (
 	entries: ReadonlyArray<ToolInstallerTestEntry>,
-	overrides: Partial<ToolInstallerShape> = {},
+	overrides: ToolInstallerTestOverrides = {},
 	installs: ReadonlyArray<ToolInstallerTestEntry> = [],
 ) =>
 	Effect.gen(function* () {

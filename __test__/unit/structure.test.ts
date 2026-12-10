@@ -363,35 +363,3 @@ describe("setup confinement", () => {
 		assert.deepStrictEqual(relative, []);
 	});
 });
-
-/** Whether a source names `collectVersion`, as an import, a call or anything else. */
-const namesCollectVersion = (source: string): boolean => /\bcollectVersion\b/.test(source);
-
-describe("the probe's unguarded call", () => {
-	it("sees an import and a call of collectVersion, and not a longer name (the control)", () => {
-		for (const form of [
-			'import { collectVersion } from "./probe.js";',
-			"const outcome = collectVersion(file, options);",
-			"export const collectVersion = (file: string) => file;",
-		]) {
-			assert.isTrue(namesCollectVersion(form), `missed: ${form}`);
-		}
-		for (const form of ["const collectVersions = 1;", "const precollectVersion = 1;", "probeVersion(file, options);"]) {
-			assert.isFalse(namesCollectVersion(form), `false positive: ${form}`);
-		}
-	});
-
-	it("no module under src/ but src/setup/probe.ts names collectVersion, whose failure carries the child's output", () => {
-		const sources = walk(join(repoRoot, "src"), (name) => name.endsWith(".ts"));
-		const probe = join(repoRoot, "src", "setup", "probe.ts");
-		// Control: the scan finds the one module that does name it.
-		assert.isTrue(
-			sources.some((file) => file === probe && namesCollectVersion(readFileSync(file, "utf8"))),
-			"the scan did not see collectVersion in src/setup/probe.ts",
-		);
-		const offenders = sources
-			.filter((file) => file !== probe && namesCollectVersion(readFileSync(file, "utf8")))
-			.map((file) => file.slice(repoRoot.length));
-		assert.deepStrictEqual(offenders, []);
-	});
-});

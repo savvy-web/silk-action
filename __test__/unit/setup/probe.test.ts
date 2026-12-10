@@ -2,10 +2,13 @@ import { tmpdir } from "node:os";
 import { inspect } from "node:util";
 import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
+import { Run } from "@effected/commands";
 import { Cause, Duration, Effect, Exit, Fiber, FileSystem, Logger, Option, References, Tracer } from "effect";
+import type { ChildProcessSpawner } from "effect/process";
+import { ChildProcess } from "effect/process";
 import type { Host } from "../../../src/setup/host.js";
-import type { Probe, ProbeLimits } from "../../../src/setup/probe.js";
-import { checkVersion, collectVersion, linesOf, probeVersion } from "../../../src/setup/probe.js";
+import type { Probe, ProbeLimits, ProbeOptions } from "../../../src/setup/probe.js";
+import { checkVersion, linesOf, probeVersion } from "../../../src/setup/probe.js";
 import { stageRuntime } from "../../utils/runtimes.js";
 
 const LIMITS: ProbeLimits = { timeout: Duration.seconds(30), killGrace: Duration.seconds(2) };
@@ -157,13 +160,74 @@ describe("probeVersion", () => {
 	}
 
 	/**
+	 * Every string, number and byte an object holds, found by walking its own properties (symbol keys and
+	 * non-enumerable ones included), its accessors, its prototype chain up to a plain object's and the entries of a
+	 * `Map`, a `Set` and a typed array, recursively. What a `WeakMap` holds cannot be walked, which is the point.
+	 */
+	const holdings = (root: unknown): string => {
+		const found: Array<string> = [];
+		const seen = new Set<unknown>();
+		const visit = (value: unknown): void => {
+			if (typeof value !== "object" && typeof value !== "function") {
+				found.push(String(value));
+				return;
+			}
+			if (value === null || seen.has(value)) return;
+			seen.add(value);
+			if (ArrayBuffer.isView(value)) {
+				found.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString("utf8"));
+			}
+			if (value instanceof Map) {
+				for (const [key, entry] of value) {
+					visit(key);
+					visit(entry);
+				}
+			}
+			if (value instanceof Set) {
+				for (const entry of value) visit(entry);
+			}
+			for (const key of Reflect.ownKeys(value)) {
+				found.push(String(key));
+				const descriptor = Object.getOwnPropertyDescriptor(value, key);
+				if (descriptor === undefined) continue;
+				if ("value" in descriptor) {
+					visit(descriptor.value);
+				} else {
+					visit(descriptor.get);
+					visit(descriptor.set);
+				}
+			}
+			const prototype = Object.getPrototypeOf(value);
+			if (prototype !== Object.prototype && prototype !== Function.prototype && prototype !== Array.prototype) {
+				visit(prototype);
+			}
+		};
+		visit(root);
+		return found.join("\n");
+	};
+
+	/** The text of one rendering that can throw (a cyclic structure, a getter): what it threw, as text. */
+	const attempt = (render: () => string | undefined): string => {
+		try {
+			return render() ?? "";
+		} catch (error) {
+			return `threw ${String(error)}`;
+		}
+	};
+
+	/**
 	 * Runs a staged script as the probe under a logger at level `All` and a tracer that records every span: its name,
 	 * attributes, events and how it ended, the exit rendered every way an exporter could (the object as `util.inspect`
-	 * shows it, a failure's `Cause.pretty`, `String`, `message` and `JSON.stringify`, and a success's value as JSON).
-	 * Answers the outcome and everything recorded, as `records` and as one text. Spans of every level are kept, the
-	 * kit's `Debug` ones included.
+	 * shows it with and without `showHidden`, `JSON.stringify` of the exit, of the failure and of a success's value,
+	 * a failure's `Cause.pretty`, `String` and `message`, and a walk of everything the exit holds). Answers the outcome
+	 * and everything recorded, as `records` and as one text. Spans of every level are kept, the kit's `Debug` ones
+	 * included. `run` is what runs under the recorder.
 	 */
-	const observed = (body: string, limits: ProbeLimits = LIMITS, run: typeof probeVersion = probeVersion) => {
+	const observedRun = <A>(
+		body: string,
+		limits: ProbeLimits,
+		run: (file: string, options: ProbeOptions) => Effect.Effect<A, never, ChildProcessSpawner.ChildProcessSpawner>,
+	) => {
 		const records: Array<Seen> = [];
 		const tracer = Tracer.make({
 			span: (options) => {
@@ -184,8 +248,17 @@ describe("probeVersion", () => {
 					end: (_end, exit) => {
 						const note = (kind: string, text: string) => records.push({ kind, span: options.name, text });
 						note("exit-inspect", inspect(exit, { depth: null }));
+						note("exit-inspect-hidden", inspect(exit, { depth: null, showHidden: true }));
+						note(
+							"exit-json",
+							attempt(() => JSON.stringify(exit)),
+						);
+						note("exit-walk", holdings(exit));
 						if (Exit.isSuccess(exit)) {
-							note("exit-value", JSON.stringify(exit.value));
+							note(
+								"exit-value",
+								attempt(() => JSON.stringify(exit.value)),
+							);
 							return;
 						}
 						note("exit-pretty", Cause.pretty(exit.cause));
@@ -193,19 +266,26 @@ describe("probeVersion", () => {
 							if (Cause.isFailReason(reason)) {
 								note("exit-string", String(reason.error));
 								note("exit-message", reason.error instanceof Error ? reason.error.message : "");
-								note("exit-json", JSON.stringify(reason.error));
+								note(
+									"exit-error-json",
+									attempt(() => JSON.stringify(reason.error)),
+								);
 							}
 						}
 					},
 					attribute: (key, value) => {
 						attributes.set(key, value);
-						records.push({ kind: "attribute", span: options.name, text: `${key}=${inspect(value, { depth: null })}` });
+						records.push({
+							kind: "attribute",
+							span: options.name,
+							text: `${key}=${inspect(value, { depth: null, showHidden: true })}`,
+						});
 					},
 					event: (name, _time, eventAttributes) => {
 						records.push({
 							kind: "event",
 							span: options.name,
-							text: `${name} ${inspect(eventAttributes, { depth: null })}`,
+							text: `${name} ${inspect(eventAttributes, { depth: null, showHidden: true })}`,
 						});
 					},
 					addLinks: () => {},
@@ -215,7 +295,7 @@ describe("probeVersion", () => {
 		const logs: Array<string> = [];
 		const recorder = Logger.make<unknown, void>(({ logLevel, message, cause }) => {
 			logs.push(
-				`${logLevel} ${inspect(message, { depth: null })} ${cause.reasons.length === 0 ? "" : Cause.pretty(cause)}`,
+				`${logLevel} ${inspect(message, { depth: null, showHidden: true })} ${cause.reasons.length === 0 ? "" : Cause.pretty(cause)}`,
 			);
 		});
 		return Effect.scoped(
@@ -233,88 +313,122 @@ describe("probeVersion", () => {
 					Effect.provideService(References.MinimumTraceLevel, "All"),
 				);
 				const seen = [...records.map((record) => `${record.kind} ${record.span} ${record.text}`), ...logs].join("\n");
-				return { outcome, seen, records };
+				return { outcome, seen, records, logs };
 			}),
 		).pipe(Effect.provide(NodeServices.layer));
 	};
 
+	/** {@link observedRun} over the probe itself. */
+	const observed = (body: string, limits: ProbeLimits = LIMITS) => observedRun(body, limits, probeVersion);
+
 	const MARKER = "MARKER-FROM-THE-CHILD";
 	const SHORT = { timeout: Duration.millis(400), killGrace: Duration.millis(200) };
 
+	const KIT_SPAN = "effected.commands.Run.collect";
+
+	/** Whether any recorded rendering or log line holds the marker, and which. */
+	const holding = (records: ReadonlyArray<Seen>, logs: ReadonlyArray<string>): ReadonlyArray<string> => [
+		...new Set([
+			...records.filter((record) => record.text.includes(MARKER)).map((record) => `${record.kind} ${record.span}`),
+			...logs.filter((line) => line.includes(MARKER)).map(() => "log line"),
+		]),
+	];
+
+	// What the kit's span ends with. The probe leaves tracing on: `Run.collect` opens a span, and the kit ends it with
+	// a stand-in, an empty token for a result and an error without the child's streams for a failure, while the real
+	// ones wait in a `WeakMap` nothing reachable from the exit points to. Every ending a child can have, the success
+	// included (a version line is not secret, but the span still holds none of it).
 	for (const [label, body, limits, expected] of [
 		["a child that prints and is then ended by a signal", `printf '${MARKER}'; kill -KILL $$`, LIMITS, "Signaled"],
 		["a child that prints and exits non-zero", `printf '${MARKER}'; exit 7`, LIMITS, "Failed"],
 		["a child that prints past the cap, marker first", `printf '${MARKER}'; ${bytes(2000)}`, LIMITS, "TooLong"],
 		["a child that prints and then never answers", `printf '${MARKER}'; while :; do :; done`, SHORT, "TimedOut"],
+		["a child that reports and exits zero", `printf '${MARKER}\\n'`, LIMITS, "Reported"],
 	] as const) {
-		it.live(`nothing ${label} printed reaches a log line or a span`, () =>
+		it.live(`the kit's span is recorded and nothing ${label} printed is in it or in a log line`, () =>
 			Effect.gen(function* () {
-				const { outcome, seen } = yield* observed(body, limits);
+				const { outcome, records, logs } = yield* observed(body, limits);
 				assert.strictEqual(outcome._tag, expected);
-				assert.notInclude(seen, MARKER);
-				// Tracing is off for the whole call, the kit's own child spans inside it included: no span at all.
-				assert.notInclude(seen, "span ");
+				assert.isTrue(
+					records.some((record) => record.kind === "span" && record.span === KIT_SPAN),
+					"the kit's span is recorded",
+				);
+				assert.isTrue(
+					records.some((record) => record.kind === "exit-inspect-hidden" && record.span === KIT_SPAN),
+					"the span's exit was rendered",
+				);
+				assert.deepStrictEqual(holding(records, logs), []);
+				// The success is the caller's own: the report is in the answer, and in no span.
+				if (outcome._tag === "Reported") assert.strictEqual(outcome.text, `${MARKER}\n`);
 			}),
 		);
 	}
 
-	/** The probe's own call, with no guard around it: what the probe would be without `Effect.withTracerEnabled(false)`. */
-	const unguarded: typeof probeVersion = (file, options) =>
-		collectVersion(file, options).pipe(Effect.ignore, Effect.as<Probe>({ _tag: "CouldNotRun" }));
+	describe("controls: the recorder can see what it is looking for", () => {
+		/** A span of our own around the same call with no veil: what the kit's span used to be before it ended with a stand-in. */
+		const bare = (file: string, options: ProbeOptions) =>
+			Run.collect(ChildProcess.make(file, ["--version"], { cwd: options.cwd, stdin: "ignore", stderr: "ignore" }), {
+				timeout: options.limits.timeout,
+				killGrace: options.limits.killGrace,
+			}).pipe(Effect.withSpan("own span"), Effect.ignore);
 
-	it.live("control: the recorder sees the kit's spans, a timed-out run's child span included", () =>
-		Effect.gen(function* () {
-			const { seen } = yield* observed("while :; do :; done", SHORT, unguarded);
-			assert.include(seen, "span effected.commands.Run.collect");
-			assert.include(seen, "span effected.commands.deadline.stopChild");
-		}),
-	);
-
-	/**
-	 * Why the guard stays. The kit's `Run.collect` is a span, recorded here with the guard off, and its exit no longer
-	 * puts a child's output in the failure's `message`, `String` or `Cause.pretty` (round 9). Two renderings an exporter
-	 * could still produce hold it, though: a failure's own fields (`CommandFailedError.stdout`, which `JSON.stringify` and
-	 * `util.inspect` show) and a success's value (a non-zero exit is a result, and it carries `stdout`). So the listed
-	 * kinds, and no others, hold the marker. When the kit stops carrying the output on a span's exit, this fails on the
-	 * kinds that no longer leak: that is the moment the guard can go.
-	 */
-	for (const [label, body, limits, leaking] of [
-		[
-			"a child that prints and is then ended by a signal",
-			`printf '${MARKER}'; kill -KILL $$`,
-			LIMITS,
-			["exit-inspect", "exit-json"],
-		],
-		["a child that prints and exits non-zero", `printf '${MARKER}'; exit 7`, LIMITS, ["exit-inspect", "exit-value"]],
-		["a child that prints past the cap, marker first", `printf '${MARKER}'; ${bytes(2000)}`, LIMITS, []],
-		["a child that prints and then never answers", `printf '${MARKER}'; while :; do :; done`, SHORT, []],
-	] as const) {
-		it.live(
-			`unguarded, the kit's span exit for ${label} holds its output only in: ${leaking.join(", ") || "nothing"}`,
-			() =>
+		for (const [label, body, kinds] of [
+			[
+				"a non-zero exit's result",
+				`printf '${MARKER}'; exit 7`,
+				["exit-inspect", "exit-inspect-hidden", "exit-value", "exit-json", "exit-walk"],
+			],
+			["a signalled child's failure", `printf '${MARKER}'; kill -KILL $$`, ["exit-error-json"]],
+		] as const) {
+			it.live(`a span of ours with no veil holds ${label}`, () =>
 				Effect.gen(function* () {
-					const { records } = yield* observed(body, limits, unguarded);
-					assert.isTrue(
-						records.some((record) => record.kind === "span" && record.span === "effected.commands.Run.collect"),
-						"the kit's span is recorded",
-					);
-					const holding = [
-						...new Set(records.filter((record) => record.text.includes(MARKER)).map((record) => record.kind)),
-					];
-					assert.deepStrictEqual(holding.sort(), [...leaking].sort());
-					// The three renderings a message, a log line or an exporter's exception event is made from are clean for all four.
-					for (const kind of ["exit-message", "exit-pretty", "exit-string"]) {
-						assert.notInclude(
-							records
-								.filter((record) => record.kind === kind)
-								.map((record) => record.text)
-								.join("\n"),
-							MARKER,
+					const { records } = yield* observedRun(body, LIMITS, bare);
+					const own = records.filter((record) => record.span === "own span" && record.text.includes(MARKER));
+					for (const kind of kinds) {
+						assert.isTrue(
+							own.some((record) => record.kind === kind),
+							`the ${kind} rendering holds the marker`,
 						);
 					}
 				}),
-		);
-	}
+			);
+		}
+
+		it("the walk reaches a symbol key, a non-enumerable property, an accessor, bytes, a Map, a Set and the prototype", () => {
+			const hidden = {} as Record<PropertyKey, unknown>;
+			Object.defineProperty(hidden, "quiet", { value: "IN-NON-ENUMERABLE", enumerable: false });
+			Object.defineProperty(hidden, "computed", { get: () => "A-GETTER", enumerable: false });
+			hidden[Symbol("IN-A-SYMBOL-KEY")] = 1;
+			hidden.bytes = Buffer.from("IN-BYTES");
+			hidden.map = new Map([["IN-MAP-KEY", "IN-MAP-VALUE"]]);
+			hidden.set = new Set(["IN-SET"]);
+			class Holder {}
+			(Holder.prototype as unknown as Record<string, unknown>).onPrototype = "IN-PROTOTYPE";
+			hidden.nested = { deeper: [new Holder()] };
+			const text = holdings(hidden);
+			for (const needle of [
+				"IN-NON-ENUMERABLE",
+				"IN-A-SYMBOL-KEY",
+				"IN-BYTES",
+				"IN-MAP-KEY",
+				"IN-MAP-VALUE",
+				"IN-SET",
+				"IN-PROTOTYPE",
+			]) {
+				assert.include(text, needle);
+			}
+		});
+	});
+
+	it.live("the kit's own child span of a run that had to stop its child is recorded and holds nothing either", () =>
+		Effect.gen(function* () {
+			const { records, logs } = yield* observed(`printf '${MARKER}'; while :; do :; done`, SHORT);
+			assert.isTrue(
+				records.some((record) => record.kind === "span" && record.span === "effected.commands.deadline.stopChild"),
+			);
+			assert.deepStrictEqual(holding(records, logs), []);
+		}),
+	);
 
 	it.live(
 		"an interruption from outside ends a child that ignores SIGTERM within the kill grace",

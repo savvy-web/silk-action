@@ -24,10 +24,12 @@
  * A probe never fails: how it ended is its answer ({@link Probe}), and
  * {@link checkVersion} rules on it, for every component alike. Nothing the child
  * printed leaves this module except the text of a report that ended inside the
- * limit: not in an error, a log line or a span. The kit's `Run.collect` is a span whose exit still holds the output
- * of a signalled child (the failure's own `stdout` field) and of one that exited non-zero (the result's), though
- * no longer in a failure's `message`, so the call runs with tracing off (`Effect.withTracerEnabled(false)`), and its
- * errors are reduced to a {@link Probe} by their kind alone.
+ * limit: not in an error, a log line or a span. The kit's `Run.collect` opens a span that ends with a
+ * stand-in (`OutputVeil`): an empty token for a result and, for a failure, an error with the same kind,
+ * command, arguments, exit code and signal and none of the child's streams, while the caller gets the real ones. So the
+ * span is left on and shows nothing a child printed (`probe.test.ts` renders its exit every way an exporter could for
+ * each ending a child can have). The kit's errors are reduced to a {@link Probe} by their kind alone, so what they
+ * carry never leaves this module either.
  *
  * Imports nothing from `bot/`, `steps/` or `program.ts`.
  *
@@ -79,44 +81,6 @@ export type Probe =
 	| { readonly _tag: "CouldNotRun" };
 
 /**
- * Runs `<file> --version` through the kit's `Run.collect` and answers what the kit does, unguarded: the call
- * {@link probeVersion} makes, before tracing is turned off and before its failures are mapped.
- *
- * @remarks
- * Exported for `probe.test.ts` alone, which runs this very call with the guard off to see what a span exit would
- * hold, so the check that the guard is still needed is about the command the probe really runs. Nothing else may
- * name it, which `structure.test.ts` enforces over `src/`: its failure carries the child's stdout and stderr.
- *
- * `environment` is the action's whole environment (`ActionEnvironment`'s `all`), read once by the caller: the child's
- * own is that with the action's inputs, state and credentials removed, and `pathPrepends` (a package manager's
- * `node` is found there) in front of its `PATH`. Stdin and stderr are ignored: a stream the command sends elsewhere
- * is not captured and never counted, so only stdout is bounded, at {@link PROBE_LIMIT_BYTES}. The run fails the
- * moment the extra byte arrives, before it is kept, so a binary that never stops printing costs a bounded amount of
- * memory. The run's own `timeout` ends one that does not answer. Either way the run stops the child with `SIGTERM`
- * to its process group and, after `killGrace`, `SIGKILL`. `killGrace` is given to `Run` itself, which also copies it
- * onto the command as its `forceKillAfter` (the command sets none), so an interruption from outside the run is
- * bounded too.
- */
-export const collectVersion = (file: string, options: ProbeOptions) =>
-	Run.collect(
-		ChildProcess.make(file, ["--version"], {
-			...ChildEnv.withhold(options.environment, {
-				...ChildEnv.actionAndStepPrivate,
-				platform: options.host.platform,
-				prependPath: options.pathPrepends ?? [],
-			}),
-			cwd: options.cwd,
-			stdin: "ignore",
-			stderr: "ignore",
-		}),
-		{
-			timeout: options.limits.timeout,
-			killGrace: options.limits.killGrace,
-			maxOutputBytes: PROBE_LIMIT_BYTES,
-		},
-	);
-
-/**
  * How a failed run ended, by its kind alone (never by what the child printed, which the error also carries).
  *
  * @remarks
@@ -153,21 +117,40 @@ export interface ProbeOptions {
  * Asks `file` its version and answers how that ended.
  *
  * @remarks
- * The call is {@link collectVersion}'s, with tracing off and every failure mapped to a {@link Probe} by its kind
- * alone: the kit's errors carry the child's stdout and stderr and are dropped here, so nothing the child printed is
- * logged, rendered or attached as a cause.
+ * Runs `<file> --version` through the kit's `Run.collect`. `options.environment` is the action's whole environment
+ * (`ActionEnvironment`'s `all`), read once by the caller: the child's own is that with the action's inputs, state and
+ * credentials removed, and `pathPrepends` (a package manager's `node` is found there) in front of its `PATH`. Stdin
+ * and stderr are ignored: a stream the command sends elsewhere is not captured and never counted, so only stdout is
+ * bounded, at {@link PROBE_LIMIT_BYTES}. The run fails the moment the extra byte arrives, before it is kept, so a binary
+ * that never stops printing costs a bounded amount of memory. The run's own `timeout` ends one that does not answer.
+ * Either way the run stops the child with `SIGTERM` to its process group and, after `killGrace`, `SIGKILL`. `killGrace`
+ * is given to `Run` itself, which also copies it onto the command as its `forceKillAfter` (the command sets none), so
+ * an interruption from outside the run is bounded too.
+ *
+ * Every failure is mapped to a {@link Probe} by its kind alone: the kit's errors carry the child's stdout and stderr and
+ * are dropped here, so nothing the child printed is logged, rendered or attached as a cause.
  */
 export const probeVersion = (
 	file: string,
 	options: ProbeOptions,
 ): Effect.Effect<Probe, never, ChildProcessSpawner.ChildProcessSpawner> =>
-	collectVersion(file, options).pipe(
-		// `Run.collect` is a span, and a span ends with the run's exit, which holds what a child printed: a signalled
-		// child's `CommandFailedError` has it in its `stdout` field, and a non-zero exit's result has it too. The kit
-		// keeps it out of the error's `message` (so out of `Cause.pretty` and `String`), but an exporter that renders
-		// the exit as an object or as JSON is handed it, and `probe.test.ts` pins which renderings do. Tracing is off for
-		// the whole call (`TracerEnabled` is a reference, so the kit's own child spans inside it are off too).
-		Effect.withTracerEnabled(false),
+	Run.collect(
+		ChildProcess.make(file, ["--version"], {
+			...ChildEnv.withhold(options.environment, {
+				...ChildEnv.actionAndStepPrivate,
+				platform: options.host.platform,
+				prependPath: options.pathPrepends ?? [],
+			}),
+			cwd: options.cwd,
+			stdin: "ignore",
+			stderr: "ignore",
+		}),
+		{
+			timeout: options.limits.timeout,
+			killGrace: options.limits.killGrace,
+			maxOutputBytes: PROBE_LIMIT_BYTES,
+		},
+	).pipe(
 		Effect.map(
 			(output): Probe =>
 				output.exitCode === 0 ? { _tag: "Reported", text: output.stdout } : { _tag: "Failed", code: output.exitCode },
