@@ -486,9 +486,19 @@ describe("probeVersion", () => {
 		const FINALIZER_DEFECT = "the scope's finalizer defect";
 
 		/**
-		 * `run` over the real spawner wrapped so that the scope a spawn runs in gains one more finalizer, which dies. It
-		 * runs first when the scope closes, so the child is still being ended when the defect is raised. Answers the exit:
-		 * what leaves `run` to its caller.
+		 * The real spawner wrapped so that the scope a spawn runs in gains one more finalizer. It runs first when the scope
+		 * closes, so the child is still being ended while it runs. Needs the real spawner in its context.
+		 */
+		const spawnerWithFinalizer = (finalizer: Effect.Effect<void>) =>
+			Effect.gen(function* () {
+				const real = yield* ChildProcessSpawner.ChildProcessSpawner;
+				return ChildProcessSpawner.make((command) =>
+					real.spawn(command).pipe(Effect.tap(() => Effect.addFinalizer(() => finalizer))),
+				);
+			});
+
+		/**
+		 * `run` over a spawner whose scope gains a finalizer that dies. Answers the exit: what leaves `run` to its caller.
 		 */
 		const rigged =
 			<A, E>(
@@ -496,10 +506,7 @@ describe("probeVersion", () => {
 			) =>
 			(file: string, options: ProbeOptions) =>
 				Effect.gen(function* () {
-					const real = yield* ChildProcessSpawner.ChildProcessSpawner;
-					const spawner = ChildProcessSpawner.make((command) =>
-						real.spawn(command).pipe(Effect.tap(() => Effect.addFinalizer(() => Effect.die(FINALIZER_DEFECT)))),
-					);
+					const spawner = yield* spawnerWithFinalizer(Effect.die(FINALIZER_DEFECT));
 					return yield* Effect.exit(run(file, options)).pipe(
 						Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
 					);
@@ -575,40 +582,37 @@ describe("probeVersion", () => {
 				}),
 		);
 
+		/** How long the rig waits for each step before it dies naming it: under the 5-second default of a case, so it can be seen. */
+		const RIG_BOUND = Duration.seconds(3);
+
 		/**
-		 * `run` over a spawner whose scope gains a finalizer that dies, held on a latch: the interruption is requested while
-		 * it waits and only then is it released, so the order is certain, with no sleep racing a child. The rig runs `run`
-		 * in a fiber of its own, waits for the child to have ended and the scope to be closing, interrupts the fiber, lets the
-		 * finalizer die and answers that fiber's exit. Both waits are bounded and name what did not happen.
+		 * `run` over a spawner whose scope gains a finalizer held on a latch, which then does `afterRelease` (die, or not):
+		 * the interruption is requested while it waits and only then is it released, so the order is certain, with no sleep
+		 * racing a child. The rig runs `run` in a fiber of its own, waits for the child to have ended and the scope to be
+		 * closing, interrupts the fiber, releases the finalizer and answers that fiber's exit. Both waits are bounded by
+		 * {@link RIG_BOUND}, which is shorter than a case's own timeout, and die naming what did not happen.
 		 */
 		const interruptedWhileClosing =
+			(afterRelease: Effect.Effect<void>) =>
 			<A, E>(
 				run: (file: string, options: ProbeOptions) => Effect.Effect<A, E, ChildProcessSpawner.ChildProcessSpawner>,
 			) =>
 			(file: string, options: ProbeOptions) =>
 				Effect.gen(function* () {
-					const real = yield* ChildProcessSpawner.ChildProcessSpawner;
 					const inFinalizer = yield* Deferred.make<void>();
 					const release = yield* Deferred.make<void>();
-					const spawner = ChildProcessSpawner.make((command) =>
-						real
-							.spawn(command)
-							.pipe(
-								Effect.tap(() =>
-									Effect.addFinalizer(() =>
-										Deferred.succeed(inFinalizer, undefined).pipe(
-											Effect.andThen(Deferred.await(release)),
-											Effect.andThen(Effect.die(FINALIZER_DEFECT)),
-										),
-									),
-								),
-							),
+					const spawner = yield* spawnerWithFinalizer(
+						Deferred.succeed(inFinalizer, undefined).pipe(
+							Effect.andThen(Deferred.await(release)),
+							Effect.andThen(afterRelease),
+						),
 					);
 					const bounded = <X, EX, RX>(what: string, effect: Effect.Effect<X, EX, RX>) =>
 						effect.pipe(
 							Effect.timeoutOrElse({
-								duration: Duration.seconds(10),
-								orElse: () => Effect.die(`the rig hung: ${what} did not happen within 10 seconds`),
+								duration: RIG_BOUND,
+								orElse: () =>
+									Effect.die(`the rig hung: ${what} did not happen within ${Duration.toSeconds(RIG_BOUND)} seconds`),
 							}),
 						);
 					const fiber = yield* Effect.forkChild(
@@ -636,7 +640,7 @@ describe("probeVersion", () => {
 						const { outcome, records, logs } = yield* observedRun(
 							signalled,
 							LIMITS,
-							interruptedWhileClosing(probeVersion),
+							interruptedWhileClosing(Effect.die(FINALIZER_DEFECT))(probeVersion),
 						);
 						// The rig drives the path: both the finalizer's defect and the interruption are in what leaves, and in the
 						// kit's span, so this cannot pass on a build where the path is no longer reached.
@@ -684,14 +688,55 @@ describe("probeVersion", () => {
 						);
 					}),
 			);
+
+			it.live(
+				"and no finalizer dies: the span ends with the command's stand-in and the interruption, the caller gets the interruption alone",
+				() =>
+					Effect.gen(function* () {
+						const { outcome, records, logs } = yield* observedRun(
+							signalled,
+							LIMITS,
+							interruptedWhileClosing(Effect.void)(probeVersion),
+						);
+						// The run failed with the child's signal as the interruption was pending: the kit's span keeps that failure, as
+						// its stand-in, beside the interruption, and its un-veiling is skipped, so the caller keeps the interruption alone.
+						assert.isTrue(Exit.isFailure(outcome));
+						if (!Exit.isFailure(outcome)) return;
+						assert.deepStrictEqual(
+							outcome.cause.reasons.map((reason) => reason._tag),
+							["Interrupt"],
+						);
+						const reasons = records
+							.filter((record) => record.kind === "exit-reasons" && record.span === KIT_SPAN)
+							.flatMap((record) => record.text.split(","));
+						assert.includeMembers(
+							reasons,
+							["Fail", "Interrupt"],
+							"the span ended with the stand-in and the interruption",
+						);
+						const spanText = records
+							.filter((record) => record.kind === "exit-inspect" && record.span === KIT_SPAN)
+							.map((record) => record.text)
+							.join("\n");
+						assert.include(spanText, "kind: 'signaled'", "the stand-in is the signalled command's");
+						assert.deepStrictEqual(holding(records, logs), []);
+						assert.deepStrictEqual(
+							Object.entries(leaving(outcome))
+								.filter(([, text]) => text.includes(MARKER))
+								.map(([name]) => name),
+							[],
+						);
+					}),
+			);
 		});
 	});
 
 	/**
-	 * The probe's own mapping must run when an interruption of its fiber is pending, which core does not do for an
-	 * interruptible handler: it pops every failure continuation up to the edge of an uninterruptible region, so a plain
-	 * `catchCause` is skipped and the real error would leave. The error here is constructed, carrying the marker in its
-	 * `stdout`, and dies inside the call after the fiber was asked to stop.
+	 * The form of the probe's own mapping: it runs when an interruption of its fiber is pending, which a plain
+	 * `catchCause` does not (core pops every failure continuation of an interruptible region, up to the edge of an
+	 * uninterruptible one). This pins the form, not a path of the probe: no path through `Run.collect` is known on which
+	 * the plain form is skipped while the real error is in flight. The error here is constructed, carrying the marker in
+	 * its `stdout`, and dies in an uninterruptible region inside the call after the fiber was asked to stop.
 	 */
 	describe("the probe's own mapping under a pending interruption", () => {
 		const real = CommandFailedError.signaled(ChildProcess.make("tool", ["--version"]), {
