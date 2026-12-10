@@ -11,7 +11,14 @@ import { BATS_MOCK_LOADER, installBats } from "../../../src/setup/bats.js";
 import { SetupError } from "../../../src/setup/error.js";
 import type { Host } from "../../../src/setup/host.js";
 import type { ProvisionCall } from "../../utils/runtimes.js";
-import { batsVersionScript, printing, printingRaw, recordingInstaller, stageBats } from "../../utils/runtimes.js";
+import {
+	batsVersionScript,
+	printing,
+	printingRaw,
+	recordingInstaller,
+	seededToolCache,
+	stageBats,
+} from "../../utils/runtimes.js";
 
 const VERSION = "1.14.0";
 
@@ -419,54 +426,50 @@ describe("installBats: the version probe", () => {
 });
 
 describe("installBats: the tool cache", () => {
-	/** `installBats` over a seeded tool cache whose bats entry holds `files` and whose binary prints `script`. */
-	const seeded = (files: ReadonlyArray<string>, script: string) =>
+	/** `installBats` over a tool cache on disk whose bats entry holds `files` (each path mapped to its contents). */
+	const seeded = (files: Readonly<Record<string, string>>) =>
 		Effect.scoped(
 			Effect.gen(function* () {
-				const staged = yield* stageBats(script);
 				const downloads: Array<string> = [];
-				const installer = ToolInstaller.layerTest(
-					{
-						download: (url) =>
-							Effect.sync(() => {
-								downloads.push(url);
-								return "/downloaded";
-							}),
-					},
-					{ cached: [{ tool: "bats", version: VERSION, files, directory: staged.directory }] },
-				);
+				const cache = yield* seededToolCache([{ tool: "bats", version: VERSION, files }], {
+					download: (url) =>
+						Effect.sync(() => {
+							downloads.push(url);
+							return "/downloaded";
+						}),
+				});
 				const exit = yield* Effect.exit(
-					installBats(batsOf(), { host: LINUX, environment: {}, tempDirectory: CWD }).pipe(Effect.provide(installer)),
+					installBats(batsOf(), { host: LINUX, environment: {}, tempDirectory: CWD }).pipe(Effect.provide(cache.layer)),
 				);
-				return { exit, downloads, staged };
+				return { exit, downloads, directory: cache.directory("bats", VERSION) };
 			}),
 		).pipe(Effect.provide(NodeServices.layer));
 
 	it.live("an entry that holds bin/bats is a hit and downloads nothing", () =>
 		Effect.gen(function* () {
-			const { exit, downloads, staged } = yield* seeded(["bin/bats"], batsVersionScript(VERSION));
+			const { exit, downloads, directory } = yield* seeded({ "bin/bats": batsVersionScript(VERSION) });
 			assert.deepStrictEqual(downloads, []);
-			assert.strictEqual(installedOf(exit).binDir, staged.binDir);
+			assert.strictEqual(installedOf(exit).binDir, `${directory}/bin`);
 		}),
 	);
 
 	it.live("an entry without it is installed again", () =>
 		Effect.gen(function* () {
-			const { downloads } = yield* seeded([], batsVersionScript(VERSION));
+			const { downloads } = yield* seeded({});
 			assert.deepStrictEqual(downloads, ["https://github.com/bats-core/bats-core/archive/refs/tags/v1.14.0.tar.gz"]);
 		}),
 	);
 
 	it.live("an entry whose binary reports another version fails at the probe", () =>
 		Effect.gen(function* () {
-			const { exit } = yield* seeded(["bin/bats"], batsVersionScript("1.13.0"));
+			const { exit } = yield* seeded({ "bin/bats": batsVersionScript("1.13.0") });
 			assert.include(setupErrorOf(exit).message, "reported version 1.13.0");
 		}),
 	);
 
 	it.live("an entry whose binary cannot run fails at the probe", () =>
 		Effect.gen(function* () {
-			const { exit } = yield* seeded(["bin/bats"], printingRaw("", 126));
+			const { exit } = yield* seeded({ "bin/bats": printingRaw("", 126) });
 			assert.include(setupErrorOf(exit).message, "exit code 126");
 		}),
 	);

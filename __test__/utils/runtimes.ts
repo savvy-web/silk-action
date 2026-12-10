@@ -11,10 +11,15 @@
  * `[`), so they run with an empty environment, `PATH` included.
  */
 
-import type { ProvisionArchiveOptions, ProvisionFileOptions, ProvisionedFile } from "@effected/github-actions";
+import type {
+	ProvisionArchiveOptions,
+	ProvisionFileOptions,
+	ProvisionedFile,
+	ToolInstallerShape,
+	ToolInstallerTestEntry,
+} from "@effected/github-actions";
 import { ToolInstaller, ToolInstallerError } from "@effected/github-actions";
-import type { Layer } from "effect";
-import { Effect, FileSystem } from "effect";
+import { Effect, FileSystem, Layer } from "effect";
 import type { RuntimeName } from "../../src/contract/setup.js";
 
 /** A string as one shell word, in single quotes. */
@@ -155,4 +160,25 @@ export const stageLibrary = (name: string, version: string) =>
 			yield* fs.writeFileString(`${directory}/src/${name}.bash`, `# ${name} ${version} source\n`);
 		}
 		return { directory, binDir: directory } satisfies ProvisionedFile;
+	});
+
+/**
+ * A tool cache on disk: the kit's `ToolInstaller.layerTestOnDisk` over a temp root (removed with the scope), seeded
+ * with `entries`, whose `files` map each path to its contents so a seeded binary runs as written. `directory(tool,
+ * version)` is where an entry is, the path the double's `cachePath` names. A call that takes the install path (an entry
+ * without the binary) writes nothing: it is the double's `download`, which `overrides` stubs to record it.
+ */
+export const seededToolCache = (
+	entries: ReadonlyArray<ToolInstallerTestEntry>,
+	overrides: Partial<ToolInstallerShape> = {},
+) =>
+	Effect.gen(function* () {
+		const fs = yield* FileSystem.FileSystem;
+		const root = yield* fs.makeTempDirectoryScoped({ prefix: "silk-seeded-tools-" });
+		return {
+			// A seeding that cannot be written is the test's own setup failing, not an install: it dies.
+			layer: Layer.orDie(ToolInstaller.layerTestOnDisk(overrides, { cached: entries, root })),
+			directory: (tool: string, version: string): string =>
+				ToolInstaller.cachePath({ root, tool, version, arch: process.arch }),
+		};
 	});

@@ -24,6 +24,7 @@ import {
 	printing,
 	printingRaw,
 	recordingFileInstaller,
+	seededToolCache,
 	stageBinary,
 } from "../../utils/runtimes.js";
 
@@ -280,49 +281,48 @@ describe("installBiome: the version probe", () => {
 });
 
 describe("installBiome: the tool cache", () => {
-	/** `installBiome` over a seeded tool cache whose entry holds `files`, recording what is downloaded. */
-	const seeded = (files: ReadonlyArray<string>, script: string = biomeVersionScript(VERSION)) =>
+	/**
+	 * `installBiome` over a tool cache on disk whose entry holds `files` (each path mapped to its contents, so the
+	 * binary runs as written), recording what is downloaded.
+	 */
+	const seeded = (files: Readonly<Record<string, string>>) =>
 		Effect.scoped(
 			Effect.gen(function* () {
-				const staged = yield* stageBinary("biome", script);
 				const downloads: Array<string> = [];
-				const installer = ToolInstaller.layerTest(
-					{
-						download: (url) =>
-							Effect.sync(() => {
-								downloads.push(url);
-								return "/downloaded";
-							}),
-					},
-					{ cached: [{ tool: "biome", version: VERSION, files, directory: staged.directory }] },
-				);
+				const cache = yield* seededToolCache([{ tool: "biome", version: VERSION, files }], {
+					download: (url) =>
+						Effect.sync(() => {
+							downloads.push(url);
+							return "/downloaded";
+						}),
+				});
 				const exit = yield* Effect.exit(
 					installBiome(biomeOf(), { host: LINUX, environment: {}, workspace: WORKSPACE, tempDirectory: CWD }).pipe(
-						Effect.provide(installer),
+						Effect.provide(cache.layer),
 					),
 				);
-				return { exit, downloads, staged };
+				return { exit, downloads, directory: cache.directory("biome", VERSION) };
 			}),
 		).pipe(Effect.provide(NodeServices.layer));
 
 	it.live("an entry that holds the binary is a hit and downloads nothing", () =>
 		Effect.gen(function* () {
-			const { exit, downloads, staged } = yield* seeded(["biome"]);
+			const { exit, downloads, directory } = yield* seeded({ biome: biomeVersionScript(VERSION) });
 			assert.deepStrictEqual(downloads, []);
-			assert.deepStrictEqual(exit, Exit.succeed({ version: VERSION, source: "plan", binDir: staged.binDir }));
+			assert.deepStrictEqual(exit, Exit.succeed({ version: VERSION, source: "plan", binDir: directory }));
 		}),
 	);
 
 	it.live("an entry without the binary is installed again", () =>
 		Effect.gen(function* () {
-			const { downloads } = yield* seeded([]);
+			const { downloads } = yield* seeded({});
 			assert.deepStrictEqual(downloads, [biomeDownload(VERSION, LINUX).url]);
 		}),
 	);
 
 	it.live("an entry whose binary reports another version fails at the probe", () =>
 		Effect.gen(function* () {
-			const { exit } = yield* seeded(["biome"], biomeVersionScript("2.3.13"));
+			const { exit } = yield* seeded({ biome: biomeVersionScript("2.3.13") });
 			assert.include(setupErrorOf(exit).message, "reported version 2.3.13");
 		}),
 	);
