@@ -832,6 +832,33 @@ describe("dist/ run as the runner runs it", () => {
 				assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
 			}, 30_000);
 		}
+
+		// A Biome below the floor is refused when the plan is decoded: the built bundle fails the plan phase, naming the path
+		// that failed (a decode failure shows paths only, never a message from the plan or its schema), and nothing reaches
+		// the setup phase (an unseeded tool cache and no network would otherwise be a download).
+		it("a Biome below major version 2 is refused with the plan, at its path, and nothing is downloaded", async () => {
+			const run = await runBundleAsync({
+				distDir,
+				inputs: runnerInputs({
+					plan: JSON.stringify({
+						...planOf([{ id: "one", command: "echo one" }]),
+						setup: { tools: { biome: { version: "1.9.4" } } },
+					}),
+				}),
+			});
+			assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
+			const result = await resultOf(run, "biome below the floor");
+			assert.deepStrictEqual(phasesOf(result), ["plan:failure"]);
+			assert.deepStrictEqual(result.operations, []);
+			assert.isFalse("setup" in result);
+			const errors = linesOf(run.main.stdout).filter((line) => line.startsWith("::error::"));
+			assert.strictEqual(errors.length, 1);
+			assert.include(errors[0] ?? "", "The plan is not valid at setup.tools.biome.");
+			assert.notInclude(run.main.stdout, "Set up");
+			assert.notInclude(run.main.stdout, "github.com/biomejs");
+			assert.notInclude(run.main.stdout, "$ echo one");
+			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+		}, 30_000);
 	});
 
 	// `RUNNER_ARCH` is only the setup phase's business. The kit's tool installers read it too, optionally,

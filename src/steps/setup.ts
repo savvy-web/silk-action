@@ -9,17 +9,18 @@
  * and the program publishes that report with the failed phase.
  *
  * The action owns the order: runtimes, then the package manager, then the
- * install. The plan never states it. A part the plan leaves out is not set up.
+ * install, then the tools. The plan never states it. A part the plan leaves out is not set up.
  *
  * The runtimes component installs each runtime in plan order through
  * `installRuntime` (`setup/runtimes.ts`): the tool cache first, a download on a
  * miss, and a check that the binary reports the version asked for. The package
  * manager follows through `installPackageManager` (`setup/package-manager.ts`),
  * with the runtimes' directories on the `PATH` of its version check. The install
- * runs last through `installDependencies` (`setup/install.ts`), in the workspace,
+ * runs through `installDependencies` (`setup/install.ts`), in the workspace,
  * with the setup directories in front of its `PATH`. A plan with a `cache` has the
  * package manager's store restored first (`setup/dependency-cache.ts`) and the install
- * told where the store is ({@link runSetup}); `post` saves it afterwards.
+ * told where the store is ({@link runSetup}); `post` saves it afterwards. The tools
+ * follow the install (`setup/biome.ts`), so a tool is never on the `PATH` of the install itself.
  *
  * **The cache degrades to a warning and never fails the phase.** A backend that cannot
  * be reached, a lockfile that cannot be read, a `HOME` that is not set and state that
@@ -42,6 +43,8 @@ import type { ChildProcessSpawner } from "effect/process";
 import type { RunResult } from "../contract/result.js";
 import type { PlanCache, PlanSetup, SetupInstall } from "../contract/setup.js";
 import { formatCacheProblem, formatCacheRestored, formatCacheStateUnsaved, formatCacheUnlocated } from "../format.js";
+import type { InstalledBiome } from "../setup/biome.js";
+import { installBiome } from "../setup/biome.js";
 import type { CacheOutcome } from "../setup/dependency-cache.js";
 import { DependencyCache, DependencyCacheState, storeDirectory, storeEnvironment } from "../setup/dependency-cache.js";
 import { SetupError } from "../setup/error.js";
@@ -61,7 +64,7 @@ type SetupReport = NonNullable<RunResult["setup"]>;
 export interface SetupOutcome {
 	/** What was set up, for the result. */
 	readonly report: SetupReport;
-	/** Directories to put in front of a command's `PATH`, first wins: the package manager's, then each runtime's in plan order. */
+	/** Directories to put in front of a command's `PATH`, first wins: the package manager's, then each runtime's in plan order, then each tool's. */
 	readonly pathPrepends: ReadonlyArray<string>;
 	/**
 	 * Variables to add to a command's environment, under its own `env`: the store directory the install was told, in
@@ -140,18 +143,20 @@ export const detectHost = (os: string): Effect.Effect<Host, SetupStepError, Acti
 
 /**
  * The directories that go in front of a command's `PATH`: the package
- * manager's first, then each runtime's in the order given.
+ * manager's first, then each runtime's in the order given, then each tool's.
  *
  * @remarks
  * The first directory wins a name collision, so a package manager's shims beat
- * a runtime of the same name.
+ * a runtime of the same name, and a tool never shadows either.
  */
 export const pathPrependsOf = (directories: {
 	readonly packageManager?: string;
 	readonly runtimes: ReadonlyArray<string>;
+	readonly tools: ReadonlyArray<string>;
 }): ReadonlyArray<string> => [
 	...(directories.packageManager === undefined ? [] : [directories.packageManager]),
 	...directories.runtimes,
+	...directories.tools,
 ];
 
 /** The package manager once it is installed, with the integrity the plan gave for it. */
@@ -160,12 +165,23 @@ interface PackageManagerState {
 	readonly integrity: string | undefined;
 }
 
-/** The report of what finished: the runtimes, the package manager when it did (with the integrity the plan gave) and the install when it did. */
+/** The install once it finished, and how the cache served it. */
+interface InstallState {
+	readonly install: SetupInstall;
+	readonly cache: CacheOutcome;
+}
+
+/** The tools that finished. */
+interface InstalledTools {
+	readonly biome?: InstalledBiome;
+}
+
+/** The report of what finished: the runtimes, the package manager when it did (with the integrity the plan gave), the install when it did and the tools that did. */
 const reportOf = (
 	installed: ReadonlyArray<InstalledRuntime>,
 	packageManager?: PackageManagerState,
-	install?: SetupInstall,
-	cache: CacheOutcome = "off",
+	install?: InstallState,
+	tools: InstalledTools = {},
 ): SetupReport => ({
 	runtimes: installed.map(({ name, version }) => ({ name, version })),
 	...(packageManager === undefined
@@ -178,7 +194,14 @@ const reportOf = (
 					...(packageManager.integrity === undefined ? {} : { integrity: packageManager.integrity }),
 				},
 			}),
-	...(install === undefined ? {} : { install: { mode: install.mode, ignoreScripts: install.ignoreScripts, cache } }),
+	...(install === undefined
+		? {}
+		: {
+				install: { mode: install.install.mode, ignoreScripts: install.install.ignoreScripts, cache: install.cache },
+			}),
+	...(tools.biome === undefined
+		? {}
+		: { tools: { biome: { version: tools.biome.version, source: tools.biome.source } } }),
 });
 
 /** Writes the state `post` saves from. A failure is one warning: without the state nothing is saved. */
@@ -235,9 +258,13 @@ const restoreStore = (
  * inputs, state and credentials removed). The package manager follows, and its
  * directory (none for `bun`, which is the runtime) goes first on `PATH`.
  *
- * The install runs last, through `installDependencies`, in `context.workspace`, with the
+ * The install runs through `installDependencies`, in `context.workspace`, with the
  * directories this phase built in front of its `PATH`; the report then carries it, with how the
  * cache served it (`off` for a plan with no `cache`). A failed install leaves it out of the report.
+ *
+ * The tools follow, after the install (or after the package manager when the plan has no install), and
+ * their directories go after the runtimes' on the `PATH` the operations get. A tool that fails ends the
+ * phase with a report that holds everything that finished before it, the install included, and no `tools`.
  *
  * A plan with a `cache` has the store restored just before the install ({@link restoreStore}), and
  * the install is told the store directory. The state `post` saves from is written twice: after the
@@ -262,8 +289,8 @@ export const runSetup = (
 	Effect.gen(function* () {
 		const installed: Array<InstalledRuntime> = [];
 		// The report is read when the error is made, so it holds what finished by then.
-		const stopped = (cause: SetupError, packageManager?: PackageManagerState) =>
-			new SetupStepError({ cause, report: reportOf(installed, packageManager) });
+		const stopped = (cause: SetupError, packageManager?: PackageManagerState, install?: InstallState) =>
+			new SetupStepError({ cause, report: reportOf(installed, packageManager, install) });
 		for (const runtime of setup.runtimes ?? []) {
 			installed.push(
 				yield* installRuntime(runtime, context.host, context.environment, context.tempDirectory).pipe(
@@ -286,10 +313,16 @@ export const runSetup = (
 						integrity: wanted.integrity,
 					};
 		const packageManagerDirectory = manager === undefined ? undefined : Option.getOrUndefined(manager.installed.binDir);
-		const pathPrepends = pathPrependsOf({
-			...(packageManagerDirectory === undefined ? {} : { packageManager: packageManagerDirectory }),
-			runtimes: installed.map(({ binDir }) => binDir),
-		});
+		const withTools = (tools: ReadonlyArray<string>) =>
+			pathPrependsOf({
+				...(packageManagerDirectory === undefined ? {} : { packageManager: packageManagerDirectory }),
+				runtimes: installed.map(({ binDir }) => binDir),
+				tools,
+			});
+		// The install's own `PATH` has no tool on it: the tools are set up after it.
+		const installPath = withTools([]);
+		let finishedInstall: InstallState | undefined;
+		let environment: Readonly<Record<string, string>> = {};
 		if (setup.install !== undefined) {
 			if (manager === undefined) {
 				// The decoder refuses an install without a package manager; this is the invariant for a caller that did not decode.
@@ -307,17 +340,26 @@ export const runSetup = (
 				tempDirectory: context.tempDirectory,
 				environment: context.environment,
 				platform: context.host.platform,
-				pathPrepends,
+				pathPrepends: installPath,
 				...(restored?.store === undefined ? {} : { store: restored.store }),
 			}).pipe(Effect.mapError((cause) => stopped(cause, manager)));
 			if (restored !== undefined && Option.isSome(restored.state)) {
 				yield* saveState(new DependencyCacheState({ ...restored.state.value, installed: true }));
 			}
-			return {
-				report: reportOf(installed, manager, setup.install, restored?.outcome),
-				pathPrepends,
-				environment: restored?.store === undefined ? {} : storeEnvironment(manager.installed.name, restored.store),
-			};
+			finishedInstall = { install: setup.install, cache: restored?.outcome ?? "off" };
+			environment = restored?.store === undefined ? {} : storeEnvironment(manager.installed.name, restored.store);
 		}
-		return { report: reportOf(installed, manager, setup.install), pathPrepends, environment: {} };
+		const tools: { biome?: InstalledBiome } = {};
+		if (setup.tools?.biome !== undefined) {
+			tools.biome = yield* installBiome(setup.tools.biome, {
+				host: context.host,
+				environment: context.environment,
+				tempDirectory: context.tempDirectory,
+			}).pipe(Effect.mapError((cause) => stopped(cause, manager, finishedInstall)));
+		}
+		return {
+			report: reportOf(installed, manager, finishedInstall, tools),
+			pathPrepends: withTools(tools.biome === undefined ? [] : [tools.biome.binDir]),
+			environment,
+		};
 	});

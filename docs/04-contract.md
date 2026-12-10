@@ -98,7 +98,7 @@ A plan that does not decode fails the job. The message names where it failed, as
 
 ## Setup
 
-The setup phase installs a plan's `runtimes`, its `packageManager` and its `install`, and restores and saves the install's cache when the plan has a `cache` (see [Cache](#cache)). A `pnpm` below 12 and an `npm` below 11 are refused when the plan is decoded (see the rules below). The package manager's directory and then the runtimes' are put on a command's `PATH`. Setup does not write `GITHUB_PATH`, so a later step of the workflow does not see them. Each version check below runs with none of the runner's command files in its environment (the kit's `ChildEnv.runnerFiles`: the output, environment, path, state, step summary and attestation files), so the binary cannot write to one. Setup supports Linux and macOS runners on `X64` and `ARM64`. A plan with no `setup` runs on any runner but Windows.
+The setup phase installs a plan's `runtimes`, its `packageManager`, its `install` and its `tools`, and restores and saves the install's cache when the plan has a `cache` (see [Cache](#cache)). A `pnpm` below 12 and an `npm` below 11 are refused when the plan is decoded (see the rules below). The package manager's directory, then the runtimes' and then the tools' are put on a command's `PATH`. Setup does not write `GITHUB_PATH`, so a later step of the workflow does not see them. Each version check below runs with none of the runner's command files in its environment (the kit's `ChildEnv.runnerFiles`: the output, environment, path, state, step summary and attestation files), so the binary cannot write to one. Setup supports Linux and macOS runners on `X64` and `ARM64`. A plan with no `setup` runs on any runner but Windows.
 
 `setup` says what to set up before the operations run. A part left out of it means "do not set that up". There is no detection and no `auto`: every version comes from the plan and is exact. A range, a partial version, a build suffix, a tag such as `latest` and the word `auto` are all refused.
 
@@ -107,12 +107,13 @@ The setup phase installs a plan's `runtimes`, its `packageManager` and its `inst
   "setup": {
     "runtimes": [{ "name": "node", "version": "24.11.0" }],
     "packageManager": { "name": "pnpm", "version": "12.10.1" },
-    "install": { "mode": "frozen", "ignoreScripts": true }
+    "install": { "mode": "frozen", "ignoreScripts": true },
+    "tools": { "biome": { "version": "2.3.14" } }
   }
 }
 ```
 
-The order is fixed: runtimes, then the package manager, then the install. The action owns it and the plan cannot change it.
+The order is fixed: runtimes, then the package manager, then the install, then the tools. The action owns it and the plan cannot change it.
 
 | Field | Required | Rule |
 | --- | --- | --- |
@@ -126,19 +127,24 @@ The order is fixed: runtimes, then the package manager, then the install. The ac
 | `setup.install` | no | How to install the dependencies. |
 | `setup.install.mode` | yes | `frozen` installs what the lockfile says and fails when it is out of date. `update` may change the lockfile. |
 | `setup.install.ignoreScripts` | yes | `true` skips the dependencies' lifecycle scripts. Both install fields are required: the plan states each choice. |
+| `setup.tools` | no | The tools to set up after the install. |
+| `setup.tools.biome` | no | Biome. |
+| `setup.tools.biome.version` | yes | An exact version, as above. The major version must be 2 or later. |
 
 Rules between the fields. The decoder refuses a plan that breaks one, before anything runs, and the decode failure names the path `setup`:
 
-- An empty `setup` object is refused: it names nothing to set up.
+- An empty `setup` object is refused: it names nothing to set up. A `setup` that holds only `tools` is accepted.
+- `tools` must name at least one tool. An empty `tools` object is refused with the message `tools names nothing to set up`, and a tool the plan does not offer (`kcov`, for example) is an unknown key.
+- A `biome` must have major version 2 or later. The message names the version given and the floor: `biome 1.9.4 is not supported: Biome is supported from major version 2`. The rule is on the major number, so a pre-release of that major decodes.
 - `install` needs `packageManager`.
 - A `packageManager` named `npm` or `pnpm` needs `runtimes` to include `node`.
 - A `packageManager` named `bun` needs `runtimes` to include `bun` at the same version.
 - A `packageManager` named `pnpm` must have major version 12 or later, and one named `npm` major version 11 or later. The plan decodes no earlier major, and the message names the manager, the version given and the floor. The rule is on the major number: a pre-release of that major, such as `12.0.0-rc.1`, decodes, and whether the installer can use it is then up to the installer. The reason is the kit's: the installer that provisions these managers supports pnpm from 12 and npm from 11, there is no ceiling, and `layoutUnexpected` is all it would say for an older pnpm. `bun` has no floor here.
 - A `packageManager` named `bun` takes no `integrity`. `bun` is the runtime, so nothing is installed for it and nothing can be checked, and an integrity there would be accepted and silently ignored. The plan is refused instead.
 
-These rules, the floor included, are decoder rules only. The published plan document cannot express a rule between fields, so a plan can validate against the document and still be refused here. The document says each rule in words, in the description of the part it belongs to (`setup` and `setup.packageManager`).
+These rules, the floor included, are decoder rules only. The published plan document cannot express a rule between fields, so a plan can validate against the document and still be refused here. The document says each rule in words, in the description of the part it belongs to (`setup`, `setup.packageManager` and `setup.tools`).
 
-The setup phase runs after the checkout, when the plan has a `setup`. A plan with none logs the skipped line for Setup ("the plan has no setup section"), emits no `setup` phase, reads nothing more from the environment and has no `setup` in its result. The action owns the order: runtimes, then the package manager, then the install.
+The setup phase runs after the checkout, when the plan has a `setup`. A plan with none logs the skipped line for Setup ("the plan has no setup section"), emits no `setup` phase, reads nothing more from the environment and has no `setup` in its result. The action owns the order: runtimes, then the package manager, then the install, then the tools.
 
 It first reads `RUNNER_ARCH`, with the `RUNNER_OS` it already read, and settles the host: `Linux` or `macOS` on `X64` or `ARM64`. Only a plan with a `setup` uses `RUNNER_ARCH`: a plan without one runs on a runner whose `RUNNER_ARCH` is missing, empty or unsupported. (The kit's tool installers read it, optionally, when the action starts, whatever the plan, and never fail on it.)
 
@@ -153,7 +159,9 @@ It first reads `RUNNER_ARCH`, with the `RUNNER_OS` it already read, and settles 
 | A `bun` package manager and no `bun` runtime at the same version (the decoder refuses such a plan, so this is an invariant of the action) | `setup: failure` | as above | fails with a message that names the version it needed |
 | An `install` and no package manager (the decoder refuses such a plan, so this is an invariant of the action) | `setup: failure` | `setup` lists the runtimes | fails with the message `an install needs a package manager` |
 | The installed package manager does not report the version asked for (the same cases as a runtime's check, with the manager's output shape: one line, an exact version and nothing else) | `setup: failure` | as above | fails with a message that says which |
-| The install command exits non-zero, is ended by a signal, or cannot be started (a workspace that is not there) | `setup: failure` | `setup` lists every runtime and the package manager, which finished first, and no `install` | fails with a message that holds the command (for example `pnpm install --frozen-lockfile`) and its exit code, or the signal, never the install's output. In `frozen` mode a missing or out-of-date lockfile is the manager's refusal, and its exit code is the failure |
+| The install command exits non-zero, is ended by a signal, or cannot be started (a workspace that is not there) | `setup: failure` | `setup` lists every runtime and the package manager, which finished first, and no `install` and no `tools` | fails with a message that holds the command (for example `pnpm install --frozen-lockfile`) and its exit code, or the signal, never the install's output. In `frozen` mode a missing or out-of-date lockfile is the manager's refusal, and its exit code is the failure |
+| A tool cannot be installed: the installer fails (`downloadFailed`, `extractFailed`, `cacheFailed` or `layoutUnexpected`; its two integrity reasons cannot be raised, because no checksum is given for the download) | `setup: failure` | `setup` holds everything that finished before it, the install included, and no `tools` | fails with the message `Cannot install biome <version> on <platform> <arch>: the installer failed (<reason>).`, which never holds the download's address |
+| The installed tool does not report the version asked for: it cannot be run, exits non-zero, is stopped by a signal, does not answer in 30 seconds, prints more than 1 KiB, prints something that is not one line `Version: <version>`, or prints another version | `setup: failure` | as above | fails with a message that says which. It names the version it reported only when that is an exact version, and otherwise says the reported version could not be read |
 | The cache cannot be restored (no cache service is reachable, the store's key cannot be worked out, the service answers badly, or the restore takes more than ten minutes) | none: the run goes on | `setup.install.cache` is `miss` | one warning on the log: `Dependency cache: could not restore the store`, the reason and, when the service gave one, its HTTP status, or a line saying the restore timed out. The install runs on whatever the store directory holds. Nothing is saved from that run |
 | The store directory cannot be placed because `HOME` is not set | none: the run goes on | `setup.install.cache` is `miss` | one warning that the store directory cannot be placed. The install runs without a cache and nothing is saved |
 | The state `post` saves from cannot be written | none: the run goes on | the restore's own outcome stands | one warning that the store may not be saved. The state is written after the restore and again after the install, and `post` saves only when the state it reads says the install finished, so a failure of the second write (alone or with the first) leaves the store unsaved. If only the first write fails, the second writes the whole state with the install finished, and `post` saves. The install runs |
@@ -189,7 +197,7 @@ The package manager is installed after the runtimes, and only when the plan name
 
 ### Installing the dependencies
 
-The install runs last, and only when the plan names one. The action owns the command: the plan chooses a `mode` and `ignoreScripts`, and the words come from this table.
+The install runs after the package manager, and only when the plan names one. The action owns the command: the plan chooses a `mode` and `ignoreScripts`, and the words come from this table.
 
 | Manager | `frozen` | `update` |
 | --- | --- | --- |
@@ -208,6 +216,20 @@ The install runs last, and only when the plan names one. The action owns the com
 - It has no time limit of its own: the plan has no field for one. A cancelled run stops it: its process group is sent `SIGTERM` and, 5 seconds later, `SIGKILL`.
 
 `result.setup.install` carries `mode`, `ignoreScripts` and `cache`. It is written only when the install ran and succeeded. `cache` says how the install's cache was restored: `exact`, `partial`, `miss`, or `off` when the plan has no `cache`. A restore that failed is a `miss`.
+
+### Installing the tools
+
+The tools are installed after the install, or after the package manager when the plan has no install, so a tool is never on the `PATH` of the install itself. A tool failing ends the phase, and the report keeps everything that finished before it. This build has one tool, Biome.
+
+**Biome** is one executable per host from Biome's GitHub releases, `biome-<linux|darwin>-<x64|arm64>` under the release tag `@biomejs/biome@<version>`. It goes through the same steps as a runtime:
+
+1. The runner's tool cache comes first, under the name `biome`, at the plan's version. A hit counts only when the entry holds the `biome` file. An entry without it is installed again.
+2. On a miss the file is downloaded, made executable and cached under the name `biome`. No checksum is given for the download.
+3. The action runs `biome --version` by its absolute path in the runner's temp directory, under the same limits as a runtime's check (the action's inputs, state, credentials and runner command files removed, 1 KiB, 30 seconds, `SIGTERM` then `SIGKILL`). It must print one line, `Version: <version>`, naming exactly the version asked for. Only then is the directory put on `PATH`, after the runtimes'.
+
+A tool-cache entry whose `biome` reports another version is not removed or repaired: the setup phase fails, and so does every later run that finds the entry, until it is deleted.
+
+`result.setup.tools.biome` carries the `version` and its `source`, which is `plan` for a version the plan named. The word `config` is in the published document for a version that comes from elsewhere, and this build never writes it. It is written only when Biome finished. `result.setup.tools` is absent when the plan named no tool or none finished.
 
 ## Cache
 
@@ -364,7 +386,7 @@ The same document is the `result` output, the `result` field of the `run-finishe
 | `conclusion` | `success` only when every phase and every operation succeeded; otherwise `failure`. |
 | `phases` | The phases that ran, in order: `plan`, `checkout` (only when the plan has one), `setup` (only when the plan has one) and `operations`. A run that stops early lists only the phases that ran, with the failed one last. Each has a `name`, a `conclusion` (`success` or `failure`) and a `durationMs`. |
 | `checkout` | The `ref` and `sha` the checkout landed on. Absent when the plan has no checkout or the checkout did not happen. |
-| `setup` | Optional. Absent when the plan named no setup, and when the run stopped before the setup phase (a refused runner or a failed checkout). What the setup phase finished, by name and exact version only: `runtimes` (a list of `name` and `version`), `packageManager` (`name`, `version`, `verified` and `integrity` when the plan named one) and `install` (`mode`, `ignoreScripts` and `cache`, one of `exact`, `partial`, `miss` or `off`). After a failed setup it holds what finished. Every string in it is a closed set or one of the plan's own patterns, so it cannot carry free text. `runtimes` lists the ones that finished, in plan order, `packageManager` is written when it finished, and `install` when it ran and succeeded, with `cache` saying how the cache was restored. |
+| `setup` | Optional. Absent when the plan named no setup, and when the run stopped before the setup phase (a refused runner or a failed checkout). What the setup phase finished, by name and exact version only: `runtimes` (a list of `name` and `version`), `packageManager` (`name`, `version`, `verified` and `integrity` when the plan named one) and `install` (`mode`, `ignoreScripts` and `cache`, one of `exact`, `partial`, `miss` or `off`) and `tools` (`biome`, with its `version` and its `source`, `plan` or `config`). After a failed setup it holds what finished. Every string in it is a closed set or one of the plan's own patterns, so it cannot carry free text. `runtimes` lists the ones that finished, in plan order, `packageManager` is written when it finished, and `install` when it ran and succeeded, with `cache` saying how the cache was restored. `tools` is written when a tool finished. |
 | `operations` | One entry per operation, in plan order: `id`, `conclusion`, `exitCode` (optional) and `durationMs`. |
 
 An operation's `conclusion` is `success`, `failure`, `timed_out` or `skipped`. `exitCode` is absent when there is none: the operation was skipped, was killed by a signal or on a timeout, or could not start.

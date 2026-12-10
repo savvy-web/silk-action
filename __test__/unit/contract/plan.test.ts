@@ -276,10 +276,27 @@ describe("setup and cache", () => {
 			withSetup({ ...setupFull, install: { mode: "frozen" } }),
 			[[key("setup"), key("install"), key("ignoreScripts")]],
 		],
+		// The tool names are the contract's own words, so they are shown as fields and not quoted as plan text.
+		[
+			"a Biome below the floor",
+			withSetup({ tools: { biome: { version: "1.9.4" } } }),
+			[[key("setup"), key("tools"), key("biome")]],
+		],
+		[
+			"a Biome with a version that is not exact",
+			withSetup({ tools: { biome: { version: "latest" } } }),
+			[[key("setup"), key("tools"), key("biome"), key("version")]],
+		],
+		["tools that name nothing", withSetup({ tools: {} }), [[key("setup"), key("tools")]]],
+		[
+			"a tool the plan does not offer",
+			withSetup({ tools: { biome: { version: "2.3.14" }, kcov: { version: "43.0.0" } } }),
+			[[key("setup"), key("tools"), other("kcov")]],
+		],
 		["a write namespace in upper case", withCache({ write: "Main", read: [] }), [[key("cache"), key("write")]]],
 		["a namespace read twice", withCache({ read: ["a", "a"] }), [[key("cache"), key("read")]]],
 		// An unknown key is data: carried as Other, at the depth it was written.
-		["an unknown key in setup", withSetup({ ...setupFull, tools: [] }), [[key("setup"), other("tools")]]],
+		["an unknown key in setup", withSetup({ ...setupFull, linters: [] }), [[key("setup"), other("linters")]]],
 		[
 			"an unknown key in a runtime",
 			withSetup({ runtimes: [{ name: "node", version: "24.11.0", arch: "arm64" }] }),

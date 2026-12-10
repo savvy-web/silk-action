@@ -96,9 +96,21 @@ const SetupResult = Schema.Struct({
 			}),
 		}).annotate({ description: "The dependency install that finished." }),
 	).annotateKey({ description: "Absent when none was named or it did not finish." }),
+	tools: Schema.optionalKey(
+		Schema.Struct({
+			biome: Schema.optionalKey(
+				Schema.Struct({
+					version: ExactVersion,
+					source: Schema.Literals(["plan", "config"]).annotate({
+						description: "Where the version came from: the plan named it, or the repository's own configuration did.",
+					}),
+				}).annotate({ description: "Biome, set up at this version." }),
+			).annotateKey({ description: "Absent when Biome was not named or it did not finish." }),
+		}).annotate({ description: "The tools that were set up." }),
+	).annotateKey({ description: "Absent when the plan named no tool or none finished." }),
 }).annotate({
 	description:
-		"What the setup phase finished: runtimes, a package manager and an install, by name and exact version. After a failed setup it holds what finished.",
+		"What the setup phase finished: runtimes, a package manager, an install and tools, by name and exact version. After a failed setup it holds what finished.",
 });
 
 /** The run result. */

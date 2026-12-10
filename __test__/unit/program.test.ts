@@ -22,7 +22,15 @@ import type { PlanEvent } from "../../src/contract/event.js";
 import { PlanIdentity } from "../../src/contract/identity.js";
 import { Plan, PlanCheckout, RunOperation } from "../../src/contract/plan.js";
 import { RunResult, emptyResult } from "../../src/contract/result.js";
-import { PlanCache, PlanSetup, SetupInstall, SetupPackageManager, SetupRuntime } from "../../src/contract/setup.js";
+import {
+	PlanCache,
+	PlanSetup,
+	SetupBiome,
+	SetupInstall,
+	SetupPackageManager,
+	SetupRuntime,
+	SetupTools,
+} from "../../src/contract/setup.js";
 import { RunFailedError, makeProgram } from "../../src/program.js";
 import { DependencyCache, DependencyCacheState } from "../../src/setup/dependency-cache.js";
 import { STATE_KEYS } from "../../src/state.js";
@@ -45,8 +53,8 @@ import {
 	recordingManagerInstaller,
 	stageManager,
 } from "../utils/package-manager.js";
-import type { ProvisionCall } from "../utils/runtimes.js";
-import { recordingInstaller, stageRuntime, versionScript } from "../utils/runtimes.js";
+import type { ProvisionCall, ProvisionFileCall } from "../utils/runtimes.js";
+import { biomeVersionScript, recordingInstaller, stageBinary, stageRuntime, versionScript } from "../utils/runtimes.js";
 
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 const REF = "refs/pull/128/head";
@@ -208,6 +216,7 @@ const resultPayload = (recording: ActionOutputsRecording, index = -1) => {
 			readonly runtimes: ReadonlyArray<{ readonly name: string; readonly version: string }>;
 			readonly packageManager?: { readonly name: string; readonly version: string; readonly verified: boolean };
 			readonly install?: { readonly mode: string; readonly ignoreScripts: boolean; readonly cache: string };
+			readonly tools?: { readonly biome?: { readonly version: string; readonly source: string } };
 		};
 		readonly operations: ReadonlyArray<{ readonly id: string; readonly conclusion: string }>;
 	};
@@ -1078,6 +1087,111 @@ describe("program", () => {
 					}
 					assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "setup:failure"]);
 					assert.deepStrictEqual(resultPayload(outputs).setup, { runtimes: [{ name: "node", version: "22.11.0" }] });
+					assert.deepStrictEqual(
+						events.map((event) => event.type),
+						["run-finished"],
+					);
+				}),
+			);
+		});
+
+		describe("with tools", () => {
+			const TOOLS = new SetupTools({ biome: new SetupBiome({ version: "2.3.14" }) });
+			const SETUP_TOOLS = new PlanSetup({ tools: TOOLS });
+			const SETUP_ALL = new PlanSetup({
+				runtimes: [new SetupRuntime({ name: "node", version: "22.11.0" })],
+				packageManager: new SetupPackageManager({ name: "pnpm", version: "12.10.1" }),
+				install: new SetupInstall({ mode: "frozen", ignoreScripts: true }),
+				tools: TOOLS,
+			});
+
+			/**
+			 * A run whose setup installs the staged tool (and, for `SETUP_ALL`, a staged `node` and `pnpm`), then one operation
+			 * that records its `PATH` and what `biome --version` answers.
+			 */
+			const runWithTools = (setup: PlanSetup, options: { readonly failing?: ToolInstallerError } = {}) =>
+				Effect.scoped(
+					Effect.gen(function* () {
+						const fs = yield* FileSystem.FileSystem;
+						const node = yield* stageRuntime("node", versionScript("node", "22.11.0"));
+						const pnpm = yield* stageManager("pnpm", managerWithInstallScript("12.10.1", "true"));
+						const tool = yield* stageBinary("biome", biomeVersionScript("2.3.14"));
+						const out = yield* fs.makeTempDirectoryScoped({ prefix: "silk-program-out-" });
+						const calls: Array<ProvisionFileCall> = [];
+						const run = yield* runProgram({
+							plan: planOf([op("a", `printf '%s' "$PATH" > '${out}/path' && biome --version > '${out}/version'`)], {
+								setup,
+							}),
+							installer: recordingInstaller([], () => node, { calls, answer: () => options.failing ?? tool }),
+							managerInstaller: recordingManagerInstaller([], () => pnpm),
+						});
+						const read = (file: string) =>
+							fs.readFileString(`${out}/${file}`).pipe(Effect.orElseSucceed(() => undefined));
+						return { ...run, tool, node, pnpm, calls, path: yield* read("path"), version: yield* read("version") };
+					}),
+				).pipe(Effect.provide(NodeServices.layer));
+
+			it.live("a tools-only plan: the tool's directory is the only prepend, and the operation runs the tool", () =>
+				Effect.gen(function* () {
+					const { exit, tool, path, version, outputs, calls } = yield* runWithTools(SETUP_TOOLS);
+					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+					assert.strictEqual(calls.length, 1);
+					assert.strictEqual(path?.split(":")[0], tool.binDir);
+					assert.strictEqual(version, "Version: 2.3.14\n");
+					assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "setup:success", "operations:success"]);
+				}),
+			);
+
+			it.live("the final result, the interim result after setup and the event carry the tool", () =>
+				Effect.gen(function* () {
+					const { outputs, events, lines } = yield* runWithTools(SETUP_TOOLS);
+					const expected: NonNullable<RunResult["setup"]> = {
+						runtimes: [],
+						tools: { biome: { version: "2.3.14", source: "plan" } },
+					};
+					assert.deepStrictEqual(resultPayload(outputs).setup, expected);
+					// The baseline, the interim result after plan, then after setup, then the final.
+					assert.deepStrictEqual(resultPayload(outputs, 2).setup, expected);
+					assert.strictEqual(resultPayload(outputs, 2).conclusion, "failure");
+					const finished = events.find((event) => event.type === "run-finished");
+					assert.isTrue(finished?.type === "run-finished");
+					if (finished?.type === "run-finished") {
+						assert.deepStrictEqual(finished.result.setup, expected);
+					}
+					assert.isTrue(lines.some((line) => line.level === "Info" && line.message === "Set up biome 2.3.14"));
+				}),
+			);
+
+			it.live("with everything else the order on PATH is the manager, the runtime, then the tool", () =>
+				Effect.gen(function* () {
+					const { exit, path, tool, node, pnpm } = yield* runWithTools(SETUP_ALL);
+					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+					assert.deepStrictEqual(path?.split(":").slice(0, 3), [pnpm.binDir, node.binDir, tool.binDir]);
+				}),
+			);
+
+			it.live("a tool failing after a good install fails setup: the report holds the install and no tools", () =>
+				Effect.gen(function* () {
+					const { exit, outputs, events, version } = yield* runWithTools(SETUP_ALL, {
+						failing: new ToolInstallerError({ reason: "downloadFailed", subject: "https://example.test/tool" }),
+					});
+					const error = failureOf(exit);
+					assert.instanceOf(error, SetupStepError);
+					if (error instanceof SetupStepError) {
+						assert.strictEqual(error.cause.component, "tools");
+						assert.include(error.message, "downloadFailed");
+					}
+					assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "setup:failure"]);
+					assert.deepStrictEqual(resultPayload(outputs).setup, {
+						runtimes: [{ name: "node", version: "22.11.0" }],
+						packageManager: { name: "pnpm", version: "12.10.1", verified: false },
+						install: { mode: "frozen", ignoreScripts: true, cache: "off" },
+					});
+					assert.deepStrictEqual(
+						resultPayload(outputs).operations.map((operation) => `${operation.id}:${operation.conclusion}`),
+						["a:skipped"],
+					);
+					assert.isUndefined(version);
 					assert.deepStrictEqual(
 						events.map((event) => event.type),
 						["run-finished"],

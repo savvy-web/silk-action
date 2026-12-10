@@ -121,6 +121,33 @@
 			"title": "Setup install",
 			"description": "Install the project's dependencies with the package manager. Both fields are required."
 		},
+		"SetupBiomeEncoded": {
+			"type": "object",
+			"properties": {
+				"version": {
+					"type": "string",
+					"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+					"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
+				}
+			},
+			"required": [
+				"version"
+			],
+			"additionalProperties": false,
+			"title": "Setup Biome",
+			"description": "Biome, installed at an exact version. The major version is 2 or later, so a pre-release of that major is accepted here."
+		},
+		"SetupToolsEncoded": {
+			"type": "object",
+			"properties": {
+				"biome": {
+					"$ref": "#/$defs/SetupBiomeEncoded"
+				}
+			},
+			"additionalProperties": false,
+			"title": "Setup tools",
+			"description": "The tools to install, each on the PATH of the operations. A tool left out is not set up. The action refuses tools that name none, which this document cannot state."
+		},
 		"PlanSetupEncoded": {
 			"type": "object",
 			"properties": {
@@ -142,11 +169,14 @@
 				},
 				"install": {
 					"$ref": "#/$defs/SetupInstallEncoded"
+				},
+				"tools": {
+					"$ref": "#/$defs/SetupToolsEncoded"
 				}
 			},
 			"additionalProperties": false,
 			"title": "Plan setup",
-			"description": "What to set up before the operations run, always in this order: runtimes, package manager, install. A part left out is not set up. Every version is exact. The action refuses a plan that breaks a rule between fields, which this document cannot state: setup names at least one part, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity."
+			"description": "What to set up before the operations run, always in this order: runtimes, package manager, install, tools. A part left out is not set up. Every version is exact. The action refuses a plan that breaks a rule between fields, which this document cannot state: setup names at least one part, tools names at least one tool, a Biome has major version 2 or later, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity."
 		},
 		"PlanCacheEncoded": {
 			"type": "object",

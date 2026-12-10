@@ -20,7 +20,7 @@
 import type { Effect } from "effect";
 import { Schema, SchemaIssue } from "effect";
 import { PlanIdentity } from "./identity.js";
-import { PlanCache, PlanSetup, SetupInstall, SetupPackageManager, SetupRuntime } from "./setup.js";
+import { PlanCache, PlanSetup, SetupInstall, SetupPackageManager, SetupRuntime, SetupTools } from "./setup.js";
 
 /** The checkout depth used when a plan's `checkout` omits `depth`. */
 export const DEFAULT_CHECKOUT_DEPTH = 1;
@@ -196,6 +196,7 @@ const KNOWN_KEYS: ReadonlySet<string> = new Set([
 	...Object.keys(SetupRuntime.fields),
 	...Object.keys(SetupPackageManager.fields),
 	...Object.keys(SetupInstall.fields),
+	...Object.keys(SetupTools.fields),
 	...Object.keys(PlanCache.fields),
 ]);
 

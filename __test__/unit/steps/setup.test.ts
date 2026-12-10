@@ -8,7 +8,15 @@ import {
 	ToolInstallerError,
 } from "@effected/github-actions";
 import { Cause, Effect, Exit, FileSystem, Layer, Option, Schema } from "effect";
-import { PlanCache, PlanSetup, SetupInstall, SetupPackageManager, SetupRuntime } from "../../../src/contract/setup.js";
+import {
+	PlanCache,
+	PlanSetup,
+	SetupBiome,
+	SetupInstall,
+	SetupPackageManager,
+	SetupRuntime,
+	SetupTools,
+} from "../../../src/contract/setup.js";
 import type { CacheRequest, CacheRestored } from "../../../src/setup/dependency-cache.js";
 import { DependencyCache, DependencyCacheState } from "../../../src/setup/dependency-cache.js";
 import { SetupError } from "../../../src/setup/error.js";
@@ -24,8 +32,15 @@ import {
 	recordingManagerInstaller,
 	stageManager,
 } from "../../utils/package-manager.js";
-import type { ProvisionCall } from "../../utils/runtimes.js";
-import { printing, recordingInstaller, stageRuntime, versionScript } from "../../utils/runtimes.js";
+import type { ProvisionCall, ProvisionFileCall } from "../../utils/runtimes.js";
+import {
+	biomeVersionScript,
+	printing,
+	recordingInstaller,
+	stageBinary,
+	stageRuntime,
+	versionScript,
+} from "../../utils/runtimes.js";
 
 const host: Host = { platform: "linux", arch: "x64" };
 
@@ -66,6 +81,10 @@ const setUp = (
 		readonly managerFailing?: PackageManagerInstallerError;
 		readonly script?: (runtime: SetupRuntime) => string;
 		readonly managerScript?: string;
+		/** What the staged tool binary prints for `--version`. Left out, it prints the version the plan named. */
+		readonly toolScript?: string;
+		/** Makes the tool install fail with the kit's error. */
+		readonly toolFailing?: ToolInstallerError;
 		/** What the kit says about the integrity check on the package manager it answers. */
 		readonly managerVerified?: boolean;
 		readonly environment?: Record<string, string>;
@@ -93,13 +112,22 @@ const setUp = (
 				manager === undefined || manager.name === "bun"
 					? { directory: "/unused", binDir: "/unused/.bin" }
 					: yield* stageManager(manager.name, options.managerScript ?? managerVersionScript(manager.version));
+			const wantedTool = setup.tools?.biome;
+			const stagedTool =
+				wantedTool === undefined
+					? { directory: "/unused", binDir: "/unused" }
+					: yield* stageBinary("biome", options.toolScript ?? biomeVersionScript(wantedTool.version));
 			const calls: Array<ProvisionCall> = [];
+			const fileCalls: Array<ProvisionFileCall> = [];
 			const managerCalls: Array<InstallCall> = [];
 			const installer = Layer.merge(
-				recordingInstaller(calls, (call) =>
-					call.tool === options.failing
-						? new ToolInstallerError({ reason: "downloadFailed", subject: "https://example.test/archive" })
-						: (staged.get(call.tool) as { readonly directory: string; readonly binDir: string }),
+				recordingInstaller(
+					calls,
+					(call) =>
+						call.tool === options.failing
+							? new ToolInstallerError({ reason: "downloadFailed", subject: "https://example.test/archive" })
+							: (staged.get(call.tool) as { readonly directory: string; readonly binDir: string }),
+					{ calls: fileCalls, answer: () => options.toolFailing ?? stagedTool },
 				),
 				recordingManagerInstaller(
 					managerCalls,
@@ -149,7 +177,21 @@ const setUp = (
 				written[file] = yield* fs.readFileString(`${workspace}/${file}`);
 			}
 			const where = yield* fs.realPath(workspace);
-			return { exit, calls, managerCalls, staged, stagedManager, written, where, requests, saved, lines, workspace };
+			return {
+				exit,
+				calls,
+				fileCalls,
+				managerCalls,
+				staged,
+				stagedManager,
+				stagedTool,
+				written,
+				where,
+				requests,
+				saved,
+				lines,
+				workspace,
+			};
 		}),
 	).pipe(Effect.provide(NodeServices.layer));
 
@@ -714,6 +756,150 @@ describe("runSetup", () => {
 			}),
 		);
 	});
+	describe("the tools", () => {
+		const tools = new SetupTools({ biome: new SetupBiome({ version: "2.3.14" }) });
+		const pnpm = new SetupPackageManager({ name: "pnpm", version: "12.10.1" });
+		const full = new PlanSetup({
+			runtimes: [node],
+			packageManager: pnpm,
+			install: new SetupInstall({ mode: "frozen", ignoreScripts: true }),
+			tools,
+		});
+		/** The install's script: records the environment it ran with. */
+		const recordsEnvironment = "/usr/bin/env > env";
+		const toolFailure = new ToolInstallerError({ reason: "downloadFailed", subject: "https://example.test/tool" });
+
+		it.live("a plan with only tools sets the tool up, and its directory is the only PATH prepend", () =>
+			Effect.gen(function* () {
+				const { exit, calls, fileCalls, stagedTool } = yield* setUp(new PlanSetup({ tools }));
+				assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+				if (!Exit.isSuccess(exit)) return;
+				assert.deepStrictEqual(calls, []);
+				assert.deepStrictEqual(
+					fileCalls.map((call) => [call.tool, call.version, call.binary]),
+					[["biome", "2.3.14", "biome"]],
+				);
+				assert.deepStrictEqual(exit.value.pathPrepends, [stagedTool.binDir]);
+				assert.deepStrictEqual(exit.value.report, {
+					runtimes: [],
+					tools: { biome: { version: "2.3.14", source: "plan" } },
+				});
+				assert.deepStrictEqual(exit.value.environment, {});
+			}),
+		);
+
+		it.live("the order on PATH is the package manager, the runtimes, then the tool", () =>
+			Effect.gen(function* () {
+				const { exit, staged, stagedManager, stagedTool } = yield* setUp(full, {
+					managerScript: managerWithInstallScript("12.10.1", recordsEnvironment),
+				});
+				assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+				if (!Exit.isSuccess(exit)) return;
+				assert.deepStrictEqual(exit.value.pathPrepends, [
+					stagedManager.binDir,
+					binDirOf(staged, "node"),
+					stagedTool.binDir,
+				]);
+				assert.deepStrictEqual(exit.value.report, {
+					runtimes: [{ name: "node", version: "22.11.0" }],
+					packageManager: { name: "pnpm", version: "12.10.1", verified: false },
+					install: { mode: "frozen", ignoreScripts: true, cache: "off" },
+					tools: { biome: { version: "2.3.14", source: "plan" } },
+				});
+			}),
+		);
+
+		it.live("the tool is set up after the install, which never sees it on its PATH", () =>
+			Effect.gen(function* () {
+				const { exit, written, stagedTool } = yield* setUp(full, {
+					managerScript: managerWithInstallScript("12.10.1", recordsEnvironment),
+					environment: { PATH: "/usr/bin:/bin" },
+				});
+				assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+				assert.isTrue((written.env ?? "").includes("PATH="), "the install recorded its environment");
+				assert.notInclude(written.env ?? "", stagedTool.binDir);
+			}),
+		);
+
+		it.live("a package manager and no install still has the tool set up after the manager", () =>
+			Effect.gen(function* () {
+				const { exit, stagedManager, staged, stagedTool } = yield* setUp(
+					new PlanSetup({ runtimes: [node], packageManager: pnpm, tools }),
+				);
+				assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+				if (!Exit.isSuccess(exit)) return;
+				assert.deepStrictEqual(exit.value.pathPrepends, [
+					stagedManager.binDir,
+					binDirOf(staged, "node"),
+					stagedTool.binDir,
+				]);
+				assert.isFalse("install" in exit.value.report);
+				assert.strictEqual(exit.value.report.tools?.biome?.version, "2.3.14");
+			}),
+		);
+
+		it.live("a plan with no tools asks the installer for no file and reports no tools", () =>
+			Effect.gen(function* () {
+				const { exit, fileCalls } = yield* setUp(new PlanSetup({ runtimes: [node] }));
+				assert.isTrue(Exit.isSuccess(exit));
+				if (!Exit.isSuccess(exit)) return;
+				assert.deepStrictEqual(fileCalls, []);
+				assert.isFalse("tools" in exit.value.report);
+			}),
+		);
+
+		it.live("a tool failing after a good install fails the tools component, with everything before it reported", () =>
+			Effect.gen(function* () {
+				const { exit } = yield* setUp(full, {
+					managerScript: managerWithInstallScript("12.10.1", recordsEnvironment),
+					toolFailing: toolFailure,
+				});
+				const error = stepErrorOf(exit);
+				assert.strictEqual(error.cause.component, "tools");
+				assert.strictEqual(
+					error.message,
+					"Cannot install biome 2.3.14 on linux x64: the installer failed (downloadFailed).",
+				);
+				assert.deepStrictEqual(error.report, {
+					runtimes: [{ name: "node", version: "22.11.0" }],
+					packageManager: { name: "pnpm", version: "12.10.1", verified: false },
+					install: { mode: "frozen", ignoreScripts: true, cache: "off" },
+				});
+				assert.isFalse("tools" in error.report);
+			}),
+		);
+
+		it.live("a tool that reports another version fails the phase the same way", () =>
+			Effect.gen(function* () {
+				const { exit } = yield* setUp(new PlanSetup({ tools }), { toolScript: biomeVersionScript("2.3.13") });
+				const error = stepErrorOf(exit);
+				assert.strictEqual(error.cause.component, "tools");
+				assert.include(error.message, "reported version 2.3.13");
+				assert.deepStrictEqual(error.report, { runtimes: [] });
+			}),
+		);
+
+		it.live("a failing install stops the phase before the tool is asked for", () =>
+			Effect.gen(function* () {
+				const { exit, fileCalls } = yield* setUp(full, {
+					managerScript: managerWithInstallScript("12.10.1", "exit 1"),
+				});
+				assert.strictEqual(stepErrorOf(exit).cause.component, "install");
+				assert.deepStrictEqual(fileCalls, []);
+			}),
+		);
+
+		it.live("the tool is probed in the environment the context carries", () =>
+			Effect.gen(function* () {
+				const needsKept = `#!/bin/sh\nif [ "$KEPT" != "yes" ]; then printf 'Version: 0.0.0\\n'; exit 0; fi\nprintf 'Version: 2.3.14\\n'\n`;
+				const { exit } = yield* setUp(new PlanSetup({ tools }), {
+					toolScript: needsKept,
+					environment: { KEPT: "yes" },
+				});
+				assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+			}),
+		);
+	});
 });
 
 describe("detectHost", () => {
@@ -749,16 +935,17 @@ describe("detectHost", () => {
 });
 
 describe("pathPrependsOf", () => {
-	it("puts the package manager first, then each runtime in the order given", () => {
-		assert.deepStrictEqual(pathPrependsOf({ packageManager: "/pm", runtimes: ["/node", "/bun"] }), [
+	it("puts the package manager first, then each runtime in the order given, then each tool", () => {
+		assert.deepStrictEqual(pathPrependsOf({ packageManager: "/pm", runtimes: ["/node", "/bun"], tools: ["/biome"] }), [
 			"/pm",
 			"/node",
 			"/bun",
+			"/biome",
 		]);
 	});
 
 	it("is the runtimes alone when there is no package manager", () => {
-		assert.deepStrictEqual(pathPrependsOf({ runtimes: ["/node", "/bun"] }), ["/node", "/bun"]);
-		assert.deepStrictEqual(pathPrependsOf({ runtimes: [] }), []);
+		assert.deepStrictEqual(pathPrependsOf({ runtimes: ["/node", "/bun"], tools: [] }), ["/node", "/bun"]);
+		assert.deepStrictEqual(pathPrependsOf({ runtimes: [], tools: [] }), []);
 	});
 });

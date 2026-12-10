@@ -9,9 +9,11 @@ import {
 	PlanCache,
 	PlanSetup,
 	RuntimeName,
+	SetupBiome,
 	SetupInstall,
 	SetupPackageManager,
 	SetupRuntime,
+	SetupTools,
 } from "../../../src/contract/setup.js";
 
 /**
@@ -259,7 +261,7 @@ describe("PlanSetup", () => {
 		["auto as runtimes", { runtimes: "auto" }],
 		["auto as the package manager", { runtimes: [node], packageManager: "auto" }],
 		["a version range in a runtime", { runtimes: [{ name: "node", version: "^24.11.0" }] }],
-		["an unknown key in setup", { runtimes: [node], tools: [] }],
+		["an unknown key in setup", { runtimes: [node], linters: [] }],
 		["an unknown key in a runtime", { runtimes: [{ ...node, arch: "arm64" }] }],
 		["an unknown key in the package manager", { runtimes: [node], packageManager: { ...pnpm, registry: "x" } }],
 		["an unknown key in install", { runtimes: [node], packageManager: pnpm, install: { ...install, args: [] } }],
@@ -299,6 +301,93 @@ describe("PlanSetup", () => {
 			const bun = { name: "bun", version: "1.3.0" };
 			yield* decodeStrict(PlanSetup, { runtimes: [bun, node], packageManager: { name: "npm", version: "11.0.0" } });
 			yield* decodeStrict(PlanSetup, { runtimes: [bun, node], packageManager: pnpm });
+		}),
+	);
+});
+
+describe("SetupBiome", () => {
+	it.effect("decodes an exact version of major version 2 or later", () =>
+		Effect.gen(function* () {
+			for (const version of ["2.0.0", "2.3.14", "3.0.0", "2.0.0-beta.1", "10.1.0"]) {
+				const biome = (yield* decodeStrict(SetupBiome, { version })) as SetupBiome;
+				assert.strictEqual(biome.version, version);
+			}
+		}),
+	);
+	for (const [label, input] of [
+		["an empty object", {}],
+		["a bare version string", "2.3.14"],
+		["a major-only version", { version: "2" }],
+		["a partial version", { version: "2.3" }],
+		["a range", { version: "^2.3.14" }],
+		["a tag", { version: "latest" }],
+		["a version below the floor", { version: "1.9.4" }],
+		["a pre-release of a version below the floor", { version: "1.9.4-beta.1" }],
+		["a missing version", { source: "plan" }],
+		["an unknown key", { version: "2.3.14", extra: 1 }],
+	] as const) {
+		it.effect(`refuses ${label}`, () => refuses(SetupBiome, input));
+	}
+
+	it.effect("names the tool, the version and the floor when the version is below it", () =>
+		Effect.gen(function* () {
+			const error = yield* Effect.flip(decodeStrict(SetupBiome, { version: "1.9.4" }));
+			assert.include(String(error), "biome 1.9.4 is not supported: Biome is supported from major version 2");
+		}),
+	);
+});
+
+describe("SetupTools", () => {
+	it.effect("decodes a Biome", () =>
+		Effect.gen(function* () {
+			const tools = (yield* decodeStrict(SetupTools, { biome: { version: "2.3.14" } })) as SetupTools;
+			assert.strictEqual(tools.biome?.version, "2.3.14");
+		}),
+	);
+	for (const [label, input] of [
+		["no tool", {}],
+		["a tool that is not offered", { kcov: { version: "43.0.0" } }],
+		["a tool that is not offered beside Biome", { biome: { version: "2.3.14" }, kcov: { version: "43.0.0" } }],
+		["a Biome as a string", { biome: "2.3.14" }],
+		["a Biome that is empty", { biome: {} }],
+	] as const) {
+		it.effect(`refuses ${label}`, () => refuses(SetupTools, input));
+	}
+
+	it.effect("names the rule when no tool is named", () =>
+		Effect.gen(function* () {
+			const error = yield* Effect.flip(decodeStrict(SetupTools, {}));
+			assert.include(String(error), "tools names nothing to set up");
+		}),
+	);
+});
+
+describe("PlanSetup tools", () => {
+	it.effect("decodes a setup that holds only tools", () =>
+		Effect.gen(function* () {
+			const setup = (yield* decodeStrict(PlanSetup, { tools: { biome: { version: "2.3.14" } } })) as PlanSetup;
+			assert.strictEqual(setup.tools?.biome?.version, "2.3.14");
+			assert.isUndefined(setup.runtimes);
+		}),
+	);
+
+	it.effect("decodes tools beside everything else", () =>
+		Effect.gen(function* () {
+			yield* decodeStrict(PlanSetup, {
+				runtimes: [{ name: "node", version: "24.11.0" }],
+				packageManager: { name: "pnpm", version: "12.10.1" },
+				install: { mode: "frozen", ignoreScripts: true },
+				tools: { biome: { version: "2.3.14" } },
+			});
+		}),
+	);
+
+	it.effect("refuses empty tools, and a tool the plan does not offer", () =>
+		Effect.gen(function* () {
+			yield* refuses(PlanSetup, { tools: {} });
+			yield* refuses(PlanSetup, { tools: { kcov: { version: "43.0.0" } } });
+			yield* refuses(PlanSetup, { tools: { biome: { version: "1.9.4" } } });
+			yield* refuses(PlanSetup, { tools: [] });
 		}),
 	);
 });

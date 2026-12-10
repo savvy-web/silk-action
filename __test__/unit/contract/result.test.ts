@@ -156,6 +156,36 @@ describe("RunResult setup", () => {
 		}),
 	);
 
+	it.effect("carries the tools that finished, each with where its version came from", () =>
+		Effect.gen(function* () {
+			const withTools = {
+				...example,
+				setup: { runtimes: [], tools: { biome: { version: "2.3.14", source: "plan" } } },
+			};
+			const decoded = yield* decodeStrict(withTools);
+			assert.strictEqual(decoded.setup?.tools?.biome?.version, "2.3.14");
+			assert.strictEqual(decoded.setup?.tools?.biome?.source, "plan");
+			const encoded = yield* Schema.encodeUnknownEffect(RunResult)(decoded);
+			assert.deepStrictEqual(JSON.parse(JSON.stringify(encoded)), withTools);
+			yield* decodeStrict({
+				...example,
+				setup: { runtimes: [], tools: { biome: { version: "2.3.14", source: "config" } } },
+			});
+		}),
+	);
+
+	it.effect("has no tools when none finished, and refuses a tool report that says more or less", () =>
+		Effect.gen(function* () {
+			assert.isUndefined((yield* decodeStrict({ ...example, setup: setupExample })).setup?.tools);
+			yield* refuse({ runtimes: [], tools: { biome: { version: "2.3.14", source: "auto" } } });
+			yield* refuse({ runtimes: [], tools: { biome: { version: "2.3.14" } } });
+			yield* refuse({ runtimes: [], tools: { biome: { source: "plan" } } });
+			yield* refuse({ runtimes: [], tools: { biome: { version: "latest", source: "plan" } } });
+			yield* refuse({ runtimes: [], tools: { biome: { version: "2.3.14", source: "plan", output: "x" } } });
+			yield* refuse({ runtimes: [], tools: { kcov: { version: "43.0.0", source: "plan" } } });
+		}),
+	);
+
 	it.effect("requires the runtimes: a setup report without them is refused", () =>
 		Effect.gen(function* () {
 			yield* refuse({});
@@ -263,6 +293,8 @@ describe("RunResult setup", () => {
 			"setup.packageManager.version",
 			"setup.runtimes[].name",
 			"setup.runtimes[].version",
+			"setup.tools.biome.source",
+			"setup.tools.biome.version",
 		]);
 		assert.notInclude(root.required, "setup");
 	});

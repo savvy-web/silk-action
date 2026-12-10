@@ -247,13 +247,54 @@
 									"description": "Absent when none was named or it did not finish."
 								}
 							]
+						},
+						"tools": {
+							"type": "object",
+							"properties": {
+								"biome": {
+									"type": "object",
+									"properties": {
+										"version": {
+											"type": "string",
+											"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+											"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
+										},
+										"source": {
+											"type": "string",
+											"enum": [
+												"plan",
+												"config"
+											],
+											"description": "Where the version came from: the plan named it, or the repository's own configuration did."
+										}
+									},
+									"required": [
+										"version",
+										"source"
+									],
+									"additionalProperties": false,
+									"description": "Biome, set up at this version.",
+									"allOf": [
+										{
+											"description": "Absent when Biome was not named or it did not finish."
+										}
+									]
+								}
+							},
+							"additionalProperties": false,
+							"description": "The tools that were set up.",
+							"allOf": [
+								{
+									"description": "Absent when the plan named no tool or none finished."
+								}
+							]
 						}
 					},
 					"required": [
 						"runtimes"
 					],
 					"additionalProperties": false,
-					"description": "What the setup phase finished: runtimes, a package manager and an install, by name and exact version. After a failed setup it holds what finished.",
+					"description": "What the setup phase finished: runtimes, a package manager, an install and tools, by name and exact version. After a failed setup it holds what finished.",
 					"allOf": [
 						{
 							"description": "Absent when the plan named no setup, or the run stopped before the setup phase."

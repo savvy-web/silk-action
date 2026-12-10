@@ -1,13 +1,13 @@
 /**
- * The `setup` and `cache` sections of a plan: the runtimes, package manager
- * and dependency install an operation runs against, and the cache namespaces
- * the install reads and writes.
+ * The `setup` and `cache` sections of a plan: the runtimes, package manager,
+ * dependency install and tools an operation runs against, and the cache
+ * namespaces the install reads and writes.
  *
  * @remarks
  * A field left out of `setup` means "do not set this up". There is no
  * detection and no `auto`: every version comes from the plan, exact. The
  * action owns the order (runtimes, then the package manager, then the
- * install); the plan never states it.
+ * install, then the tools); the plan never states it.
  *
  * The patterns carry the `u` flag so the JSON Schema generator emits them. The
  * rules between fields (what a package manager needs, what an install needs,
@@ -134,6 +134,48 @@ export class SetupInstall extends Schema.Class<SetupInstall>("SetupInstall")(
 	}),
 ) {}
 
+/** The oldest major version of Biome the action sets up. */
+const BIOME_MAJOR_FLOOR = 2;
+
+/** The Biome to set up, at an exact version. */
+export class SetupBiome extends Schema.Class<SetupBiome>("SetupBiome")(
+	Schema.Struct({
+		version: ExactVersion,
+	})
+		.annotate({
+			title: "Setup Biome",
+			description: `Biome, installed at an exact version. The major version is ${BIOME_MAJOR_FLOOR} or later, so a pre-release of that major is accepted here.`,
+		})
+		.check(
+			Schema.makeFilter(
+				(biome) =>
+					Number(biome.version.split(".")[0]) < BIOME_MAJOR_FLOOR
+						? `biome ${biome.version} is not supported: Biome is supported from major version ${BIOME_MAJOR_FLOOR}`
+						: undefined,
+				{ description: `Biome has major version ${BIOME_MAJOR_FLOOR} or later.` },
+			),
+		),
+) {}
+
+/** The tools a plan may set up beside the runtimes, the package manager and the install. */
+export class SetupTools extends Schema.Class<SetupTools>("SetupTools")(
+	Schema.Struct({
+		biome: Schema.optionalKey(SetupBiome).annotateKey({
+			description: "Biome to install. Left out means it is not set up.",
+		}),
+	})
+		.annotate({
+			title: "Setup tools",
+			description:
+				"The tools to install, each on the PATH of the operations. A tool left out is not set up. The action refuses tools that name none, which this document cannot state.",
+		})
+		.check(
+			Schema.makeFilter((tools) => (tools.biome === undefined ? "tools names nothing to set up" : undefined), {
+				description: "Tools names at least one tool.",
+			}),
+		),
+) {}
+
 /**
  * The oldest major version of each package manager the kit's installer supports. `bun` has no floor here.
  *
@@ -205,16 +247,24 @@ export class PlanSetup extends Schema.Class<PlanSetup>("PlanSetup")(
 		install: Schema.optionalKey(SetupInstall).annotateKey({
 			description: "Install the dependencies. Needs packageManager. Left out means no install runs.",
 		}),
+		tools: Schema.optionalKey(SetupTools).annotateKey({
+			description: "The tools to install after the dependencies. Left out means none is set up.",
+		}),
 	})
 		.annotate({
 			title: "Plan setup",
 			description:
-				"What to set up before the operations run, always in this order: runtimes, package manager, install. A part left out is not set up. Every version is exact. The action refuses a plan that breaks a rule between fields, which this document cannot state: setup names at least one part, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity.",
+				"What to set up before the operations run, always in this order: runtimes, package manager, install, tools. A part left out is not set up. Every version is exact. The action refuses a plan that breaks a rule between fields, which this document cannot state: setup names at least one part, tools names at least one tool, a Biome has major version 2 or later, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity.",
 		})
 		.check(
 			Schema.makeFilter(
 				(setup) => {
-					if (setup.runtimes === undefined && setup.packageManager === undefined && setup.install === undefined) {
+					if (
+						setup.runtimes === undefined &&
+						setup.packageManager === undefined &&
+						setup.install === undefined &&
+						setup.tools === undefined
+					) {
 						return "setup names nothing to set up";
 					}
 					if (setup.install !== undefined && setup.packageManager === undefined) {

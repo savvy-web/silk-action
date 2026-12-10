@@ -11,7 +11,7 @@
  * `[`), so they run with an empty environment, `PATH` included.
  */
 
-import type { ProvisionArchiveOptions, ProvisionedFile } from "@effected/github-actions";
+import type { ProvisionArchiveOptions, ProvisionFileOptions, ProvisionedFile } from "@effected/github-actions";
 import { ToolInstaller, ToolInstallerError } from "@effected/github-actions";
 import type { Layer } from "effect";
 import { Effect, FileSystem } from "effect";
@@ -61,20 +61,59 @@ export const stageRuntime = (name: RuntimeName, script: string) =>
 /** One call a recording installer saw. */
 export type ProvisionCall = ProvisionArchiveOptions;
 
+/** A `provisionArchive` or `provisionFile` member that records its options and answers `answer(options)`. */
+const recorded =
+	<O>(calls: Array<O>, answer: (options: O) => ProvisionedFile | ToolInstallerError) =>
+	(options: O) =>
+		Effect.suspend(() => {
+			calls.push(options);
+			const result = answer(options);
+			return result instanceof ToolInstallerError ? Effect.fail(result) : Effect.succeed(result);
+		});
+
+/** One `provisionFile` call a recording installer saw. */
+export type ProvisionFileCall = ProvisionFileOptions;
+
+/** What a recording installer answers `provisionFile` with, and where it records the calls. */
+export interface FileProvisioning {
+	readonly calls: Array<ProvisionFileCall>;
+	readonly answer: (options: ProvisionFileOptions) => ProvisionedFile | ToolInstallerError;
+}
+
 /**
  * A `ToolInstaller` whose `provisionArchive` records its options and answers
- * `answer(options)`: a staged runtime, or the error to fail with. Every other
- * member dies, as the kit's double does.
+ * `answer(options)`: a staged runtime, or the error to fail with. `files` does the same for `provisionFile`, so one
+ * installer serves a setup phase that provisions both. Every other member dies, as the kit's double does.
  */
 export const recordingInstaller = (
 	calls: Array<ProvisionCall>,
 	answer: (options: ProvisionArchiveOptions) => ProvisionedFile | ToolInstallerError,
+	files?: FileProvisioning,
 ): Layer.Layer<ToolInstaller> =>
 	ToolInstaller.layerTest({
-		provisionArchive: (options) =>
-			Effect.suspend(() => {
-				calls.push(options);
-				const result = answer(options);
-				return result instanceof ToolInstallerError ? Effect.fail(result) : Effect.succeed(result);
-			}),
+		provisionArchive: recorded(calls, answer),
+		...(files === undefined ? {} : { provisionFile: recorded(files.calls, files.answer) }),
 	});
+
+/**
+ * A staged single-binary tool: a temp directory (removed with the scope) holding `<directory>/<name>`, executable,
+ * with `script` as its content. The directory is both the cached entry and its `binDir`, as the kit's
+ * `provisionFile` answers for a bare executable.
+ */
+export const stageBinary = (name: string, script: string) =>
+	Effect.gen(function* () {
+		const fs = yield* FileSystem.FileSystem;
+		const directory = yield* fs.makeTempDirectoryScoped({ prefix: `silk-tool-${name}-` });
+		yield* fs.writeFileString(`${directory}/${name}`, script, { mode: 0o755 });
+		yield* fs.chmod(`${directory}/${name}`, 0o755);
+		return { directory, binDir: directory } satisfies ProvisionedFile;
+	});
+
+/** What `biome --version` prints. */
+export const biomeVersionScript = (version: string): string => printing(`Version: ${version}`);
+
+/** A `ToolInstaller` that only provisions single binaries: every other member dies, as the kit's double does. */
+export const recordingFileInstaller = (
+	calls: Array<ProvisionFileCall>,
+	answer: FileProvisioning["answer"],
+): Layer.Layer<ToolInstaller> => ToolInstaller.layerTest({ provisionFile: recorded(calls, answer) });

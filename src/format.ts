@@ -66,6 +66,7 @@ export const formatSetUp = (report: NonNullable<RunResult["setup"]>): string => 
 		...report.runtimes.map((runtime) => `${runtime.name} ${runtime.version}`),
 		...(report.packageManager === undefined ? [] : [`${report.packageManager.name} ${report.packageManager.version}`]),
 		...(report.install === undefined ? [] : [`install (${report.install.mode})`]),
+		...(report.tools?.biome === undefined ? [] : [`biome ${report.tools.biome.version}`]),
 	];
 	return `Set up ${parts.length === 0 ? "nothing" : parts.join(", ")}`;
 };

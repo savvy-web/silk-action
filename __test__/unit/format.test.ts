@@ -90,6 +90,19 @@ describe("run headlines", () => {
 			}),
 			"Set up node 22.11.0, bun 1.1.0, pnpm 10.0.0, install (frozen)",
 		);
+		// The tools come last, after the install, as they are set up.
+		assert.strictEqual(
+			formatSetUp({
+				runtimes: [{ name: "node", version: "22.11.0" }],
+				install: { mode: "update", ignoreScripts: false, cache: "off" },
+				tools: { biome: { version: "2.3.14", source: "plan" } },
+			}),
+			"Set up node 22.11.0, install (update), biome 2.3.14",
+		);
+		assert.strictEqual(
+			formatSetUp({ runtimes: [], tools: { biome: { version: "2.3.14", source: "plan" } } }),
+			"Set up biome 2.3.14",
+		);
 	});
 
 	it("lists the failed operations in the order given", () => {
