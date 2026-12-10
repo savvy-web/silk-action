@@ -43,10 +43,11 @@
  * `Die(finalizer defect)` and the interruption, and the kit's own un-veiling, which is skipped under a pending
  * interruption, leaves the caller the same stand-in. With the interruption pending and no finalizer dying, the span
  * ends with the stand-in failure and the interruption and the caller gets the interruption alone. The probe's own
- * mapping is the kit's `OutputVeil.catchCauseAlways`, so that it holds whatever raises the defect. It is defence in
- * depth today, on one condition: it holds only while nothing uninterruptible sits between the kit's call and the
- * mapping. Here only `Effect.map` and `Effect.catch` do, and neither is an uninterruptible region (`Effect.catch` is a
- * failure continuation), so no interruption is known to skip a plain `catchCause` while the real error is in flight:
+ * mapping is the kit's `OutputVeil.catchCauseAlways`, so that it holds whatever raises the defect, in every case
+ * below. It is defence in depth today because a plain `catchCause` would also be enough, and that depends on one
+ * condition: nothing uninterruptible sits between the kit's call and the mapping. Here only `Effect.map` and
+ * `Effect.catch` do, and neither is an uninterruptible region (`Effect.catch` is a failure continuation), so no
+ * interruption is known to skip a plain `catchCause` while the real error is in flight:
  * one already pending means the kit never un-veiled, so the caller holds the stand-in, and one that arrives while the
  * fiber is interruptible replaces the failure in flight. With an uninterruptible region between the two (an
  * `Effect.ensuring` or `Effect.onExit` finalizer, a scope closing, a release), an interruption that arrives in that
