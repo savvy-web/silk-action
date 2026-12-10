@@ -44,7 +44,7 @@ import type { RunResult } from "../contract/result.js";
 import type { PlanCache, PlanSetup, SetupInstall } from "../contract/setup.js";
 import { formatCacheProblem, formatCacheRestored, formatCacheStateUnsaved, formatCacheUnlocated } from "../format.js";
 import type { InstalledBats } from "../setup/bats.js";
-import { installBats } from "../setup/bats.js";
+import { installBats, libraryRoot } from "../setup/bats.js";
 import type { InstalledBiome } from "../setup/biome.js";
 import { installBiome } from "../setup/biome.js";
 import type { CacheOutcome } from "../setup/dependency-cache.js";
@@ -309,6 +309,11 @@ export const runSetup = (
 			install?: InstallState,
 			tools?: InstalledTools,
 		) => new SetupStepError({ cause, report: reportOf(installed, packageManager, install, tools) });
+		// A plan that names BATS libraries needs a place for them. Settled first, so a runner without a usable `HOME`
+		// fails before a runtime is downloaded or the install runs, not after minutes of work.
+		if (setup.tools?.bats?.libraries !== undefined) {
+			yield* libraryRoot(context.environment.HOME).pipe(Effect.mapError((cause) => stopped(cause)));
+		}
 		for (const runtime of setup.runtimes ?? []) {
 			installed.push(
 				yield* installRuntime(runtime, context.host, context.environment, context.tempDirectory).pipe(

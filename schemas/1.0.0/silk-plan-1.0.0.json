@@ -201,7 +201,8 @@
 			},
 			"additionalProperties": false,
 			"title": "Setup BATS libraries",
-			"description": "The BATS helper libraries to install, each at an exact version, under the home directory's .local/share. A library left out is not installed. The action refuses libraries that name none, and bats-assert or bats-file without bats-support, which this document cannot state."
+			"description": "The BATS helper libraries to install, each at an exact version, under the home directory's .local/share. A library left out is not installed. At least one library is named. The action also refuses bats-assert or bats-file without bats-support, which this document cannot state.",
+			"minProperties": 1
 		},
 		"SetupBatsEncoded": {
 			"type": "object",
@@ -277,7 +278,7 @@
 			},
 			"additionalProperties": false,
 			"title": "Plan setup",
-			"description": "What to set up before the operations run, always in this order: runtimes, package manager, install, tools. A part left out is not set up. Every version is exact. The action refuses a plan that breaks a rule between fields, which this document cannot state: setup names at least one part, tools names at least one tool, a Biome has major version 2 or later, bats libraries name at least one library and bats-assert and bats-file need bats-support, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity."
+			"description": "What to set up before the operations run, always in this order: runtimes, package manager, install, tools. A part left out is not set up. Every version is exact. The action refuses a plan that breaks a rule between fields, which this document cannot state: setup names at least one part, tools names at least one tool, a Biome has major version 2 or later, bats-assert and bats-file need bats-support, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity."
 		},
 		"PlanCacheEncoded": {
 			"type": "object",

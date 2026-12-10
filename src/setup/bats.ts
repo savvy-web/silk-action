@@ -62,13 +62,18 @@ const NO_HOME = "Cannot install the BATS libraries: HOME is not an absolute path
  *
  * @remarks
  * `${BASH_SOURCE[0]}` is bash for the installed file to evaluate when it is loaded, not a JavaScript placeholder, and
- * it has to reach the disk as these characters. So this is a **plain string literal**: inside one `${` is inert text
- * that no later stage can evaluate. A template literal that spells the same text some other way (``$${"{"}``) is
- * correct in source and was once constant-folded by the minifier back into a live substitution, and the bundle
- * then died at load with `ReferenceError: BASH_SOURCE is not defined` before the action did anything. A
- * concatenation (`"$" + "{BASH_SOURCE[0]}"`) invites the same folding. Biome's `noTemplateCurlyInString` exists to
- * catch a `${...}` that was meant to be a template and cannot tell this one apart, so it is suppressed here and not
- * worked around: the workaround is what broke. The bundle test pins the text in `dist/main.js`.
+ * it has to reach the disk as these characters. So this is a **plain string literal**: inside one `${` is inert text.
+ *
+ * History, not a current fact: in the runtime action (`silk-runtime-action`) a template-literal spelling of this text
+ * (``$${"{"}``) was constant-folded by its minifier into a live substitution, and that bundle then died at load with
+ * `ReferenceError: BASH_SOURCE is not defined`. The minifier this repository builds with does not do that today: it
+ * turns this literal into a template literal with the substitution escaped (`\${`), which is the same text. Biome's
+ * `noTemplateCurlyInString` cannot tell this literal from a template that was meant to substitute, so it is
+ * suppressed here instead of the text being worked around.
+ *
+ * What pins it now, so a different minifier cannot change it unseen: the bundle test runs the built `dist/main.js`
+ * and reads the `load.bash` it writes byte for byte, and it scans `dist/main.js` for the loader and fails on a
+ * substitution that is live (an unescaped `${` inside a template literal).
  */
 // biome-ignore lint/suspicious/noTemplateCurlyInString: shell interpolation for the installed file, not a JavaScript template (see the remarks)
 export const BATS_MOCK_LOADER = 'source "$(dirname "${BASH_SOURCE[0]}")/stub.bash"\n';
@@ -127,8 +132,15 @@ const namedLibraries = (tool: SetupBats): ReadonlyArray<readonly [BatsLibraryNam
 		return version === undefined ? [] : [[name, version] as const];
 	});
 
-/** The directory every library goes under, from the action's `HOME`; fails when it is not an absolute path. */
-const libraryRoot = (home: string | undefined): Effect.Effect<string, SetupError, Path.Path> =>
+/**
+ * The directory every library goes under, from the action's `HOME`; fails when it is not an absolute path.
+ *
+ * @remarks
+ * The one rule, used twice: `runSetup` asks it first, before the first runtime is downloaded, for a plan that names
+ * libraries, and {@link installBats} asks it again before its own first download, so a caller that does not go through
+ * the phase gets the same refusal.
+ */
+export const libraryRoot = (home: string | undefined): Effect.Effect<string, SetupError, Path.Path> =>
 	Effect.gen(function* () {
 		const path = yield* Path.Path;
 		if (home === undefined || home === "" || !path.isAbsolute(home)) return yield* failed(NO_HOME);

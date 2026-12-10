@@ -3,8 +3,8 @@
  * a deadline and a hard stop.
  *
  * @remarks
- * The one probe the setup phase's components share (a runtime's and a package
- * manager's). `<file> --version` runs by absolute path with the action's
+ * The one probe the setup phase's components share (a runtime's, a package
+ * manager's and a tool's: Biome's and BATS's). `<file> --version` runs by absolute path with the action's
  * inputs, state, credentials and runner command files (the kit's
  * `ChildEnv.runnerFiles`: the output, environment, path, state, step summary and attestation files) removed
  * from its environment (the kit's `ChildEnv.actionAndStepPrivate`). A binary that

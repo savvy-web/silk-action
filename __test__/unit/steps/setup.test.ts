@@ -1131,23 +1131,39 @@ describe("runSetup", () => {
 				}),
 			);
 
-			it.live("libraries with no usable HOME fail the tools component before anything is downloaded", () =>
+			it.live("libraries with no usable HOME fail the tools component before anything is asked for or run", () =>
 				Effect.gen(function* () {
 					for (const environment of [{}, { HOME: "" }, { HOME: "relative/home" }]) {
-						const { exit, calls, fileCalls } = yield* setUp(withBats(batsWithLibraries, { biome: true }), {
-							managerScript: installScript,
-							environment,
-						});
+						const { exit, calls, fileCalls, managerCalls, written } = yield* setUp(
+							withBats(batsWithLibraries, { biome: true }),
+							{ managerScript: installScript, environment },
+						);
 						const error = stepErrorOf(exit);
 						assert.strictEqual(error.cause.component, "tools");
 						assert.strictEqual(
 							error.message,
 							"Cannot install the BATS libraries: HOME is not an absolute path on this runner.",
 						);
-						// Biome is set up first and is reported; no archive is asked for after node.
-						assert.deepStrictEqual(toolNames(calls), ["node"]);
-						assert.strictEqual(fileCalls.length, 1);
-						assert.deepStrictEqual(error.report.tools, { biome: { version: "2.3.14", source: "plan" } });
+						// Nothing was provisioned: no runtime, no package manager, no Biome, no bats-core, no library.
+						assert.deepStrictEqual(calls, []);
+						assert.deepStrictEqual(fileCalls, []);
+						assert.deepStrictEqual(managerCalls, []);
+						// The install did not run, and nothing finished.
+						assert.isFalse("env" in written);
+						assert.deepStrictEqual(error.report, { runtimes: [] });
+					}
+				}),
+			);
+
+			it.live("bats with no libraries needs no HOME, even beside an install and Biome", () =>
+				Effect.gen(function* () {
+					for (const environment of [{}, { HOME: "" }, { HOME: "relative/home" }]) {
+						const { exit, calls } = yield* setUp(withBats(batsAlone, { biome: true }), {
+							managerScript: installScript,
+							environment,
+						});
+						assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+						assert.deepStrictEqual(toolNames(calls), ["node", "bats"]);
 					}
 				}),
 			);

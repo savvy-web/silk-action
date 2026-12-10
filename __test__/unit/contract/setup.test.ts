@@ -614,6 +614,12 @@ describe("the generated document", () => {
 		assert.include(cacheDocument, '"uniqueItems":true');
 	});
 
+	it("states that bats libraries name at least one library", () => {
+		assert.match(document, /"minProperties":1/);
+		// The rule it cannot state stays in words.
+		assert.include(document, "bats-assert or bats-file without bats-support, which this document cannot state");
+	});
+
 	it("says no wall clock and no auto", () => {
 		assert.notMatch(`${document}${cacheDocument}`, /wall[- ]clock/i);
 		assert.notInclude(`${document}${cacheDocument}`, '"auto"');
