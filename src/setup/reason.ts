@@ -4,7 +4,7 @@
  *
  * @remarks
  * One copy, so the compile-time trap lives once: a `reason` the kit adds fails to compile in {@link reasonOf} and is
- * decided on there, for every component that provisions a tool (a runtime, Biome), not printed unexamined.
+ * decided on there, for every component that provisions a tool (a runtime, Biome, BATS), not printed unexamined.
  *
  * @module setup/reason
  */
@@ -36,3 +36,14 @@ export const reasonOf = (error: ToolInstallerError): string => {
 
 /** The host, as the messages name it. */
 export const onHost = (host: Host): string => `${host.platform} ${host.arch}`;
+
+/**
+ * What a provision that failed says: the one sentence a runtime, Biome, bats-core and a library all use, and the one
+ * the contract document publishes as a format.
+ *
+ * @remarks
+ * Fixed text, the tool's name and exact version, the host and the kit's reason literal ({@link reasonOf}), and nothing
+ * else the error holds.
+ */
+export const installerFailed = (name: string, version: string, host: Host, error: ToolInstallerError): string =>
+	`Cannot install ${name} ${version} on ${onHost(host)}: the installer failed (${reasonOf(error)}).`;

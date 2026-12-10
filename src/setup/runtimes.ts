@@ -38,15 +38,15 @@
 import { ToolInstaller } from "@effected/github-actions";
 import type { DistributionError } from "@effected/runtimes/distribution";
 import { RuntimeDistribution } from "@effected/runtimes/distribution";
-import { Effect, Option, Result } from "effect";
+import type { Option } from "effect";
+import { Effect, Result } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 import type { RuntimeName, SetupRuntime } from "../contract/setup.js";
-import { EXACT_VERSION } from "../contract/setup.js";
 import { SetupError } from "./error.js";
 import type { Host } from "./host.js";
 import type { ProbeLimits } from "./probe.js";
-import { DEFAULT_PROBE_LIMITS, checkVersion, linesOf, probeVersion } from "./probe.js";
-import { onHost, reasonOf } from "./reason.js";
+import { DEFAULT_PROBE_LIMITS, exactVersion, linesOf, verifyVersion } from "./probe.js";
+import { installerFailed, onHost } from "./reason.js";
 
 /** A runtime that was installed, and where its executable is. */
 export interface InstalledRuntime {
@@ -98,33 +98,8 @@ const reportedVersion = (name: RuntimeName, text: string): Option.Option<string>
 				return /^deno (\S+)(?: \(.*\))?$/u.exec(first)?.[1];
 		}
 	})();
-	return candidate !== undefined && EXACT_VERSION.test(candidate) ? Option.some(candidate) : Option.none();
+	return exactVersion(candidate);
 };
-
-/**
- * Asks the installed binary its version, and fails unless it is the one the
- * plan asked for.
- */
-const verifyVersion = (
-	runtime: SetupRuntime,
-	host: Host,
-	file: string,
-	environment: Readonly<Record<string, string>>,
-	cwd: string,
-	limits: ProbeLimits,
-): Effect.Effect<void, SetupError, ChildProcessSpawner.ChildProcessSpawner> =>
-	probeVersion(file, { host, environment, cwd, limits }).pipe(
-		Effect.flatMap((outcome) =>
-			checkVersion(
-				`The installed ${named(runtime)} for ${onHost(host)}`,
-				limits,
-				(text) => reportedVersion(runtime.name, text),
-				runtime.version,
-				outcome,
-			),
-		),
-		Effect.mapError(failed),
-	);
 
 /**
  * Installs one runtime for this host: resolves its archive, provisions it in
@@ -156,11 +131,15 @@ export const installRuntime = (
 		const installer = yield* ToolInstaller;
 		const { binDir } = yield* installer
 			.provisionArchive({ tool: runtime.name, version: runtime.version, ...distribution })
-			.pipe(
-				Effect.mapError((error) =>
-					failed(`Cannot install ${named(runtime)} on ${onHost(host)}: the installer failed (${reasonOf(error)}).`),
-				),
-			);
-		yield* verifyVersion(runtime, host, `${binDir}/${distribution.binary}`, environment, cwd, limits);
+			.pipe(Effect.mapError((error) => failed(installerFailed(runtime.name, runtime.version, host, error))));
+		yield* verifyVersion(`${binDir}/${distribution.binary}`, {
+			host,
+			environment,
+			cwd,
+			limits,
+			subject: `The installed ${named(runtime)} for ${onHost(host)}`,
+			parse: (text) => reportedVersion(runtime.name, text),
+			expected: runtime.version,
+		}).pipe(Effect.mapError(failed));
 		return { name: runtime.name, version: runtime.version, binDir };
 	});

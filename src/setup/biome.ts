@@ -43,11 +43,12 @@ import { Effect, FileSystem, Option, Path, Predicate, Stream } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 import type { SetupBiome } from "../contract/setup.js";
 import { BIOME_MAJOR_FLOOR, EXACT_VERSION } from "../contract/setup.js";
-import { SetupError } from "./error.js";
+import type { SetupError } from "./error.js";
+import { toolsFailed as failed } from "./error.js";
 import type { Host } from "./host.js";
 import type { ProbeLimits } from "./probe.js";
-import { DEFAULT_PROBE_LIMITS, checkVersion, probeVersion } from "./probe.js";
-import { onHost, reasonOf } from "./reason.js";
+import { DEFAULT_PROBE_LIMITS, exactVersion, verifyVersion } from "./probe.js";
+import { installerFailed, onHost } from "./reason.js";
 
 /** The name the binary is cached under and run as. */
 const BINARY = "biome";
@@ -80,9 +81,6 @@ export interface InstalledBiome {
 	readonly binDir: string;
 }
 
-/** A failed install, as the setup phase reports it. */
-const failed = (message: string): SetupError => new SetupError({ component: "tools", message });
-
 /**
  * The version `biome --version` states, when it has the shape Biome prints and the version is an exact one.
  *
@@ -94,7 +92,7 @@ const failed = (message: string): SetupError => new SetupError({ component: "too
 const reportedVersion = (text: string): Option.Option<string> => {
 	const [first, ...rest] = text.split("\n");
 	const candidate = rest.every((line) => line === "") ? /^Version: (\S+)$/u.exec(first ?? "")?.[1] : undefined;
-	return candidate !== undefined && EXACT_VERSION.test(candidate) ? Option.some(candidate) : Option.none();
+	return exactVersion(candidate);
 };
 
 /** The longest version a repository's configuration may name: a stranger's file must not put a megabyte in a log, a result or an address. */
@@ -244,16 +242,15 @@ export const installBiome = (
 		const installer = yield* ToolInstaller;
 		const { binDir } = yield* installer
 			.provisionFile({ tool: BINARY, version, ...biomeDownload(version, host) })
-			.pipe(
-				Effect.mapError((error) =>
-					failed(`Cannot install biome ${version} on ${onHost(host)}: the installer failed (${reasonOf(error)}).`),
-				),
-			);
-		yield* probeVersion(`${binDir}/${BINARY}`, { host, environment, cwd: tempDirectory, limits }).pipe(
-			Effect.flatMap((outcome) =>
-				checkVersion(`The installed biome ${version} for ${onHost(host)}`, limits, reportedVersion, version, outcome),
-			),
-			Effect.mapError(failed),
-		);
+			.pipe(Effect.mapError((error) => failed(installerFailed(BINARY, version, host, error))));
+		yield* verifyVersion(`${binDir}/${BINARY}`, {
+			host,
+			environment,
+			cwd: tempDirectory,
+			limits,
+			subject: `The installed biome ${version} for ${onHost(host)}`,
+			parse: reportedVersion,
+			expected: version,
+		}).pipe(Effect.mapError(failed));
 		return { version, source, binDir };
 	});

@@ -21,3 +21,6 @@ export class SetupError extends Data.TaggedError("SetupError")<{
 	readonly component: "host" | "runtimes" | "packageManager" | "install" | "tools";
 	readonly message: string;
 }> {}
+
+/** A failure of the tools component (Biome or BATS): one constructor, so the component word is written once. */
+export const toolsFailed = (message: string): SetupError => new SetupError({ component: "tools", message });

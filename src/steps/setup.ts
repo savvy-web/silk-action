@@ -44,7 +44,7 @@ import type { RunResult } from "../contract/result.js";
 import type { PlanCache, PlanSetup, SetupInstall } from "../contract/setup.js";
 import { formatCacheProblem, formatCacheRestored, formatCacheStateUnsaved, formatCacheUnlocated } from "../format.js";
 import type { InstalledBats } from "../setup/bats.js";
-import { installBats, libraryRoot } from "../setup/bats.js";
+import { installBats, libraryRoot, namedLibraries } from "../setup/bats.js";
 import type { InstalledBiome } from "../setup/biome.js";
 import { installBiome } from "../setup/biome.js";
 import type { CacheOutcome } from "../setup/dependency-cache.js";
@@ -180,6 +180,13 @@ interface InstalledTools {
 	readonly bats?: InstalledBats;
 }
 
+/** What had finished when a component failed, beyond the runtimes: each part is there only once it finished. */
+interface Progress {
+	readonly packageManager?: PackageManagerState | undefined;
+	readonly install?: InstallState | undefined;
+	readonly tools?: InstalledTools | undefined;
+}
+
 /** The report of what finished: the runtimes, the package manager when it did (with the integrity the plan gave), the install when it did and the tools that did. */
 const reportOf = (
 	installed: ReadonlyArray<InstalledRuntime>,
@@ -303,15 +310,14 @@ export const runSetup = (
 	Effect.gen(function* () {
 		const installed: Array<InstalledRuntime> = [];
 		// The report is read when the error is made, so it holds what finished by then.
-		const stopped = (
-			cause: SetupError,
-			packageManager?: PackageManagerState,
-			install?: InstallState,
-			tools?: InstalledTools,
-		) => new SetupStepError({ cause, report: reportOf(installed, packageManager, install, tools) });
+		const stopped = (cause: SetupError, progress: Progress = {}) =>
+			new SetupStepError({
+				cause,
+				report: reportOf(installed, progress.packageManager, progress.install, progress.tools),
+			});
 		// A plan that names BATS libraries needs a place for them. Settled first, so a runner without a usable `HOME`
 		// fails before a runtime is downloaded or the install runs, not after minutes of work.
-		if (setup.tools?.bats?.libraries !== undefined) {
+		if (setup.tools?.bats !== undefined && namedLibraries(setup.tools.bats).length > 0) {
 			yield* libraryRoot(context.environment.HOME).pipe(Effect.mapError((cause) => stopped(cause)));
 		}
 		for (const runtime of setup.runtimes ?? []) {
@@ -370,7 +376,7 @@ export const runSetup = (
 					platform: context.host.platform,
 					pathPrepends: installPath,
 					...(restored?.store === undefined ? {} : { store: restored.store }),
-				}).pipe(Effect.mapError((cause) => stopped(cause, manager)));
+				}).pipe(Effect.mapError((cause) => stopped(cause, { packageManager: manager })));
 				if (restored !== undefined && Option.isSome(restored.state)) {
 					yield* saveState(new DependencyCacheState({ ...restored.state.value, installed: true }));
 				}
@@ -389,7 +395,7 @@ export const runSetup = (
 						environment: context.environment,
 						workspace: context.workspace,
 						tempDirectory: context.tempDirectory,
-					}).pipe(Effect.mapError((cause) => stopped(cause, manager, finishedInstall)));
+					}).pipe(Effect.mapError((cause) => stopped(cause, { packageManager: manager, install: finishedInstall })));
 		const withBiome: InstalledTools = biome === undefined ? {} : { biome };
 		const bats =
 			setup.tools?.bats === undefined
@@ -398,7 +404,11 @@ export const runSetup = (
 						host: context.host,
 						environment: context.environment,
 						tempDirectory: context.tempDirectory,
-					}).pipe(Effect.mapError((cause) => stopped(cause, manager, finishedInstall, withBiome)));
+					}).pipe(
+						Effect.mapError((cause) =>
+							stopped(cause, { packageManager: manager, install: finishedInstall, tools: withBiome }),
+						),
+					);
 		const tools: InstalledTools = { ...withBiome, ...(bats === undefined ? {} : { bats }) };
 		return {
 			report: reportOf(installed, manager, finishedInstall, tools),

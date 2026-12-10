@@ -61,11 +61,10 @@ import { PackageManagerPin } from "@effected/npm";
 import { Effect, Option, Result } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 import type { PackageManagerName, SetupPackageManager } from "../contract/setup.js";
-import { EXACT_VERSION } from "../contract/setup.js";
 import { SetupError } from "./error.js";
 import type { Host } from "./host.js";
 import type { ProbeLimits } from "./probe.js";
-import { DEFAULT_PROBE_LIMITS, checkVersion, linesOf, probeVersion } from "./probe.js";
+import { DEFAULT_PROBE_LIMITS, exactVersion, linesOf, verifyVersion } from "./probe.js";
 import type { InstalledRuntime } from "./runtimes.js";
 
 /** A package manager that was installed, and where its executables are. */
@@ -140,28 +139,8 @@ const refused = (manager: SetupPackageManager, error: PackageManagerInstallerErr
 const reportedVersion = (text: string): Option.Option<string> => {
 	const lines = linesOf(text);
 	const first = lines[0] ?? "";
-	return lines.length === 1 && EXACT_VERSION.test(first) ? Option.some(first) : Option.none();
+	return lines.length === 1 ? exactVersion(first) : Option.none();
 };
-
-/**
- * Asks the installed binary its version, and fails unless it is the one the
- * plan asked for.
- */
-const verifyVersion = (
-	manager: SetupPackageManager,
-	host: Host,
-	file: string,
-	environment: Readonly<Record<string, string>>,
-	cwd: string,
-	pathPrepends: ReadonlyArray<string>,
-	limits: ProbeLimits,
-): Effect.Effect<void, SetupError, ChildProcessSpawner.ChildProcessSpawner> =>
-	probeVersion(file, { host, environment, cwd, pathPrepends, limits }).pipe(
-		Effect.flatMap((outcome) =>
-			checkVersion(`The installed ${named(manager)}`, limits, reportedVersion, manager.version, outcome),
-		),
-		Effect.mapError(failed),
-	);
 
 /** `bun` as a package manager: the runtime at the same version, which is already installed, or a failure. */
 const bunFromRuntime = (
@@ -228,15 +207,16 @@ export const installPackageManager = (
 				),
 			);
 		}
-		yield* verifyVersion(
-			manager,
+		yield* verifyVersion(`${installed.binDir}/${manager.name}`, {
 			host,
-			`${installed.binDir}/${manager.name}`,
 			environment,
 			cwd,
-			runtimes.map(({ binDir }) => binDir),
+			pathPrepends: runtimes.map(({ binDir }) => binDir),
 			limits,
-		);
+			subject: `The installed ${named(manager)}`,
+			parse: reportedVersion,
+			expected: manager.version,
+		}).pipe(Effect.mapError(failed));
 		return {
 			name: manager.name,
 			version: manager.version,

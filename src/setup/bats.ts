@@ -40,15 +40,17 @@
  */
 
 import { ToolInstaller } from "@effected/github-actions";
-import { Effect, FileSystem, Option, Path } from "effect";
+import type { Option } from "effect";
+import { Effect, FileSystem, Path } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 import type { BatsLibraryName, SetupBats } from "../contract/setup.js";
-import { BATS_LIBRARIES, EXACT_VERSION } from "../contract/setup.js";
-import { SetupError } from "./error.js";
+import { BATS_LIBRARIES } from "../contract/setup.js";
+import type { SetupError } from "./error.js";
+import { toolsFailed as failed } from "./error.js";
 import type { Host } from "./host.js";
 import type { ProbeLimits } from "./probe.js";
-import { DEFAULT_PROBE_LIMITS, checkVersion, linesOf, probeVersion } from "./probe.js";
-import { onHost, reasonOf } from "./reason.js";
+import { DEFAULT_PROBE_LIMITS, exactVersion, linesOf, verifyVersion } from "./probe.js";
+import { installerFailed, onHost } from "./reason.js";
 
 /** The name bats-core is cached under and its executable is run as. */
 const BINARY = "bats";
@@ -89,9 +91,6 @@ export interface InstalledBats {
 	readonly environment: Readonly<Record<string, string>>;
 }
 
-/** A failed install, as the setup phase reports it. */
-const failed = (message: string): SetupError => new SetupError({ component: "tools", message });
-
 /**
  * The version `bats --version` states, when it has the shape bats prints and the version is an exact one: one line,
  * `Bats <version>`, with at most a trailing newline.
@@ -99,7 +98,7 @@ const failed = (message: string): SetupError => new SetupError({ component: "too
 const reportedVersion = (text: string): Option.Option<string> => {
 	const lines = linesOf(text);
 	const candidate = lines.length === 1 ? /^Bats (\S+)$/u.exec(lines[0] ?? "")?.[1] : undefined;
-	return candidate !== undefined && EXACT_VERSION.test(candidate) ? Option.some(candidate) : Option.none();
+	return exactVersion(candidate);
 };
 
 /** Where bats-core's source release is, for an exact version. The version has no character that needs encoding. */
@@ -126,7 +125,7 @@ const libraryArchive = (name: BatsLibraryName, version: string) =>
 	}) as const;
 
 /** The libraries the plan names, with their versions, in the contract's order. */
-const namedLibraries = (tool: SetupBats): ReadonlyArray<readonly [BatsLibraryName, string]> =>
+export const namedLibraries = (tool: SetupBats): ReadonlyArray<readonly [BatsLibraryName, string]> =>
 	BATS_LIBRARIES.flatMap((name) => {
 		const version = tool.libraries?.[name];
 		return version === undefined ? [] : [[name, version] as const];
@@ -166,11 +165,7 @@ const installLibrary = (
 		const path = yield* Path.Path;
 		const { directory } = yield* installer
 			.provisionArchive({ tool: name, version, ...libraryArchive(name, version) })
-			.pipe(
-				Effect.mapError((error) =>
-					failed(`Cannot install ${name} ${version} on ${onHost(host)}: the installer failed (${reasonOf(error)}).`),
-				),
-			);
+			.pipe(Effect.mapError((error) => failed(installerFailed(name, version, host, error))));
 		const target = path.join(root, name);
 		yield* Effect.gen(function* () {
 			yield* fs.makeDirectory(root, { recursive: true });
@@ -226,17 +221,16 @@ export const installBats = (
 		const installer = yield* ToolInstaller;
 		const { binDir } = yield* installer
 			.provisionArchive({ tool: BINARY, version, ...batsCoreArchive(version) })
-			.pipe(
-				Effect.mapError((error) =>
-					failed(`Cannot install bats ${version} on ${onHost(host)}: the installer failed (${reasonOf(error)}).`),
-				),
-			);
-		yield* probeVersion(`${binDir}/${BINARY}`, { host, environment, cwd: tempDirectory, limits }).pipe(
-			Effect.flatMap((outcome) =>
-				checkVersion(`The installed bats ${version} for ${onHost(host)}`, limits, reportedVersion, version, outcome),
-			),
-			Effect.mapError(failed),
-		);
+			.pipe(Effect.mapError((error) => failed(installerFailed(BINARY, version, host, error))));
+		yield* verifyVersion(`${binDir}/${BINARY}`, {
+			host,
+			environment,
+			cwd: tempDirectory,
+			limits,
+			subject: `The installed bats ${version} for ${onHost(host)}`,
+			parse: reportedVersion,
+			expected: version,
+		}).pipe(Effect.mapError(failed));
 		if (root !== undefined) {
 			for (const [name, libraryVersion] of libraries) {
 				yield* installLibrary(name, libraryVersion, root, host);

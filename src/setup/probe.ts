@@ -35,6 +35,7 @@ import type { WithheldEnv } from "@effected/github-actions";
 import { ChildEnv } from "@effected/github-actions";
 import { Duration, Effect, Option, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { EXACT_VERSION } from "../contract/setup.js";
 import type { Host } from "./host.js";
 
 /** The most a version probe's stdout may hold, in bytes. The longest real report (Deno's) is about 120. */
@@ -124,6 +125,16 @@ const spawnProbe = (file: string, env: WithheldEnv, cwd: string, killGrace: Dura
 		}),
 	);
 
+/** What a probe runs with. */
+export interface ProbeOptions {
+	readonly host: Host;
+	readonly environment: Readonly<Record<string, string>>;
+	/** The directory the binary runs in. */
+	readonly cwd: string;
+	readonly pathPrepends?: ReadonlyArray<string>;
+	readonly limits: ProbeLimits;
+}
+
 /**
  * Asks `file` its version and answers how that ended.
  *
@@ -134,14 +145,7 @@ const spawnProbe = (file: string, env: WithheldEnv, cwd: string, killGrace: Dura
  */
 export const probeVersion = (
 	file: string,
-	options: {
-		readonly host: Host;
-		readonly environment: Readonly<Record<string, string>>;
-		/** The directory the binary runs in. */
-		readonly cwd: string;
-		readonly pathPrepends?: ReadonlyArray<string>;
-		readonly limits: ProbeLimits;
-	},
+	options: ProbeOptions,
 ): Effect.Effect<Probe, never, ChildProcessSpawner.ChildProcessSpawner> =>
 	Effect.gen(function* () {
 		const { host, limits } = options;
@@ -201,6 +205,32 @@ export const checkVersion = (
 			return outcome satisfies never;
 	}
 };
+
+/**
+ * Asks `file` its version and fails, with fixed text, unless it reports `expected`: the probe and the ruling on it,
+ * which every component runs one after the other.
+ *
+ * @remarks
+ * `subject` and `parse` are {@link checkVersion}'s; the rest are {@link probeVersion}'s. The failure is the message,
+ * and each component makes its own error from it.
+ */
+export const verifyVersion = (
+	file: string,
+	options: ProbeOptions & {
+		readonly subject: string;
+		readonly parse: (text: string) => Option.Option<string>;
+		readonly expected: string;
+	},
+): Effect.Effect<void, string, ChildProcessSpawner.ChildProcessSpawner> => {
+	const { subject, parse, expected, ...probe } = options;
+	return probeVersion(file, probe).pipe(
+		Effect.flatMap((outcome) => checkVersion(subject, probe.limits, parse, expected, outcome)),
+	);
+};
+
+/** `Some` of `candidate` when it has the shape of an exact version, `None` for anything else, including no candidate. */
+export const exactVersion = (candidate: string | undefined): Option.Option<string> =>
+	candidate !== undefined && EXACT_VERSION.test(candidate) ? Option.some(candidate) : Option.none();
 
 /** The lines of a report, allowing one trailing newline. */
 export const linesOf = (text: string): ReadonlyArray<string> =>
