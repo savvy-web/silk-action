@@ -2,7 +2,7 @@ import { tmpdir } from "node:os";
 import { inspect } from "node:util";
 import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
-import { Run } from "@effected/commands";
+import { CommandFailedError, OutputVeil, Run } from "@effected/commands";
 import {
 	Cause,
 	Context,
@@ -20,7 +20,7 @@ import {
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import type { Host } from "../../../src/setup/host.js";
 import type { Probe, ProbeLimits, ProbeOptions } from "../../../src/setup/probe.js";
-import { checkVersion, linesOf, probeVersion } from "../../../src/setup/probe.js";
+import { checkVersion, linesOf, probeVersion, withoutCommandOutput } from "../../../src/setup/probe.js";
 import { stageRuntime } from "../../utils/runtimes.js";
 
 const LIMITS: ProbeLimits = { timeout: Duration.seconds(30), killGrace: Duration.seconds(2) };
@@ -371,6 +371,15 @@ describe("probeVersion", () => {
 		]),
 	];
 
+	/** Every rendering of what left the call that an exporter, a logger or a `catchCause` could read. */
+	const leaving = (exit: Exit.Exit<unknown, unknown>): Record<string, string> => ({
+		inspect: inspect(exit, { depth: null }),
+		"inspect-hidden": inspect(exit, { depth: null, showHidden: true }),
+		json: tryRender(() => JSON.stringify(exit)),
+		walk: holdings(exit),
+		pretty: Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "",
+	});
+
 	// What the kit's span ends with. The probe leaves tracing on: `Run.collect` opens a span, and the kit ends it with
 	// a stand-in, an empty token for a result and an error without the child's streams for a failure, while the real
 	// ones wait in a `WeakMap` nothing reachable from the exit points to. Every ending a child can have, the success
@@ -498,15 +507,6 @@ describe("probeVersion", () => {
 
 		const signalled = `printf '${MARKER}'; kill -KILL $$`;
 
-		/** Every rendering of what left the call that an exporter, a logger or a `catchCause` could read. */
-		const leaving = (exit: Exit.Exit<unknown, unknown>): Record<string, string> => ({
-			inspect: inspect(exit, { depth: null }),
-			"inspect-hidden": inspect(exit, { depth: null, showHidden: true }),
-			json: tryRender(() => JSON.stringify(exit)),
-			walk: holdings(exit),
-			pretty: Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "",
-		});
-
 		it.live("the kit's span is recorded and holds nothing the child printed", () =>
 			Effect.gen(function* () {
 				const { records, logs } = yield* observedRun(signalled, LIMITS, rigged(probeVersion));
@@ -576,58 +576,208 @@ describe("probeVersion", () => {
 		);
 
 		/**
-		 * A known residual, pinned as it is today. When a finalizer in the spawn's scope dies after a child ended by a
-		 * signal the run did not send AND an outside interruption of the probe is already pending, core runs no recovery
-		 * handler for the interrupted fiber, so neither the kit's own mapping nor the probe's runs: the child's stdout is in
-		 * the kit's span and in what leaves the probe. The order is certain, not raced: the dying finalizer waits on a latch,
-		 * the interruption is requested while it waits, and only then is it released.
+		 * `run` over a spawner whose scope gains a finalizer that dies, held on a latch: the interruption is requested while
+		 * it waits and only then is it released, so the order is certain, with no sleep racing a child. The rig runs `run`
+		 * in a fiber of its own, waits for the child to have ended and the scope to be closing, interrupts the fiber, lets the
+		 * finalizer die and answers that fiber's exit. Both waits are bounded and name what did not happen.
 		 */
-		it.live(
-			"KNOWN RESIDUAL: a dying finalizer with an outside interruption pending leaves the child's output in the span and in the defect; when this goes red the kit closed it, so delete the residual sentence from probe.ts, src/CLAUDE.md and CLAUDE.md and turn this into a pin that nothing leaks",
-			() =>
+		const interruptedWhileClosing =
+			<A, E>(
+				run: (file: string, options: ProbeOptions) => Effect.Effect<A, E, ChildProcessSpawner.ChildProcessSpawner>,
+			) =>
+			(file: string, options: ProbeOptions) =>
 				Effect.gen(function* () {
-					const { outcome, records, logs } = yield* observedRun(signalled, LIMITS, (file, options) =>
-						Effect.gen(function* () {
-							const real = yield* ChildProcessSpawner.ChildProcessSpawner;
-							const inFinalizer = yield* Deferred.make<void>();
-							const release = yield* Deferred.make<void>();
-							const spawner = ChildProcessSpawner.make((command) =>
-								real
-									.spawn(command)
-									.pipe(
-										Effect.tap(() =>
-											Effect.addFinalizer(() =>
-												Deferred.succeed(inFinalizer, undefined).pipe(
-													Effect.andThen(Deferred.await(release)),
-													Effect.andThen(Effect.die(FINALIZER_DEFECT)),
-												),
-											),
+					const real = yield* ChildProcessSpawner.ChildProcessSpawner;
+					const inFinalizer = yield* Deferred.make<void>();
+					const release = yield* Deferred.make<void>();
+					const spawner = ChildProcessSpawner.make((command) =>
+						real
+							.spawn(command)
+							.pipe(
+								Effect.tap(() =>
+									Effect.addFinalizer(() =>
+										Deferred.succeed(inFinalizer, undefined).pipe(
+											Effect.andThen(Deferred.await(release)),
+											Effect.andThen(Effect.die(FINALIZER_DEFECT)),
 										),
 									),
-							);
-							const fiber = yield* Effect.forkChild(
-								probeVersion(file, options).pipe(
-									Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
 								),
-							);
-							// The child has ended and the scope is closing: the finalizer is running, held on the latch.
-							yield* Deferred.await(inFinalizer);
-							fiber.interruptUnsafe();
-							yield* Deferred.succeed(release, undefined);
-							return yield* Fiber.await(fiber);
-						}),
+							),
 					);
-					assert.isTrue(Exit.isFailure(outcome), "the probe was interrupted");
-					if (!Exit.isFailure(outcome)) return;
-					assert.isTrue(Cause.hasInterrupts(outcome.cause));
-					assert.isTrue(Cause.hasDies(outcome.cause));
-					// Today the marker is in what leaves the probe and in the kit's span.
-					assert.include(Object.values(leaving(outcome)).join("\n"), MARKER, "it leaves the probe");
-					assert.isTrue(
-						holding(records, logs).some((entry) => entry.endsWith(` ${KIT_SPAN}`)),
-						"it is in the kit's span",
+					const bounded = <X, EX, RX>(what: string, effect: Effect.Effect<X, EX, RX>) =>
+						effect.pipe(
+							Effect.timeoutOrElse({
+								duration: Duration.seconds(10),
+								orElse: () => Effect.die(`the rig hung: ${what} did not happen within 10 seconds`),
+							}),
+						);
+					const fiber = yield* Effect.forkChild(
+						run(file, options).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)),
 					);
-				}),
+					return yield* Effect.gen(function* () {
+						yield* bounded("the finalizer running (the child ended, the scope closing)", Deferred.await(inFinalizer));
+						fiber.interruptUnsafe();
+						yield* Deferred.succeed(release, undefined);
+						return yield* bounded("the fiber ending after the finalizer was released", Fiber.await(fiber));
+					}).pipe(Effect.ensuring(Deferred.succeed(release, undefined)));
+				});
+
+		/**
+		 * The path round 11 could not close: a finalizer dies after a child ended by a signal the run did not send, with an
+		 * outside interruption of the probe already requested. The kit's classification and veil run where an interruption
+		 * cannot skip them, so the span and what leaves the probe both end with the command error's stand-in beside the
+		 * finalizer's defect and the interruption. The probe's own mapping is not what holds this half: it is the kit's.
+		 */
+		describe("with an outside interruption pending as the finalizer dies", () => {
+			it.live(
+				"the kit's span is recorded, and neither the span nor what leaves the probe holds anything the child printed",
+				() =>
+					Effect.gen(function* () {
+						const { outcome, records, logs } = yield* observedRun(
+							signalled,
+							LIMITS,
+							interruptedWhileClosing(probeVersion),
+						);
+						// The rig drives the path: both the finalizer's defect and the interruption are in what leaves, and in the
+						// kit's span, so this cannot pass on a build where the path is no longer reached.
+						assert.isTrue(
+							Exit.isFailure(outcome),
+							"the probe does not answer: it ends as a defect with the interruption",
+						);
+						if (!Exit.isFailure(outcome)) return;
+						assert.isTrue(Cause.hasInterrupts(outcome.cause), "the interruption is in what leaves");
+						assert.isFalse(Cause.hasFails(outcome.cause));
+						const defects = outcome.cause.reasons.filter(Cause.isDieReason).map((reason) => reason.defect);
+						assert.include(defects, FINALIZER_DEFECT, "the finalizer's defect is in what leaves");
+						assert.isTrue(
+							defects.some((defect) => defect instanceof Error && "kind" in defect && defect.kind === "signaled"),
+							"the command's error is in what leaves, as its stand-in, with its kind",
+						);
+						assert.isTrue(
+							records.some((record) => record.kind === "span" && record.span === KIT_SPAN),
+							"the kit's span is recorded",
+						);
+						assert.isTrue(
+							records.some((record) => record.kind === "exit-inspect-hidden" && record.span === KIT_SPAN),
+							"the span's exit was rendered",
+						);
+						const reasons = records
+							.filter((record) => record.kind === "exit-reasons" && record.span === KIT_SPAN)
+							.flatMap((record) => record.text.split(","));
+						assert.includeMembers(
+							reasons,
+							["Die", "Interrupt"],
+							"the span ended with the defects and the interruption",
+						);
+						const spanText = records
+							.filter((record) => record.kind === "exit-inspect" && record.span === KIT_SPAN)
+							.map((record) => record.text)
+							.join("\n");
+						assert.include(spanText, FINALIZER_DEFECT, "the finalizer's defect is in the span's exit");
+						// Nothing the child printed, in any rendering of the span or of what leaves, or in a log line.
+						assert.deepStrictEqual(holding(records, logs), []);
+						assert.deepStrictEqual(
+							Object.entries(leaving(outcome))
+								.filter(([, text]) => text.includes(MARKER))
+								.map(([name]) => name),
+							[],
+						);
+					}),
+			);
+		});
+	});
+
+	/**
+	 * The probe's own mapping must run when an interruption of its fiber is pending, which core does not do for an
+	 * interruptible handler: it pops every failure continuation up to the edge of an uninterruptible region, so a plain
+	 * `catchCause` is skipped and the real error would leave. The error here is constructed, carrying the marker in its
+	 * `stdout`, and dies inside the call after the fiber was asked to stop.
+	 */
+	describe("the probe's own mapping under a pending interruption", () => {
+		const real = CommandFailedError.signaled(ChildProcess.make("tool", ["--version"]), {
+			signal: "SIGKILL",
+			stdout: MARKER,
+			stderr: "",
+		});
+
+		/**
+		 * Dies with `real` in an uninterruptible region, after requesting the interruption of the fiber it runs in. Core
+		 * replaces a failure of an interruptible region with the interruption alone, so the defect survives only when it
+		 * is raised where the interruption cannot reach, as a finalizer's is while a scope closes.
+		 */
+		const dyingWhileInterrupted = Effect.uninterruptible(
+			Effect.withFiber<never>((fiber) => {
+				fiber.interruptUnsafe();
+				return Effect.die(real);
+			}),
+		);
+
+		/** The exit of `effect` run in a fiber of its own, so that interrupting it does not end the test. */
+		const exitOf = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+			Effect.forkChild(effect).pipe(Effect.flatMap(Fiber.await));
+
+		const reasonsOf = (exit: Exit.Exit<unknown, unknown>) => {
+			assert.isTrue(Exit.isFailure(exit));
+			return Exit.isFailure(exit) ? exit.cause.reasons : [];
+		};
+
+		it.live("control: with nothing around it the real error leaves, with an interruption beside it", () =>
+			Effect.gen(function* () {
+				const reasons = reasonsOf(yield* exitOf(dyingWhileInterrupted));
+				assert.isTrue(reasons.some(Cause.isInterruptReason));
+				assert.isTrue(reasons.some((reason) => Cause.isDieReason(reason) && reason.defect === real));
+			}),
+		);
+
+		it.live("control: a plain catchCause around it is skipped, and the real error still leaves", () =>
+			Effect.gen(function* () {
+				const skippable = dyingWhileInterrupted.pipe(
+					Effect.catchCause((cause) => Effect.failCause(OutputVeil.commandStandInCause(cause))),
+				);
+				const reasons = reasonsOf(yield* exitOf(skippable));
+				assert.isTrue(reasons.some((reason) => Cause.isDieReason(reason) && reason.defect === real));
+			}),
+		);
+
+		it.live("withoutCommandOutput replaces the command error by its stand-in, with the interruption still there", () =>
+			Effect.gen(function* () {
+				const reasons = reasonsOf(yield* exitOf(withoutCommandOutput(dyingWhileInterrupted)));
+				assert.isTrue(reasons.some(Cause.isInterruptReason), "the interruption is kept");
+				const defects = reasons.filter(Cause.isDieReason).map((reason) => reason.defect);
+				assert.strictEqual(defects.length, 1);
+				assert.notStrictEqual(defects[0], real);
+				assert.isTrue(defects[0] instanceof CommandFailedError && defects[0].kind === "signaled");
+				assert.deepStrictEqual(
+					[inspect(reasons, { depth: null, showHidden: true }), holdings(reasons)].filter((text) =>
+						text.includes(MARKER),
+					),
+					[],
+				);
+			}),
+		);
+
+		// This case does not separate the two forms of the mapping: the kit's own un-veiling is a plain `catchCause` and is
+		// skipped under the same interruption, so the caller already holds the stand-in when the probe's mapping is reached
+		// (the skippable form passes it too, which is shown by the mutation in the report). It pins the whole call over a
+		// constructed error; the case above is the one that fails without the unskippable form.
+		it.live("through probeVersion over a spawner that dies with the error, nothing the error holds leaves", () =>
+			Effect.gen(function* () {
+				const spawner = ChildProcessSpawner.make(() => dyingWhileInterrupted);
+				const exit = yield* exitOf(
+					probeVersion("tool", { host: HOST, environment: {}, cwd: tmpdir(), limits: LIMITS }).pipe(
+						Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+					),
+				);
+				const reasons = reasonsOf(exit);
+				assert.isTrue(reasons.some(Cause.isInterruptReason));
+				assert.isTrue(reasons.some(Cause.isDieReason));
+				assert.deepStrictEqual(
+					Object.entries(leaving(exit))
+						.filter(([, text]) => text.includes(MARKER))
+						.map(([name]) => name),
+					[],
+				);
+			}),
 		);
 	});
 
