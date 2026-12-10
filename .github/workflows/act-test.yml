@@ -65,6 +65,13 @@ jobs:
       # succeed. `github.sha` and `github.ref` are substituted by the runner
       # before the action reads the input: on a pull request they are the merge
       # commit and its merge ref, which resolve to each other.
+      #
+      # The credentials command is only half live on this job: the workflow has
+      # no `id-token` permission, so `ACTIONS_ID_TOKEN_REQUEST_*` is never set
+      # and only the `INPUT_`, `STATE_` and `ACTIONS_RUNTIME_TOKEN` checks can
+      # fail. The OIDC variables are covered, with a control, by the bundle
+      # test (`bundle.int.test.ts`). Granting `id-token: write` only for this
+      # is not worth it.
       - name: Run a plan that checks out this commit
         id: pass
         uses: ./.github/actions/local
@@ -162,12 +169,7 @@ jobs:
           FAIL: ${{ steps.fail.outputs.result }}
         run: |
           for payload in "$PASS" "$FAIL"; do
-            url="$(echo "$payload" | jq -r '.["$schema"]')"
-            # https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path> -> <path>
-            document="$(echo "$url" | sed -E 's#^https://raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+/##')"
-            test -f "$document" || { echo "::error::\$schema names $url, but $document is not committed"; exit 1; }
-            echo "$payload" > "$RUNNER_TEMP/result.json"
-            pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
+            bash lib/scripts/validate-result.sh <<<"$payload"
           done
 
       # The first run of the kit's archive path on a Linux runner: the tool cache
@@ -231,12 +233,7 @@ jobs:
         env:
           RUNTIMES: ${{ steps.runtimes.outputs.result }}
         run: |
-          url="$(echo "$RUNTIMES" | jq -r '.["$schema"]')"
-          # https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path> -> <path>
-          document="$(echo "$url" | sed -E 's#^https://raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+/##')"
-          test -f "$document" || { echo "::error::\$schema names $url, but $document is not committed"; exit 1; }
-          echo "$RUNTIMES" > "$RUNNER_TEMP/result.json"
-          pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
+          bash lib/scripts/validate-result.sh <<<"$RUNTIMES"
 
       # A checkout and a runtime in one plan: the order the action owns (the checkout, then the setup,
       # then the operations) on a real runner. The first command proves the checkout repaired the
@@ -301,12 +298,7 @@ jobs:
         env:
           PINNED: ${{ steps.pinned.outputs.result }}
         run: |
-          url="$(echo "$PINNED" | jq -r '.["$schema"]')"
-          # https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path> -> <path>
-          document="$(echo "$url" | sed -E 's#^https://raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+/##')"
-          test -f "$document" || { echo "::error::\$schema names $url, but $document is not committed"; exit 1; }
-          echo "$PINNED" > "$RUNNER_TEMP/result.json"
-          pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
+          bash lib/scripts/validate-result.sh <<<"$PINNED"
 
       # The pinned plan is a second checkout with a token: the same check as above, again.
       - name: Check that no git credentials were left behind by the second checkout
@@ -626,12 +618,7 @@ jobs:
           RECORD: ${{ steps.npm-record.outputs.result }}
         run: |
           for payload in "$PNPM" "$BAD" "$BARE" "$HIT" "$RECORD"; do
-            url="$(echo "$payload" | jq -r '.["$schema"]')"
-            # https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path> -> <path>
-            document="$(echo "$url" | sed -E 's#^https://raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+/##')"
-            test -f "$document" || { echo "::error::\$schema names $url, but $document is not committed"; exit 1; }
-            echo "$payload" > "$RUNNER_TEMP/result.json"
-            pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
+            bash lib/scripts/validate-result.sh <<<"$payload"
           done
 
       # The dependency install, on a real runner with the real pnpm 12.10.1. The project is the small
@@ -814,12 +801,7 @@ jobs:
           PIN: ${{ steps.install-pin.outputs.result }}
         run: |
           for payload in "$INSTALL" "$STALE" "$PIN"; do
-            url="$(echo "$payload" | jq -r '.["$schema"]')"
-            # https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path> -> <path>
-            document="$(echo "$url" | sed -E 's#^https://raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+/##')"
-            test -f "$document" || { echo "::error::\$schema names $url, but $document is not committed"; exit 1; }
-            echo "$payload" > "$RUNNER_TEMP/result.json"
-            pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
+            bash lib/scripts/validate-result.sh <<<"$payload"
           done
 
   # The dependency cache, on a real runner against the real Actions cache service: the one place the
@@ -893,11 +875,7 @@ jobs:
         env:
           RESULT: ${{ steps.plan.outputs.result }}
         run: |
-          url="$(echo "$RESULT" | jq -r '.["$schema"]')"
-          document="action/$(echo "$url" | sed -E 's#^https://raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+/##')"
-          test -f "$document" || { echo "::error::\$schema names $url, but $document is not committed"; exit 1; }
-          echo "$RESULT" > "$RUNNER_TEMP/result.json"
-          pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
+          bash action/lib/scripts/validate-result.sh action/ <<<"$RESULT"
 
   # The same project: the store `cache-save` saved is found under the exact key (the same OS, architecture, pnpm version and lockfile).
   cache-restore:
@@ -960,11 +938,7 @@ jobs:
         env:
           RESULT: ${{ steps.plan.outputs.result }}
         run: |
-          url="$(echo "$RESULT" | jq -r '.["$schema"]')"
-          document="action/$(echo "$url" | sed -E 's#^https://raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+/##')"
-          test -f "$document" || { echo "::error::\$schema names $url, but $document is not committed"; exit 1; }
-          echo "$RESULT" > "$RUNNER_TEMP/result.json"
-          pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
+          bash action/lib/scripts/validate-result.sh action/ <<<"$RESULT"
 
   # A project with one more dependency, so another lockfile and another key: the older store is restored through the restore key (partial), the install grows it, and `post` saves it under the new key.
   cache-grow:
@@ -1027,11 +1001,7 @@ jobs:
         env:
           RESULT: ${{ steps.plan.outputs.result }}
         run: |
-          url="$(echo "$RESULT" | jq -r '.["$schema"]')"
-          document="action/$(echo "$url" | sed -E 's#^https://raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+/##')"
-          test -f "$document" || { echo "::error::\$schema names $url, but $document is not committed"; exit 1; }
-          echo "$RESULT" > "$RUNNER_TEMP/result.json"
-          pipx run check-jsonschema --schemafile "$document" "$RUNNER_TEMP/result.json"
+          bash action/lib/scripts/validate-result.sh action/ <<<"$RESULT"
 
   # `post` saves after a job's last step, so what it did can only be read from a later job, and two different
   # things prove two different facts:
