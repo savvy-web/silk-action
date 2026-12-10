@@ -4,9 +4,10 @@
  * namespaces the install reads and writes.
  *
  * @remarks
- * A field left out of `setup` means "do not set this up". There is no
- * detection and no `auto`: every version comes from the plan, exact. The
- * action owns the order (runtimes, then the package manager, then the
+ * A field left out of `setup` means "do not set this up". There is no `auto`:
+ * every version comes from the plan, exact, except that a Biome may say
+ * `{ source: "config" }` and have its version detected from the repository.
+ * The action owns the order (runtimes, then the package manager, then the
  * install, then the tools); the plan never states it.
  *
  * The patterns carry the `u` flag so the JSON Schema generator emits them. The
@@ -137,13 +138,13 @@ export class SetupInstall extends Schema.Class<SetupInstall>("SetupInstall")(
 /** The oldest major version of Biome the action sets up. */
 const BIOME_MAJOR_FLOOR = 2;
 
-/** The Biome to set up, at an exact version. */
-export class SetupBiome extends Schema.Class<SetupBiome>("SetupBiome")(
+/** Biome at an exact version the plan names. */
+export class SetupBiomeVersion extends Schema.Class<SetupBiomeVersion>("SetupBiomeVersion")(
 	Schema.Struct({
 		version: ExactVersion,
 	})
 		.annotate({
-			title: "Setup Biome",
+			title: "Setup Biome at a version",
 			description: `Biome, installed at an exact version. The major version is ${BIOME_MAJOR_FLOOR} or later, so a pre-release of that major is accepted here.`,
 		})
 		.check(
@@ -156,6 +157,29 @@ export class SetupBiome extends Schema.Class<SetupBiome>("SetupBiome")(
 			),
 		),
 ) {}
+
+/** Biome at the version the repository's own configuration declares. */
+export class SetupBiomeConfig extends Schema.Class<SetupBiomeConfig>("SetupBiomeConfig")(
+	Schema.Struct({
+		source: Schema.Literal("config").annotate({
+			description:
+				"config reads the version from the $schema of the biome.jsonc (or, when there is none, the biome.json) at the root of the workspace.",
+		}),
+	}).annotate({
+		title: "Setup Biome from the repository's configuration",
+		description:
+			"Biome, installed at the version the repository declares. The action reads biome.jsonc, or biome.json when there is no biome.jsonc, at the workspace root and takes the version from the schemas/<version>/schema.json in its top-level $schema. The version must be exact and its major version 2 or later. Setup fails when there is no such file, it cannot be read, or it names no usable version. This is the one version the action detects.",
+	}),
+) {}
+
+/** The Biome to set up: at an exact version the plan names, or at the version the repository's configuration declares. */
+export const SetupBiome = Schema.Union([SetupBiomeVersion, SetupBiomeConfig]).annotate({
+	description:
+		"Exactly one of a version (an exact version of major version 2 or later) and a source of config (the version the repository's Biome configuration declares).",
+});
+
+/** The Biome to set up: at an exact version the plan names, or at the version the repository's configuration declares. */
+export type SetupBiome = typeof SetupBiome.Type;
 
 /** The tools a plan may set up beside the runtimes, the package manager and the install. */
 export class SetupTools extends Schema.Class<SetupTools>("SetupTools")(

@@ -42,6 +42,7 @@
 		"@effect/platform-node": "catalog:effected",
 		"@effected/git": "catalog:effected",
 		"@effected/github-actions": "catalog:effected",
+		"@effected/jsonc": "catalog:effected",
 		"@effected/npm": "catalog:effected",
 		"@effected/runtimes": "catalog:effected",
 		"@effected/schemastore": "catalog:effected",
@@ -50,6 +51,7 @@
 	"devDependencies": {
 		"@effect/vitest": "catalog:effected",
 		"@effected/github": "catalog:effected",
+		"@effected/memfs": "catalog:effected",
 		"@effected/plugin": "catalog:effected:exact",
 		"@effected/yaml": "catalog:effected",
 		"@okfit/plugin": "catalog:okfit",

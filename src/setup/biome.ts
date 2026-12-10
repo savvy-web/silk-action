@@ -3,8 +3,15 @@
  * prove it answers with the version asked for.
  *
  * @remarks
- * Two steps, in order:
+ * Three steps, in order (the first only for a plan that asks for it):
  *
+ * 0. **Detect.** A plan that says `{ "source": "config" }` names no version:
+ *    {@link detectBiomeVersion} reads the workspace's own `biome.jsonc` (or,
+ *    when there is none, `biome.json`) and takes the version from the
+ *    top-level `$schema`. That file belongs to the repository under test, so
+ *    only a version of the exact shape ever leaves it: every failure is fixed
+ *    text naming one of the two constant file names, never a path, a value or
+ *    a parser message from the file.
  * 1. **Provision.** `ToolInstaller.provisionFile` finds the runner's tool cache
  *    entry first and downloads only on a miss. Biome ships as one bare
  *    executable per host, so there is no archive: the release asset is cached
@@ -19,7 +26,8 @@
  *    not put on `PATH`.
  *
  * **What a failure says.** Every message is fixed text plus the version the
- * plan named, the host, and the kit's reason literal. It never carries a URL,
+ * plan named (or the file declared, once it has the shape of an exact version), the host, and the kit's reason
+ * literal. It never carries a URL,
  * a download body, an installer's `subject`, `stderr` or `cause`, or a child's
  * output. The version a probe reported is named only when it has the shape of
  * an exact version (`EXACT_VERSION`); anything else is "could not be read".
@@ -30,7 +38,8 @@
  */
 
 import { ToolInstaller } from "@effected/github-actions";
-import { Effect, Option } from "effect";
+import { Jsonc } from "@effected/jsonc";
+import { Effect, FileSystem, Option, Path, Predicate, Stream } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 import type { SetupBiome } from "../contract/setup.js";
 import { EXACT_VERSION } from "../contract/setup.js";
@@ -87,12 +96,106 @@ const reportedVersion = (text: string): Option.Option<string> => {
 	return candidate !== undefined && EXACT_VERSION.test(candidate) ? Option.some(candidate) : Option.none();
 };
 
+/** The oldest major version of Biome the action sets up (the plan's own floor, in `contract/setup.ts`). */
+const MAJOR_FLOOR = 2;
+
+/** The files a repository's Biome configuration may be in, in the order they are looked for at the workspace root. */
+export const BIOME_CONFIG_FILES = ["biome.jsonc", "biome.json"] as const;
+
+/** The largest configuration file that is read: one MiB. A larger one is refused without being parsed. */
+export const BIOME_CONFIG_MAX_BYTES = 1_048_576;
+
+/** What the version in a `$schema` looks like: Biome publishes its schema at `schemas/<version>/schema.json`. */
+const SCHEMA_VERSION = /schemas\/([^/]+)\/schema\.json/u;
+
+/** The one failure message that names no file. */
+const NO_CONFIG = `Cannot detect the Biome version: the workspace has no ${BIOME_CONFIG_FILES.join(" or ")}. Name the version in the plan.`;
+
+/** What a failure to read, to size or to parse a file says. `file` is one of {@link BIOME_CONFIG_FILES}. */
+const unreadable = (file: string): SetupError =>
+	failed(`Cannot detect the Biome version: ${file} could not be read. Name the version in the plan.`);
+
+/** What a `$schema` that gives no exact version says. */
+const namesNoVersion = (file: string): SetupError =>
+	failed(
+		`Cannot detect the Biome version: ${file} names no exact version in its $schema. Name the version in the plan.`,
+	);
+
+/** What a `$schema` that names a Biome below the floor says. */
+const tooOld = (file: string): SetupError =>
+	failed(`Cannot detect the Biome version: ${file} names a Biome older than ${MAJOR_FLOOR}, which is not supported.`);
+
+/**
+ * At most {@link BIOME_CONFIG_MAX_BYTES} and one byte of a file, as text. `None` when there is no such file, so the
+ * caller can look for the next; any other failure, and a file over the bound, is `unreadable`.
+ *
+ * @remarks
+ * The read is capped, not the file measured first: a file that grows or is not a regular file cannot make the
+ * action read more than the bound and a byte.
+ */
+const readConfig = (
+	fs: FileSystem.FileSystem,
+	path: string,
+	file: string,
+): Effect.Effect<Option.Option<string>, SetupError> =>
+	fs.stream(path, { bytesToRead: BIOME_CONFIG_MAX_BYTES + 1 }).pipe(
+		Stream.runCollect,
+		Effect.map((chunks) => Buffer.concat(chunks)),
+		Effect.matchEffect({
+			onFailure: (error) =>
+				error.reason._tag === "NotFound" ? Effect.succeed(Option.none()) : Effect.fail(unreadable(file)),
+			onSuccess: (bytes) =>
+				bytes.length > BIOME_CONFIG_MAX_BYTES
+					? Effect.fail(unreadable(file))
+					: Effect.try({
+							try: () => Option.some(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
+							catch: () => unreadable(file),
+						}),
+		}),
+	);
+
+/**
+ * The version a repository's own Biome configuration declares, from the top-level `$schema` of its `biome.jsonc` or,
+ * when that does not exist, its `biome.json`, at the workspace root.
+ *
+ * @remarks
+ * The first file that exists is the one used, even when it then cannot be read: it never falls through to the second.
+ * The version is the capture of `schemas/<version>/schema.json` in the `$schema` string, accepted only when it is an
+ * exact version (`EXACT_VERSION`) of major version 2 or later. A `$schema` in a comment, in a nested object or that is
+ * not a string is not read. The file is the repository's, and on a fork pull request a stranger's, so a failure is
+ * one of four fixed messages (no file, could not be read, names no exact version, older than 2) that name a constant
+ * file name and nothing from the file, and the one value that leaves it is a version of the exact shape.
+ */
+export const detectBiomeVersion = (
+	workspace: string,
+): Effect.Effect<string, SetupError, FileSystem.FileSystem | Path.Path> =>
+	Effect.gen(function* () {
+		const fs = yield* FileSystem.FileSystem;
+		const path = yield* Path.Path;
+		for (const file of BIOME_CONFIG_FILES) {
+			const text = yield* readConfig(fs, path.join(workspace, file), file);
+			if (Option.isNone(text)) continue;
+			const parsed = yield* Jsonc.parse(text.value).pipe(Effect.mapError(() => unreadable(file)));
+			const schema = Predicate.isObject(parsed) ? parsed.$schema : undefined;
+			const candidate = typeof schema === "string" ? SCHEMA_VERSION.exec(schema)?.[1] : undefined;
+			if (candidate === undefined || !EXACT_VERSION.test(candidate)) return yield* namesNoVersion(file);
+			if (Number(candidate.split(".")[0]) < MAJOR_FLOOR) return yield* tooOld(file);
+			return candidate;
+		}
+		return yield* failed(NO_CONFIG);
+	});
+
 /**
  * Installs Biome for this host: provisions the release binary in the tool
  * cache and checks it reports the version asked for.
  *
  * @remarks
- * `environment` is the action's whole environment (`ActionEnvironment`'s `all`), read once by the caller: the probe's
+ * A plan that names the version (`{ version }`) reads nothing from the workspace. One that says `{ source: "config" }`
+ * has it detected from the repository's own configuration ({@link detectBiomeVersion}) first, and what comes back
+ * says `source: "config"`.
+ *
+ * `workspace` is the repository's root. `environment` is the action's whole environment (`ActionEnvironment`'s `all`),
+ * read once by the caller: the probe's
  * own environment is that, with the action's inputs, state and credentials removed, and `tempDirectory` is the
  * directory it runs in (the runner's temp directory, never the plan's repository). Fails with a `SetupError` for the
  * `tools` component. See the module doc for what a message may carry.
@@ -102,13 +205,21 @@ export const installBiome = (
 	context: {
 		readonly host: Host;
 		readonly environment: Readonly<Record<string, string>>;
+		readonly workspace: string;
 		readonly tempDirectory: string;
 	},
 	limits: ProbeLimits = DEFAULT_PROBE_LIMITS,
-): Effect.Effect<InstalledBiome, SetupError, ToolInstaller | ChildProcessSpawner.ChildProcessSpawner> =>
+): Effect.Effect<
+	InstalledBiome,
+	SetupError,
+	ToolInstaller | ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
+> =>
 	Effect.gen(function* () {
-		const { host, environment, tempDirectory } = context;
-		const { version } = tool;
+		const { host, environment, workspace, tempDirectory } = context;
+		const [version, source] =
+			"version" in tool
+				? ([tool.version, "plan"] as const)
+				: ([yield* detectBiomeVersion(workspace), "config"] as const);
 		const installer = yield* ToolInstaller;
 		const { binDir } = yield* installer
 			.provisionFile({ tool: BINARY, version, ...biomeDownload(version, host) })
@@ -123,5 +234,5 @@ export const installBiome = (
 			),
 			Effect.mapError(failed),
 		);
-		return { version, source: "plan", binDir };
+		return { version, source, binDir };
 	});

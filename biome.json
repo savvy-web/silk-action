@@ -1,6 +1,7 @@
 {
 	"$schema": "https://biomejs.dev/schemas/2.6.9/schema.json",
 	"extends": ["@savvy-web/silk/biome"],
+	"files": { "includes": ["!!**/.github/fixtures/tools-biome"] },
 	"overrides": [
 		{
 			"includes": ["schemas/**/*.json"],

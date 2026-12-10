@@ -804,6 +804,181 @@ jobs:
             bash lib/scripts/validate-result.sh <<<"$payload"
           done
 
+  # Biome, on a real runner of each OS: the one place the release binary for the host (`biome-linux-x64`,
+  # `biome-darwin-arm64`) is downloaded and `biome --version` is shown to print `Version: <version>`, which
+  # the unit suites can only stage. The project is the fixture in .github/fixtures/tools-biome, copied under
+  # RUNNER_TEMP, and the bundle runs directly with `GITHUB_WORKSPACE` set on the command line (a step-level
+  # `env:` cannot override it), as the install steps above do. The fixture's biome.jsonc holds a comment
+  # with ANOTHER schemas/<version>/schema.json before the real `$schema`: detection must read the real one.
+  # The expected version is read from the fixture once, so no second literal can drift from it. Every
+  # assert prints what it expected and what it got. The committed schema is checked on Linux only, where
+  # `pipx` is certain.
+  tools-biome:
+    name: tools-biome (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Read the version the fixture declares
+        id: fixture
+        run: |
+          file=.github/fixtures/tools-biome/biome.jsonc
+          key="\"\$schema\""
+          line="$(grep -F "$key" "$file")"
+          version="$(sed -E 's#.*/schemas/([^/]+)/schema\.json.*#\1#' <<<"$line")"
+          echo "the fixture's schema line: $line"
+          echo "the version read from it: $version"
+          echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::expected an exact version, got '$version'"; exit 1; }
+          # The cases below need a version the plan can name that is not the fixture's, and the trap comment.
+          test "$version" != "2.0.0" || { echo "::error::the fixture must not declare 2.0.0"; exit 1; }
+          count="$(grep -c 'schemas/.*/schema\.json' "$file")"
+          test "$count" = "2" || { echo "::error::expected the comment and the \$schema to hold a schema address each, found $count"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # `{ "source": "config" }`: the version is the fixture's. The second operation runs the fixture's own
+      # config over its source, so it proves the binary is a working Biome of that version, not only one that
+      # prints it.
+      - name: Run a plan that sets up the Biome the repository declares
+        id: config
+        env:
+          FIXTURE_VERSION: ${{ steps.fixture.outputs.version }}
+        run: |
+          fixture="$RUNNER_TEMP/tools-biome-config"
+          rm -rf "$fixture"
+          cp -R .github/fixtures/tools-biome "$fixture"
+          INPUT_PLAN="$(jq -n --arg version "$FIXTURE_VERSION" '{
+            "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+            "id": "local-test-tools-biome-config",
+            "setup": { "tools": { "biome": { "source": "config" } } },
+            "operations": [
+              {
+                "kind": "run",
+                "id": "version",
+                "name": "Biome prints the fixture version",
+                "command": ("actual=\"$(biome --version)\"; echo \"expected: Version: " + $version + "\"; echo \"actual:   $actual\"; test \"$actual\" = \"Version: " + $version + "\"")
+              },
+              {
+                "kind": "run",
+                "id": "ci",
+                "name": "Biome checks the fixture with its own config",
+                "command": "biome ci ."
+              }
+            ]
+          }')"
+          export INPUT_PLAN
+          GITHUB_WORKSPACE="$fixture" node .github/actions/local/dist/main.js
+
+      # A version the plan names, which differs from the fixture's: the plan's version wins and the result
+      # says it was the plan's.
+      - name: Run a plan that names the Biome version
+        id: named
+        env:
+          INPUT_PLAN: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-tools-biome-version",
+              "setup": { "tools": { "biome": { "version": "2.0.0" } } },
+              "operations": [
+                {
+                  "kind": "run",
+                  "id": "version",
+                  "name": "Biome prints the named version",
+                  "command": "actual=\"$(biome --version)\"; echo \"expected: Version: 2.0.0\"; echo \"actual:   $actual\"; test \"$actual\" = \"Version: 2.0.0\""
+                }
+              ]
+            }
+        run: |
+          fixture="$RUNNER_TEMP/tools-biome-version"
+          rm -rf "$fixture"
+          cp -R .github/fixtures/tools-biome "$fixture"
+          GITHUB_WORKSPACE="$fixture" node .github/actions/local/dist/main.js
+
+      # `{ "source": "config" }` over a workspace with no configuration: setup fails with the action's own
+      # message and every operation is skipped. The step passes only when the log holds that message, so
+      # setup failing for any other reason fails it.
+      - name: Run a plan that asks for the repository's Biome in a workspace with none
+        id: empty
+        env:
+          INPUT_PLAN: |
+            {
+              "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
+              "id": "local-test-tools-biome-empty",
+              "setup": { "tools": { "biome": { "source": "config" } } },
+              "operations": [
+                { "kind": "run", "id": "version", "name": "Biome prints its version", "command": "biome --version" }
+              ]
+            }
+        run: |
+          fixture="$RUNNER_TEMP/tools-biome-empty"
+          rm -rf "$fixture"
+          mkdir -p "$fixture"
+          set +e
+          GITHUB_WORKSPACE="$fixture" node .github/actions/local/dist/main.js > "$RUNNER_TEMP/tools-biome-empty.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/tools-biome-empty.log"
+          test "$status" -ne 0 || { echo "::error::the action succeeded; setup should have failed for want of a Biome configuration"; exit 1; }
+          grep -F "the workspace has no biome.jsonc or biome.json" "$RUNNER_TEMP/tools-biome-empty.log" || { echo "::error::the log does not hold the no-configuration message"; exit 1; }
+
+      - name: Assert the results
+        env:
+          FIXTURE_VERSION: ${{ steps.fixture.outputs.version }}
+          CONFIG_CONCLUSION: ${{ steps.config.outputs.conclusion }}
+          CONFIG: ${{ steps.config.outputs.result }}
+          NAMED_CONCLUSION: ${{ steps.named.outputs.conclusion }}
+          NAMED: ${{ steps.named.outputs.result }}
+          EMPTY_CONCLUSION: ${{ steps.empty.outputs.conclusion }}
+          EMPTY: ${{ steps.empty.outputs.result }}
+        run: |
+          failed=0
+          # assert <what> <expected> <actual>: prints both, and remembers a difference.
+          assert() {
+            if [ "$2" = "$3" ]; then
+              echo "ok   $1: $3"
+            else
+              echo "::error::$1: expected '$2', got '$3'"
+              failed=1
+            fi
+          }
+          phases() { jq -r '[.phases[] | .name + ":" + .conclusion] | join(",")' <<<"$1"; }
+          operations() { jq -r '[.operations[] | .id + ":" + .conclusion] | join(",")' <<<"$1"; }
+          tools() { jq -c '.setup.tools // "none"' <<<"$1"; }
+
+          assert "config: conclusion" "success" "$CONFIG_CONCLUSION"
+          assert "config: phases" "plan:success,setup:success,operations:success" "$(phases "$CONFIG")"
+          assert "config: operations" "version:success,ci:success" "$(operations "$CONFIG")"
+          assert "config: tools" "{\"biome\":{\"version\":\"$FIXTURE_VERSION\",\"source\":\"config\"}}" "$(tools "$CONFIG")"
+
+          assert "named: conclusion" "success" "$NAMED_CONCLUSION"
+          assert "named: phases" "plan:success,setup:success,operations:success" "$(phases "$NAMED")"
+          assert "named: operations" "version:success" "$(operations "$NAMED")"
+          assert "named: tools" '{"biome":{"version":"2.0.0","source":"plan"}}' "$(tools "$NAMED")"
+
+          assert "empty: conclusion" "failure" "$EMPTY_CONCLUSION"
+          assert "empty: phases" "plan:success,setup:failure" "$(phases "$EMPTY")"
+          assert "empty: operations" "version:skipped" "$(operations "$EMPTY")"
+          assert "empty: tools" '"none"' "$(tools "$EMPTY")"
+
+          exit "$failed"
+
+      - name: Validate the result payloads against the committed schema
+        if: runner.os == 'Linux'
+        env:
+          CONFIG: ${{ steps.config.outputs.result }}
+          NAMED: ${{ steps.named.outputs.result }}
+          EMPTY: ${{ steps.empty.outputs.result }}
+        run: |
+          for payload in "$CONFIG" "$NAMED" "$EMPTY"; do
+            bash lib/scripts/validate-result.sh <<<"$payload"
+          done
+
   # The dependency cache, on a real runner against the real Actions cache service: the one place the
   # restore, the save in `post` and the service's own rules (entries are immutable, restore keys are
   # prefixes) meet. The unit and bundle suites run the same code against doubles. Each job runs the bundle

@@ -121,7 +121,7 @@
 			"title": "Setup install",
 			"description": "Install the project's dependencies with the package manager. Both fields are required."
 		},
-		"SetupBiomeEncoded": {
+		"SetupBiomeVersionEncoded": {
 			"type": "object",
 			"properties": {
 				"version": {
@@ -134,14 +134,45 @@
 				"version"
 			],
 			"additionalProperties": false,
-			"title": "Setup Biome",
+			"title": "Setup Biome at a version",
 			"description": "Biome, installed at an exact version. The major version is 2 or later, so a pre-release of that major is accepted here."
+		},
+		"SetupBiomeConfigEncoded": {
+			"type": "object",
+			"properties": {
+				"source": {
+					"type": "string",
+					"enum": [
+						"config"
+					],
+					"description": "config reads the version from the $schema of the biome.jsonc (or, when there is none, the biome.json) at the root of the workspace."
+				}
+			},
+			"required": [
+				"source"
+			],
+			"additionalProperties": false,
+			"title": "Setup Biome from the repository's configuration",
+			"description": "Biome, installed at the version the repository declares. The action reads biome.jsonc, or biome.json when there is no biome.jsonc, at the workspace root and takes the version from the schemas/<version>/schema.json in its top-level $schema. The version must be exact and its major version 2 or later. Setup fails when there is no such file, it cannot be read, or it names no usable version. This is the one version the action detects."
 		},
 		"SetupToolsEncoded": {
 			"type": "object",
 			"properties": {
 				"biome": {
-					"$ref": "#/$defs/SetupBiomeEncoded"
+					"anyOf": [
+						{
+							"$ref": "#/$defs/SetupBiomeVersionEncoded"
+						},
+						{
+							"$ref": "#/$defs/SetupBiomeConfigEncoded"
+						}
+					],
+					"description": "Exactly one of a version (an exact version of major version 2 or later) and a source of config (the version the repository's Biome configuration declares).",
+					"allOf": [
+						{
+							"description": "Biome to install. Left out means it is not set up."
+						}
+					]
 				}
 			},
 			"additionalProperties": false,

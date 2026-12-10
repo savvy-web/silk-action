@@ -859,6 +859,37 @@ describe("dist/ run as the runner runs it", () => {
 			assert.notInclude(run.main.stdout, "$ echo one");
 			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
 		}, 30_000);
+
+		// `{ source: "config" }` over the harness's empty workspace: the built bundle reads the real filesystem, finds no
+		// configuration, and fails setup with the fixed message before anything is requested. The unit suites hold the
+		// detection rules; this is the one place the bundle's own filesystem and path services are proven to be there.
+		it("a Biome from the repository's configuration, in a workspace with none, fails setup with the fixed message", async () => {
+			const run = await runBundleAsync({
+				distDir,
+				inputs: runnerInputs({
+					plan: JSON.stringify({
+						...planOf([{ id: "one", command: "echo one" }]),
+						setup: { tools: { biome: { source: "config" } } },
+					}),
+				}),
+			});
+			assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
+			const result = await resultOf(run, "biome from the configuration, with none");
+			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:failure"]);
+			assert.deepStrictEqual(
+				(result.operations as ReadonlyArray<{ conclusion: string }>).map((operation) => operation.conclusion),
+				["skipped"],
+			);
+			const errors = linesOf(run.main.stdout).filter((line) => line.startsWith("::error::"));
+			assert.strictEqual(errors.length, 1);
+			assert.include(
+				errors[0] ?? "",
+				"Cannot detect the Biome version: the workspace has no biome.jsonc or biome.json. Name the version in the plan.",
+			);
+			assert.notInclude(run.main.stdout, "github.com/biomejs");
+			assert.notInclude(run.main.stdout, "$ echo one");
+			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+		}, 30_000);
 	});
 
 	// `RUNNER_ARCH` is only the setup phase's business. The kit's tool installers read it too, optionally,

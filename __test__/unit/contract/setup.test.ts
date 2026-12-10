@@ -10,6 +10,8 @@ import {
 	PlanSetup,
 	RuntimeName,
 	SetupBiome,
+	SetupBiomeConfig,
+	SetupBiomeVersion,
 	SetupInstall,
 	SetupPackageManager,
 	SetupRuntime,
@@ -306,14 +308,24 @@ describe("PlanSetup", () => {
 });
 
 describe("SetupBiome", () => {
-	it.effect("decodes an exact version of major version 2 or later", () =>
+	it.effect("decodes an exact version of major version 2 or later, as the version form", () =>
 		Effect.gen(function* () {
 			for (const version of ["2.0.0", "2.3.14", "3.0.0", "2.0.0-beta.1", "10.1.0"]) {
 				const biome = (yield* decodeStrict(SetupBiome, { version })) as SetupBiome;
-				assert.strictEqual(biome.version, version);
+				assert.instanceOf(biome, SetupBiomeVersion);
+				assert.strictEqual((biome as SetupBiomeVersion).version, version);
 			}
 		}),
 	);
+
+	it.effect("decodes the source config, as the config form", () =>
+		Effect.gen(function* () {
+			const biome = (yield* decodeStrict(SetupBiome, { source: "config" })) as SetupBiome;
+			assert.instanceOf(biome, SetupBiomeConfig);
+			assert.strictEqual((biome as SetupBiomeConfig).source, "config");
+		}),
+	);
+
 	for (const [label, input] of [
 		["an empty object", {}],
 		["a bare version string", "2.3.14"],
@@ -323,8 +335,17 @@ describe("SetupBiome", () => {
 		["a tag", { version: "latest" }],
 		["a version below the floor", { version: "1.9.4" }],
 		["a pre-release of a version below the floor", { version: "1.9.4-beta.1" }],
-		["a missing version", { source: "plan" }],
+		["a missing version", { extra: 1 }],
 		["an unknown key", { version: "2.3.14", extra: 1 }],
+		["a version and the source config together", { version: "2.3.14", source: "config" }],
+		["a version and the source plan together", { version: "2.3.14", source: "plan" }],
+		["the source plan", { source: "plan" }],
+		["a source that is not offered", { source: "auto" }],
+		["a source in another case", { source: "Config" }],
+		["a source that is not a string", { source: 1 }],
+		["a source of null", { source: null }],
+		["the source config with an unknown key", { source: "config", extra: 1 }],
+		["the source config as a bare string", "config"],
 	] as const) {
 		it.effect(`refuses ${label}`, () => refuses(SetupBiome, input));
 	}
@@ -341,7 +362,14 @@ describe("SetupTools", () => {
 	it.effect("decodes a Biome", () =>
 		Effect.gen(function* () {
 			const tools = (yield* decodeStrict(SetupTools, { biome: { version: "2.3.14" } })) as SetupTools;
-			assert.strictEqual(tools.biome?.version, "2.3.14");
+			assert.strictEqual((tools.biome as SetupBiomeVersion | undefined)?.version, "2.3.14");
+		}),
+	);
+
+	it.effect("decodes a Biome that is detected from the repository", () =>
+		Effect.gen(function* () {
+			const tools = (yield* decodeStrict(SetupTools, { biome: { source: "config" } })) as SetupTools;
+			assert.instanceOf(tools.biome, SetupBiomeConfig);
 		}),
 	);
 	for (const [label, input] of [
@@ -366,7 +394,7 @@ describe("PlanSetup tools", () => {
 	it.effect("decodes a setup that holds only tools", () =>
 		Effect.gen(function* () {
 			const setup = (yield* decodeStrict(PlanSetup, { tools: { biome: { version: "2.3.14" } } })) as PlanSetup;
-			assert.strictEqual(setup.tools?.biome?.version, "2.3.14");
+			assert.strictEqual((setup.tools?.biome as SetupBiomeVersion | undefined)?.version, "2.3.14");
 			assert.isUndefined(setup.runtimes);
 		}),
 	);
@@ -387,6 +415,7 @@ describe("PlanSetup tools", () => {
 			yield* refuses(PlanSetup, { tools: {} });
 			yield* refuses(PlanSetup, { tools: { kcov: { version: "43.0.0" } } });
 			yield* refuses(PlanSetup, { tools: { biome: { version: "1.9.4" } } });
+			yield* refuses(PlanSetup, { tools: { biome: { version: "2.3.14", source: "config" } } });
 			yield* refuses(PlanSetup, { tools: [] });
 		}),
 	);

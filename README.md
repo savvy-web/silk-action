@@ -104,7 +104,7 @@ pnpm local --plan-file ./my-plan.json
 
 ## Setup
 
-A plan can ask the action to set up what its commands need, after the checkout and before the first command. Every part is optional and every version is exact. There is no detection and no `auto`: a plan that does not name a runtime does not get one.
+A plan can ask the action to set up what its commands need, after the checkout and before the first command. Every part is optional and every version is exact. There is no `auto`: a plan that does not name a runtime does not get one. The one detected value is the version of Biome, when a plan asks for `{ "source": "config" }`.
 
 ```json
 {
@@ -131,7 +131,7 @@ The action always works in the same order: the runtimes, then the package manage
 - **Runtimes.** `node`, `bun` and `deno`, each at an exact version, installed one at a time. The runner's tool cache is used first and a download is the fallback. After either, the action runs the binary with `--version` and fails unless it prints the version the plan asked for.
 - **Package manager.** `npm`, `pnpm` or `bun`. The major version of `pnpm` must be 12 or later and of `npm` 11 or later, so a pre-release of that major is accepted and left to the installer. `npm` and `pnpm` need the `node` runtime in the same plan. `bun` is a runtime too, so it needs the `bun` runtime at the same version, installs nothing of its own and takes no integrity (the plan is refused if it gives one). The runner's own copy of `npm` is never used.
 - **Install.** `mode` is `frozen` (the lockfile must agree, or the install fails) or `update`. `ignoreScripts` says whether the dependencies' lifecycle scripts run. The action picks the command from a fixed table and runs the package manager it installed, never one the repository or the runner has on `PATH`. A `pnpm` install also refuses to hand itself to another `pnpm` version named in the repository.
-- **Tools.** `tools.biome` installs Biome at an exact version, major version 2 or later, from Biome's GitHub releases. The runner's tool cache is used first and a download is the fallback. The action runs `biome --version` and fails unless it prints `Version: <version>` for the version the plan asked for. Tools are set up after the install, so the install never sees them.
+- **Tools.** `tools.biome` installs Biome at an exact version, major version 2 or later, from Biome's GitHub releases. The runner's tool cache is used first and a download is the fallback. The action runs `biome --version` and fails unless it prints `Version: <version>` for the version the plan asked for. `{ "source": "config" }` instead of a version reads the version from the `$schema` of the `biome.jsonc` (or `biome.json`) at the workspace root. Tools are set up after the install, so the install never sees them.
 - **Cache.** `cache` belongs to the install and needs one. It stores the package manager's own store directory, never `node_modules`. The store is restored before the install and saved after the job, only when `write` names a namespace, the install succeeded, the restore did not fail and was not an exact hit, and the store directory is not empty. `read` lists the namespaces to restore from when nothing is found under `write`. A cache problem is one warning and a miss, and never fails the run. The cache service is reachable only from a `uses:` step.
 
 The directories of the package manager, the runtimes and the tools go in front of `PATH` for the install and for every command. Setup does not write `GITHUB_PATH`, so a later step of the workflow does not see them.
@@ -142,7 +142,7 @@ Setup fails the job, skips every operation and still reports. Every way it can f
 
 What setup does not do:
 
-- It does not detect anything or read `devEngines` or `packageManager` from the repository. The versions come from the plan.
+- It does not read `devEngines` or `packageManager` from the repository. The versions come from the plan, except Biome's, which a plan may ask to be read from the repository's own Biome configuration.
 - It does not check the runtimes' or the tools' downloads against a checksum. The version a binary reports is the only check on a runtime or a tool, and it is not a defence against a hostile download.
 - It does not repair a tool-cache entry that reports another version. For a runtime or a tool, every later run that finds the entry fails until it is deleted. For a package manager, a plan that gives an integrity the entry has no record of downloads it again, and any other plan fails the same way. This concerns a runner whose tool cache persists, such as a self-hosted one: a hosted runner starts each job with a fresh cache apart from the entries its image carries.
 - It does not support Windows runners. The whole action refuses one. Setup supports Linux and macOS, on `X64` and `ARM64`.

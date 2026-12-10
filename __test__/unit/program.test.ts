@@ -25,7 +25,7 @@ import { RunResult, emptyResult } from "../../src/contract/result.js";
 import {
 	PlanCache,
 	PlanSetup,
-	SetupBiome,
+	SetupBiomeVersion,
 	SetupInstall,
 	SetupPackageManager,
 	SetupRuntime,
@@ -1096,7 +1096,7 @@ describe("program", () => {
 		});
 
 		describe("with tools", () => {
-			const TOOLS = new SetupTools({ biome: new SetupBiome({ version: "2.3.14" }) });
+			const TOOLS = new SetupTools({ biome: new SetupBiomeVersion({ version: "2.3.14" }) });
 			const SETUP_TOOLS = new PlanSetup({ tools: TOOLS });
 			const SETUP_ALL = new PlanSetup({
 				runtimes: [new SetupRuntime({ name: "node", version: "22.11.0" })],

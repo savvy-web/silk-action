@@ -1,0 +1,8 @@
+// This project's Biome. It used to follow https://biomejs.dev/schemas/1.9.4/schema.json,
+// and that text is here on purpose: only the $schema below names the version.
+{
+	"$schema": "https://biomejs.dev/schemas/2.6.9/schema.json",
+	"formatter": {
+		"indentStyle": "tab"
+	}
+}

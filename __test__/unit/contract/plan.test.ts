@@ -297,6 +297,25 @@ describe("setup and cache", () => {
 			withSetup({ tools: { biome: { version: "latest" } } }),
 			[[key("setup"), key("tools"), key("biome"), key("version")]],
 		],
+		// A union's members hold `version` and `source`; the contract's own names stay fields, never quoted plan text.
+		[
+			"a Biome that names a version and a source",
+			withSetup({ tools: { biome: { version: "2.3.14", source: "config" } } }),
+			[
+				[key("setup"), key("tools"), key("biome"), key("source")],
+				[key("setup"), key("tools"), key("biome"), key("version")],
+			],
+		],
+		[
+			"a Biome that names neither",
+			withSetup({ tools: { biome: {} } }),
+			[[key("setup"), key("tools"), key("biome"), key("version")]],
+		],
+		[
+			"a Biome with a source that is not offered",
+			withSetup({ tools: { biome: { source: "plan" } } }),
+			[[key("setup"), key("tools"), key("biome"), key("source")]],
+		],
 		["tools that name nothing", withSetup({ tools: {} }), [[key("setup"), key("tools")]]],
 		[
 			"a tool the plan does not offer",
@@ -647,7 +666,8 @@ describe("the keys the contract defines", () => {
 			"PlanCheckout",
 			"RunOperation",
 			"PlanSetup",
-			"SetupBiome",
+			"SetupBiomeVersion",
+			"SetupBiomeConfig",
 			"SetupTools",
 			"PlanCache",
 		]) {

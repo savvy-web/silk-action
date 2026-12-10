@@ -354,6 +354,7 @@ export const runSetup = (
 			tools.biome = yield* installBiome(setup.tools.biome, {
 				host: context.host,
 				environment: context.environment,
+				workspace: context.workspace,
 				tempDirectory: context.tempDirectory,
 			}).pipe(Effect.mapError((cause) => stopped(cause, manager, finishedInstall)));
 		}

@@ -2,9 +2,17 @@ import { tmpdir } from "node:os";
 import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
 import { ToolInstaller, ToolInstallerError } from "@effected/github-actions";
-import { Cause, Effect, Exit, FileSystem, Option } from "effect";
-import { SetupBiome } from "../../../src/contract/setup.js";
-import { biomeDownload, installBiome } from "../../../src/setup/biome.js";
+import type { MemoryFileSystemFaultsFactory, MemoryFileSystemOptions, MemoryFileSystemSeed } from "@effected/memfs";
+import { MemoryFileSystem } from "@effected/memfs";
+import { Cause, Effect, Exit, FileSystem, Option, PlatformError } from "effect";
+import { SetupBiomeConfig, SetupBiomeVersion } from "../../../src/contract/setup.js";
+import {
+	BIOME_CONFIG_FILES,
+	BIOME_CONFIG_MAX_BYTES,
+	biomeDownload,
+	detectBiomeVersion,
+	installBiome,
+} from "../../../src/setup/biome.js";
 import { SetupError } from "../../../src/setup/error.js";
 import type { Host } from "../../../src/setup/host.js";
 import type { ProvisionFileCall } from "../../utils/runtimes.js";
@@ -30,7 +38,10 @@ const HOSTS: ReadonlyArray<readonly [Host, string]> = [
 
 const LINUX = HOSTS[0]?.[0] as Host;
 
-const biomeOf = (version: string = VERSION) => new SetupBiome({ version });
+/** The workspace the version-named tests pass: it is never read for a plan that names the version. */
+const WORKSPACE = "/workspace";
+
+const biomeOf = (version: string = VERSION) => new SetupBiomeVersion({ version });
 
 /** The error an `installBiome` run failed with; fails the test when it did not fail with a `SetupError`. */
 const setupErrorOf = (exit: Exit.Exit<unknown, unknown>): SetupError => {
@@ -54,9 +65,12 @@ const install = (
 			const staged = yield* stageBinary("biome", options.script ?? biomeVersionScript(version));
 			const calls: Array<ProvisionFileCall> = [];
 			const exit = yield* Effect.exit(
-				installBiome(biomeOf(version), { host, environment: options.environment ?? {}, tempDirectory: CWD }).pipe(
-					Effect.provide(recordingFileInstaller(calls, () => staged)),
-				),
+				installBiome(biomeOf(version), {
+					host,
+					environment: options.environment ?? {},
+					workspace: WORKSPACE,
+					tempDirectory: CWD,
+				}).pipe(Effect.provide(recordingFileInstaller(calls, () => staged))),
 			);
 			return { exit, calls, staged };
 		}),
@@ -118,7 +132,7 @@ describe("installBiome: the installer fails", () => {
 					cause: new Error("SECRET-CAUSE"),
 				});
 				const exit = yield* Effect.exit(
-					installBiome(biomeOf(), { host: LINUX, environment: {}, tempDirectory: CWD }).pipe(
+					installBiome(biomeOf(), { host: LINUX, environment: {}, workspace: WORKSPACE, tempDirectory: CWD }).pipe(
 						Effect.provide(recordingFileInstaller([], () => failure)),
 					),
 				);
@@ -193,7 +207,7 @@ describe("installBiome: the version probe", () => {
 				const fs = yield* FileSystem.FileSystem;
 				const empty = yield* fs.makeTempDirectoryScoped({ prefix: "silk-biome-empty-" });
 				const exit = yield* Effect.exit(
-					installBiome(biomeOf(), { host: LINUX, environment: {}, tempDirectory: CWD }).pipe(
+					installBiome(biomeOf(), { host: LINUX, environment: {}, workspace: WORKSPACE, tempDirectory: CWD }).pipe(
 						Effect.provide(recordingFileInstaller([], () => ({ directory: empty, binDir: empty }))),
 					),
 				);
@@ -238,7 +252,7 @@ describe("installBiome: the version probe", () => {
 				);
 				const run = (cwd: string) =>
 					Effect.exit(
-						installBiome(biomeOf(), { host: LINUX, environment: {}, tempDirectory: cwd }).pipe(
+						installBiome(biomeOf(), { host: LINUX, environment: {}, workspace: WORKSPACE, tempDirectory: cwd }).pipe(
 							Effect.provide(recordingFileInstaller([], () => staged)),
 						),
 					);
@@ -269,7 +283,9 @@ describe("installBiome: the tool cache", () => {
 					{ cached: [{ tool: "biome", version: VERSION, files }] },
 				);
 				const exit = yield* Effect.exit(
-					installBiome(biomeOf(), { host: LINUX, environment: {}, tempDirectory: CWD }).pipe(Effect.provide(installer)),
+					installBiome(biomeOf(), { host: LINUX, environment: {}, workspace: WORKSPACE, tempDirectory: CWD }).pipe(
+						Effect.provide(installer),
+					),
 				);
 				return { exit, downloads, staged };
 			}),
@@ -294,6 +310,451 @@ describe("installBiome: the tool cache", () => {
 		Effect.gen(function* () {
 			const { exit } = yield* seeded(["biome"], biomeVersionScript("2.3.13"));
 			assert.include(setupErrorOf(exit).message, "reported version 2.3.13");
+		}),
+	);
+});
+
+/** What a message says when the workspace holds no Biome configuration. */
+const NO_FILE =
+	"Cannot detect the Biome version: the workspace has no biome.jsonc or biome.json. Name the version in the plan.";
+const unreadable = (file: string) =>
+	`Cannot detect the Biome version: ${file} could not be read. Name the version in the plan.`;
+const namesNoVersion = (file: string) =>
+	`Cannot detect the Biome version: ${file} names no exact version in its $schema. Name the version in the plan.`;
+const tooOld = (file: string) =>
+	`Cannot detect the Biome version: ${file} names a Biome older than 2, which is not supported.`;
+
+const schemaUrl = (version: string) => `https://biomejs.dev/schemas/${version}/schema.json`;
+
+/** A Biome configuration whose top-level `$schema` is `schema`. */
+const withSchema = (schema: unknown) => JSON.stringify({ $schema: schema, linter: { enabled: true } });
+
+const detectionExit = (seed: MemoryFileSystemSeed, options: MemoryFileSystemOptions = {}, workspace = "/ws") =>
+	Effect.exit(detectBiomeVersion(workspace).pipe(Effect.provide(MemoryFileSystem.layerWithPath(seed, options))));
+
+/** The version detection answers, failing the test with the cause when it did not answer one. */
+const detected = (seed: MemoryFileSystemSeed, options?: MemoryFileSystemOptions) =>
+	Effect.gen(function* () {
+		const exit = yield* detectionExit(seed, options);
+		if (!Exit.isSuccess(exit)) return yield* Effect.die(new Error(`expected a version: ${Cause.pretty(exit.cause)}`));
+		return exit.value;
+	});
+
+/** The message detection failed with. */
+const detectionFailure = (seed: MemoryFileSystemSeed, options?: MemoryFileSystemOptions) =>
+	Effect.gen(function* () {
+		return setupErrorOf(yield* detectionExit(seed, options)).message;
+	});
+
+describe("the configuration files", () => {
+	it("are biome.jsonc and then biome.json, and the bound is one MiB", () => {
+		assert.deepStrictEqual([...BIOME_CONFIG_FILES], ["biome.jsonc", "biome.json"]);
+		assert.strictEqual(BIOME_CONFIG_MAX_BYTES, 1_048_576);
+	});
+});
+
+describe("detectBiomeVersion: the version", () => {
+	it.effect("is the one in the $schema of biome.json", () =>
+		Effect.gen(function* () {
+			assert.strictEqual(yield* detected({ "/ws/biome.json": withSchema(schemaUrl("2.3.14")) }), "2.3.14");
+		}),
+	);
+
+	it.effect("is read from a biome.jsonc with comments and a trailing comma, as the repository writes it", () =>
+		Effect.gen(function* () {
+			const text = [
+				"// formatted by hand",
+				"{",
+				"\t/* the old one: https://biomejs.dev/schemas/1.9.4/schema.json */",
+				`\t"$schema": "${schemaUrl("2.3.14")}", // the real one`,
+				'\t"linter": { "enabled": true, },',
+				"}",
+				"",
+			].join("\n");
+			assert.strictEqual(yield* detected({ "/ws/biome.jsonc": text }), "2.3.14");
+		}),
+	);
+
+	it.effect("does not depend on the host: a mirror gives the same version", () =>
+		Effect.gen(function* () {
+			const mirrored = "https://mirror.internal.example/tools/biome/schemas/2.3.14/schema.json";
+			assert.strictEqual(yield* detected({ "/ws/biome.json": withSchema(mirrored) }), "2.3.14");
+		}),
+	);
+
+	it.effect("accepts a pre-release of major version 2 or later", () =>
+		Effect.gen(function* () {
+			assert.strictEqual(yield* detected({ "/ws/biome.json": withSchema(schemaUrl("2.4.0-beta.1")) }), "2.4.0-beta.1");
+			assert.strictEqual(yield* detected({ "/ws/biome.json": withSchema(schemaUrl("3.0.0")) }), "3.0.0");
+		}),
+	);
+
+	it.effect("takes the first schemas/<version>/schema.json in the $schema", () =>
+		Effect.gen(function* () {
+			const text = withSchema("https://x.example/schemas/2.3.14/schema.json?then=schemas/2.0.0/schema.json");
+			assert.strictEqual(yield* detected({ "/ws/biome.json": text }), "2.3.14");
+		}),
+	);
+
+	it.effect("reads the workspace root and nothing below it", () =>
+		Effect.gen(function* () {
+			assert.strictEqual(
+				yield* detected({
+					"/other/biome.json": withSchema(schemaUrl("2.0.0")),
+					"/ws/biome.json": withSchema(schemaUrl("2.3.14")),
+				}),
+				"2.3.14",
+			);
+			assert.strictEqual(
+				yield* detectionFailure({ "/ws/packages/app/biome.json": withSchema(schemaUrl("2.3.14")) }),
+				NO_FILE,
+			);
+		}),
+	);
+});
+
+describe("detectBiomeVersion: which file", () => {
+	it.effect("fails with the fixed text when the workspace has neither", () =>
+		Effect.gen(function* () {
+			assert.strictEqual(yield* detectionFailure({ "/ws/README.md": "# no biome here" }), NO_FILE);
+			assert.strictEqual(yield* detectionFailure({}), NO_FILE);
+		}),
+	);
+
+	it.effect("uses biome.jsonc when both exist", () =>
+		Effect.gen(function* () {
+			const both = {
+				"/ws/biome.jsonc": withSchema(schemaUrl("2.3.14")),
+				"/ws/biome.json": withSchema(schemaUrl("2.0.0")),
+			};
+			assert.strictEqual(yield* detected(both), "2.3.14");
+		}),
+	);
+
+	it.effect("does not fall through to biome.json when biome.jsonc cannot be parsed", () =>
+		Effect.gen(function* () {
+			const seed = { "/ws/biome.jsonc": "{ SECRET-TOKEN", "/ws/biome.json": withSchema(schemaUrl("2.3.14")) };
+			assert.strictEqual(yield* detectionFailure(seed), unreadable("biome.jsonc"));
+		}),
+	);
+
+	it.effect("does not fall through to biome.json when biome.jsonc names no version", () =>
+		Effect.gen(function* () {
+			const seed = { "/ws/biome.jsonc": "{}", "/ws/biome.json": withSchema(schemaUrl("2.3.14")) };
+			assert.strictEqual(yield* detectionFailure(seed), namesNoVersion("biome.jsonc"));
+		}),
+	);
+
+	it.effect("does not fall through to biome.json when biome.jsonc cannot be opened", () =>
+		Effect.gen(function* () {
+			const seed = {
+				"/ws/biome.jsonc": withSchema(schemaUrl("2.3.14")),
+				"/ws/biome.json": withSchema(schemaUrl("2.0.0")),
+			};
+			const denied = (path: string) =>
+				PlatformError.systemError({
+					_tag: "PermissionDenied",
+					module: "FileSystem",
+					method: "open",
+					pathOrDescriptor: path,
+				});
+			const faults = {
+				open: (path: string) => (path.endsWith("biome.jsonc") ? Effect.fail(denied(path)) : undefined),
+			};
+			assert.strictEqual(yield* detectionFailure(seed, { faults }), unreadable("biome.jsonc"));
+			// The control: the same fault on a path nobody reads changes nothing.
+			const elsewhere = {
+				open: (path: string) => (path.endsWith("other.json") ? Effect.fail(denied(path)) : undefined),
+			};
+			assert.strictEqual(yield* detected(seed, { faults: elsewhere }), "2.3.14");
+		}),
+	);
+
+	it.effect("fails when biome.jsonc is a directory, without reaching biome.json", () =>
+		Effect.gen(function* () {
+			const seed = {
+				"/ws/biome.jsonc": MemoryFileSystem.directory(),
+				"/ws/biome.json": withSchema(schemaUrl("2.3.14")),
+			};
+			assert.strictEqual(yield* detectionFailure(seed), unreadable("biome.jsonc"));
+		}),
+	);
+
+	it.effect("names biome.json when that is the file that failed", () =>
+		Effect.gen(function* () {
+			assert.strictEqual(yield* detectionFailure({ "/ws/biome.json": "not json at all" }), unreadable("biome.json"));
+			assert.strictEqual(yield* detectionFailure({ "/ws/biome.json": "{}" }), namesNoVersion("biome.json"));
+		}),
+	);
+});
+
+describe("detectBiomeVersion: the size bound", () => {
+	/** A valid configuration padded with spaces to exactly `bytes` bytes. */
+	const padded = (bytes: number) => {
+		const text = withSchema(schemaUrl("2.3.14"));
+		return text + " ".repeat(bytes - text.length);
+	};
+
+	it.effect("reads a file of exactly the bound", () =>
+		Effect.gen(function* () {
+			assert.strictEqual(yield* detected({ "/ws/biome.json": padded(BIOME_CONFIG_MAX_BYTES) }), "2.3.14");
+		}),
+	);
+
+	it.effect("refuses a file one byte over, as unreadable", () =>
+		Effect.gen(function* () {
+			assert.strictEqual(
+				yield* detectionFailure({ "/ws/biome.json": padded(BIOME_CONFIG_MAX_BYTES + 1) }),
+				unreadable("biome.json"),
+			);
+		}),
+	);
+
+	it.effect("refuses a large biome.jsonc without trying biome.json", () =>
+		Effect.gen(function* () {
+			const seed = {
+				"/ws/biome.jsonc": padded(BIOME_CONFIG_MAX_BYTES + 1),
+				"/ws/biome.json": withSchema(schemaUrl("2.3.14")),
+			};
+			assert.strictEqual(yield* detectionFailure(seed), unreadable("biome.jsonc"));
+		}),
+	);
+
+	it.effect("reads no more than the bound and one byte of a file that is far larger", () =>
+		Effect.gen(function* () {
+			const requested: Array<number> = [];
+			const faults: MemoryFileSystemFaultsFactory = (base) => ({
+				open: (path, options) =>
+					Effect.map(base.open(path, options), (file) =>
+						MemoryFileSystem.wrapFile(file, {
+							readAlloc: (size) => {
+								requested.push(Number(size));
+								return undefined;
+							},
+							read: (buffer) => {
+								requested.push(buffer.length);
+								return undefined;
+							},
+						}),
+					),
+			});
+			const seed = { "/ws/biome.json": "x".repeat(BIOME_CONFIG_MAX_BYTES * 4) };
+			assert.strictEqual(yield* detectionFailure(seed, { faults }), unreadable("biome.json"));
+			assert.isAbove(requested.length, 0, "the file was read through the wrapped handle");
+			assert.isAtMost(
+				requested.reduce((sum, size) => sum + size, 0),
+				BIOME_CONFIG_MAX_BYTES + 1,
+			);
+		}),
+	);
+});
+
+describe("detectBiomeVersion: a $schema that gives no version", () => {
+	for (const [label, schema] of [
+		["a path that climbs out of schemas", "https://x.example/schemas/../../evil/schema.json"],
+		["a percent-escape", "https://x.example/schemas/2.3.%31/schema.json"],
+		["a percent-encoded slash", "https://x.example/schemas%2F2.3.14%2Fschema.json"],
+		["the word next", "https://biomejs.dev/schemas/next/schema.json"],
+		["a version followed by text and a space", "https://biomejs.dev/schemas/2.3.14-and-text here/schema.json"],
+		["a version with build metadata", "https://biomejs.dev/schemas/2.3.14+build.5/schema.json"],
+		["a range", "https://biomejs.dev/schemas/^2.3.14/schema.json"],
+		["a partial version", "https://biomejs.dev/schemas/2.3/schema.json"],
+		["a major only", "https://biomejs.dev/schemas/2/schema.json"],
+		["a version that is not a path segment", "https://biomejs.dev/schemas/2.3.14/extra/schema.json"],
+		["another file name", "https://biomejs.dev/schemas/2.3.14/config.json"],
+		["no schemas segment", "https://biomejs.dev/2.3.14/schema.json"],
+		["the package's own schema", "./node_modules/@biomejs/biome/configuration_schema.json"],
+		["an empty string", ""],
+		["text with a secret and no version", "SECRET-VALUE"],
+	] as const) {
+		it.effect(`${label} fails with the fixed text, and the text is not in it`, () =>
+			Effect.gen(function* () {
+				const message = yield* detectionFailure({ "/ws/biome.json": withSchema(schema) });
+				assert.strictEqual(message, namesNoVersion("biome.json"));
+			}),
+		);
+	}
+
+	for (const [label, schema] of [
+		["an object", { $ref: "https://biomejs.dev/schemas/2.3.14/schema.json" }],
+		["a number", 2314],
+		["a boolean", true],
+		["null", null],
+		["an array", ["https://biomejs.dev/schemas/2.3.14/schema.json"]],
+	] as const) {
+		it.effect(`$schema as ${label} fails with the fixed text`, () =>
+			Effect.gen(function* () {
+				assert.strictEqual(
+					yield* detectionFailure({ "/ws/biome.json": withSchema(schema) }),
+					namesNoVersion("biome.json"),
+				);
+			}),
+		);
+	}
+
+	it.effect("no $schema at all fails with the fixed text", () =>
+		Effect.gen(function* () {
+			assert.strictEqual(
+				yield* detectionFailure({ "/ws/biome.json": '{ "linter": {} }' }),
+				namesNoVersion("biome.json"),
+			);
+		}),
+	);
+
+	it.effect("a $schema only in a comment is not read", () =>
+		Effect.gen(function* () {
+			const text = `// "$schema": "${schemaUrl("2.3.14")}"\n/* "$schema": "${schemaUrl("2.3.14")}" */\n{ "linter": {} }`;
+			assert.strictEqual(yield* detectionFailure({ "/ws/biome.jsonc": text }), namesNoVersion("biome.jsonc"));
+		}),
+	);
+
+	it.effect("a $schema only inside a nested object is not read", () =>
+		Effect.gen(function* () {
+			const text = JSON.stringify({
+				overrides: [{ $schema: schemaUrl("2.3.14") }],
+				formatter: { $schema: schemaUrl("2.3.14") },
+			});
+			assert.strictEqual(yield* detectionFailure({ "/ws/biome.json": text }), namesNoVersion("biome.json"));
+		}),
+	);
+
+	it.effect("a $schema text inside another string is not read", () =>
+		Effect.gen(function* () {
+			const text = JSON.stringify({ note: `"$schema": "${schemaUrl("2.3.14")}"` });
+			assert.strictEqual(yield* detectionFailure({ "/ws/biome.json": text }), namesNoVersion("biome.json"));
+		}),
+	);
+
+	for (const [label, text] of [
+		["an array", `["${schemaUrl("2.3.14")}"]`],
+		["a string", `"${schemaUrl("2.3.14")}"`],
+		["a number", "2314"],
+		["null", "null"],
+	] as const) {
+		it.effect(`a top-level ${label} has no $schema`, () =>
+			Effect.gen(function* () {
+				assert.strictEqual(yield* detectionFailure({ "/ws/biome.json": text }), namesNoVersion("biome.json"));
+			}),
+		);
+	}
+});
+
+describe("detectBiomeVersion: a Biome older than 2", () => {
+	for (const version of ["1.9.4", "0.0.0", "1.9.4-beta.1"]) {
+		it.effect(`${version} fails with the fixed text`, () =>
+			Effect.gen(function* () {
+				assert.strictEqual(
+					yield* detectionFailure({ "/ws/biome.json": withSchema(schemaUrl(version)) }),
+					tooOld("biome.json"),
+				);
+			}),
+		);
+	}
+
+	it.effect("names the file that held it", () =>
+		Effect.gen(function* () {
+			assert.strictEqual(
+				yield* detectionFailure({ "/ws/biome.jsonc": withSchema(schemaUrl("1.9.4")) }),
+				tooOld("biome.jsonc"),
+			);
+		}),
+	);
+});
+
+describe("detectBiomeVersion: a file that cannot be read", () => {
+	for (const [label, text] of [
+		["unterminated text", '{ "$schema": "SECRET-SCHEMA'],
+		["text that is not JSON", "SECRET-TOKEN: yes"],
+		["an empty file", ""],
+		["a file of comments only", "// SECRET"],
+		["a missing brace", `{ "$schema": "${schemaUrl("2.3.14")}"`],
+	] as const) {
+		it.effect(`${label} fails with the fixed text, and none of the file`, () =>
+			Effect.gen(function* () {
+				assert.strictEqual(yield* detectionFailure({ "/ws/biome.json": text }), unreadable("biome.json"));
+			}),
+		);
+	}
+
+	it.effect("bytes that are not text fail with the fixed text", () =>
+		Effect.gen(function* () {
+			const bytes = new Uint8Array([0xff, 0xfe, 0x00, 0x7b]);
+			assert.strictEqual(yield* detectionFailure({ "/ws/biome.json": bytes }), unreadable("biome.json"));
+		}),
+	);
+
+	it.effect("a file that begins with a byte order mark is read", () =>
+		Effect.gen(function* () {
+			assert.strictEqual(yield* detected({ "/ws/biome.json": `\uFEFF${withSchema(schemaUrl("2.3.14"))}` }), "2.3.14");
+		}),
+	);
+});
+
+describe("detectBiomeVersion: the error", () => {
+	it.effect("is a SetupError of the tools component with no cause", () =>
+		Effect.gen(function* () {
+			const exit = yield* detectionExit({ "/ws/biome.json": "SECRET" });
+			const error = setupErrorOf(exit);
+			assert.strictEqual(error.component, "tools");
+			assert.isUndefined(error.cause);
+		}),
+	);
+});
+
+describe("installBiome: the version the repository declares", () => {
+	const config = new SetupBiomeConfig({ source: "config" });
+
+	/** `installBiome` for `{ source: "config" }` over a workspace seeded with `seed`, answering a staged binary printing `script`. */
+	const installFromConfig = (seed: MemoryFileSystemSeed, script?: string) =>
+		Effect.scoped(
+			Effect.gen(function* () {
+				const staged = yield* stageBinary("biome", script ?? biomeVersionScript("2.3.14"));
+				const calls: Array<ProvisionFileCall> = [];
+				const exit = yield* Effect.exit(
+					installBiome(config, { host: LINUX, environment: {}, workspace: "/ws", tempDirectory: CWD }).pipe(
+						Effect.provide(recordingFileInstaller(calls, () => staged)),
+						Effect.provide(MemoryFileSystem.layerWithPath(seed)),
+					),
+				);
+				return { exit, calls, staged };
+			}),
+		).pipe(Effect.provide(NodeServices.layer));
+
+	it.live("provisions the detected version and says it came from the configuration", () =>
+		Effect.gen(function* () {
+			const { exit, calls, staged } = yield* installFromConfig({ "/ws/biome.jsonc": withSchema(schemaUrl("2.3.14")) });
+			assert.deepStrictEqual(calls, [{ tool: "biome", version: "2.3.14", ...biomeDownload("2.3.14", LINUX) }]);
+			assert.deepStrictEqual(exit, Exit.succeed({ version: "2.3.14", source: "config", binDir: staged.binDir }));
+		}),
+	);
+
+	it.live("probes for the detected version: a binary that reports another one fails", () =>
+		Effect.gen(function* () {
+			const { exit } = yield* installFromConfig(
+				{ "/ws/biome.jsonc": withSchema(schemaUrl("2.3.14")) },
+				biomeVersionScript("2.3.15"),
+			);
+			assert.strictEqual(
+				setupErrorOf(exit).message,
+				"The installed biome 2.3.14 for linux x64 reported version 2.3.15, not the 2.3.14 that was asked for.",
+			);
+		}),
+	);
+
+	it.live("downloads nothing when detection fails, and the message is the fixed text", () =>
+		Effect.gen(function* () {
+			const { exit, calls } = yield* installFromConfig({
+				"/ws/biome.jsonc": withSchema("https://x.example/schemas/../../evil/schema.json"),
+			});
+			assert.strictEqual(setupErrorOf(exit).message, namesNoVersion("biome.jsonc"));
+			assert.deepStrictEqual(calls, []);
+		}),
+	);
+
+	it.live("a version the plan names reads no file: the workspace is not touched", () =>
+		Effect.gen(function* () {
+			const { exit, staged } = yield* install(LINUX);
+			assert.deepStrictEqual(exit, Exit.succeed({ version: VERSION, source: "plan", binDir: staged.binDir }));
 		}),
 	);
 });

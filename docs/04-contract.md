@@ -100,7 +100,7 @@ A plan that does not decode fails the job. The message names where it failed, as
 
 The setup phase installs a plan's `runtimes`, its `packageManager`, its `install` and its `tools`, and restores and saves the install's cache when the plan has a `cache` (see [Cache](#cache)). A `pnpm` below 12 and an `npm` below 11 are refused when the plan is decoded (see the rules below). The package manager's directory, then the runtimes' and then the tools' are put on a command's `PATH`. Setup does not write `GITHUB_PATH`, so a later step of the workflow does not see them. Each version check below runs with none of the runner's command files in its environment (the kit's `ChildEnv.runnerFiles`: the output, environment, path, state, step summary and attestation files), so the binary cannot write to one. Setup supports Linux and macOS runners on `X64` and `ARM64`. A plan with no `setup` runs on any runner but Windows.
 
-`setup` says what to set up before the operations run. A part left out of it means "do not set that up". There is no detection and no `auto`: every version comes from the plan and is exact. A range, a partial version, a build suffix, a tag such as `latest` and the word `auto` are all refused.
+`setup` says what to set up before the operations run. A part left out of it means "do not set that up". There is no `auto`: every version comes from the plan and is exact, with one exception. A `tools.biome` of `{ "source": "config" }` takes the version from the repository's own Biome configuration (see [Installing the tools](#installing-the-tools)). That is the one value the action detects. A range, a partial version, a build suffix, a tag such as `latest` and the word `auto` are all refused.
 
 ```json
 {
@@ -128,8 +128,9 @@ The order is fixed: runtimes, then the package manager, then the install, then t
 | `setup.install.mode` | yes | `frozen` installs what the lockfile says and fails when it is out of date. `update` may change the lockfile. |
 | `setup.install.ignoreScripts` | yes | `true` skips the dependencies' lifecycle scripts. Both install fields are required: the plan states each choice. |
 | `setup.tools` | no | The tools to set up after the install. |
-| `setup.tools.biome` | no | Biome. |
-| `setup.tools.biome.version` | yes | An exact version, as above. The major version must be 2 or later. |
+| `setup.tools.biome` | no | Biome. Exactly one of `version` and `source`. `{}`, both keys together, and any other `source` are refused. |
+| `setup.tools.biome.version` | one of the two | An exact version, as above. The major version must be 2 or later. |
+| `setup.tools.biome.source` | one of the two | The word `config`: the version is the one the repository declares, read from its Biome configuration. |
 
 Rules between the fields. The decoder refuses a plan that breaks one, before anything runs, and the decode failure names the path `setup`:
 
@@ -160,6 +161,7 @@ It first reads `RUNNER_ARCH`, with the `RUNNER_OS` it already read, and settles 
 | An `install` and no package manager (the decoder refuses such a plan, so this is an invariant of the action) | `setup: failure` | `setup` lists the runtimes | fails with the message `an install needs a package manager` |
 | The installed package manager does not report the version asked for (the same cases as a runtime's check, with the manager's output shape: one line, an exact version and nothing else) | `setup: failure` | as above | fails with a message that says which |
 | The install command exits non-zero, is ended by a signal, or cannot be started (a workspace that is not there) | `setup: failure` | `setup` lists every runtime and the package manager, which finished first, and no `install` and no `tools` | fails with a message that holds the command (for example `pnpm install --frozen-lockfile`) and its exit code, or the signal, never the install's output. In `frozen` mode a missing or out-of-date lockfile is the manager's refusal, and its exit code is the failure |
+| `tools.biome` is `{ "source": "config" }` and the version cannot be detected: the workspace has no configuration, the first one cannot be read, it names no exact version, or it names a Biome older than 2 | `setup: failure` | `setup` holds everything that finished before it, the install included, and no `tools` | fails with one of the four fixed messages under Installing the tools. Nothing is downloaded |
 | A tool cannot be installed: the installer fails (`downloadFailed`, `extractFailed`, `cacheFailed` or `layoutUnexpected`; its two integrity reasons cannot be raised, because no checksum is given for the download) | `setup: failure` | `setup` holds everything that finished before it, the install included, and no `tools` | fails with the message `Cannot install biome <version> on <platform> <arch>: the installer failed (<reason>).`, which never holds the download's address |
 | The installed tool does not report the version asked for: it cannot be run, exits non-zero, is stopped by a signal, does not answer in 30 seconds, prints more than 1 KiB, prints something that is not one line `Version: <version>`, or prints another version | `setup: failure` | as above | fails with a message that says which. It names the version it reported only when that is an exact version, and otherwise says the reported version could not be read |
 | The cache cannot be restored (no cache service is reachable, the store's key cannot be worked out, the service answers badly, or the restore takes more than ten minutes) | none: the run goes on | `setup.install.cache` is `miss` | one warning on the log: `Dependency cache: could not restore the store`, the reason and, when the service gave one, its HTTP status, or a line saying the restore timed out. The install runs on whatever the store directory holds. Nothing is saved from that run |
@@ -229,7 +231,18 @@ The tools are installed after the install, or after the package manager when the
 
 A tool-cache entry whose `biome` reports another version is not removed or repaired: the setup phase fails, and so does every later run that finds the entry, until it is deleted.
 
-`result.setup.tools.biome` carries the `version` and its `source`, which is `plan` for a version the plan named. The word `config` is in the published document for a version that comes from elsewhere, and this build never writes it. It is written only when Biome finished. `result.setup.tools` is absent when the plan named no tool or none finished.
+For `{ "source": "config" }` the version is detected first, and then Biome is installed as above. The action looks for `biome.jsonc` and then `biome.json` at the workspace root, and only there. The first one that exists is the one used, even when it then cannot be read: a `biome.jsonc` that fails never falls through to `biome.json`. The file is read through a limit of 1 MiB (1,048,576 bytes), and a larger file is refused without being parsed. It is parsed as JSONC, so comments and a trailing comma are fine. The version is the part between `schemas/` and `/schema.json` in the file's top-level `$schema` string (`https://biomejs.dev/schemas/2.3.14/schema.json`, or the same path on a mirror). A `$schema` that is only in a comment, only in a nested object, or not a string is not read. The version must be an exact version of major version 2 or later. A pre-release such as `2.4.0-beta.1` is accepted.
+
+The file belongs to the repository under test, and on a pull request from a fork to a stranger. Nothing from it reaches the log, the result, an event or a download address except a version of the exact shape. Every failure is fixed text. `<file>` is `biome.jsonc` or `biome.json`, never a path:
+
+| Failure | Message |
+| --- | --- |
+| Neither file exists | `Cannot detect the Biome version: the workspace has no biome.jsonc or biome.json. Name the version in the plan.` |
+| The file cannot be read, is larger than 1 MiB, or is not valid JSONC | `Cannot detect the Biome version: <file> could not be read. Name the version in the plan.` |
+| There is no usable `$schema`: it is absent, not a string, holds no `schemas/<version>/schema.json`, or the version is not exact | `Cannot detect the Biome version: <file> names no exact version in its $schema. Name the version in the plan.` |
+| The version has a major below 2 | `Cannot detect the Biome version: <file> names a Biome older than 2, which is not supported.` |
+
+`result.setup.tools.biome` carries the `version` and its `source`: `plan` for a version the plan named, and `config` for one detected from the repository. It is written only when Biome finished. `result.setup.tools` is absent when the plan named no tool or none finished.
 
 ## Cache
 

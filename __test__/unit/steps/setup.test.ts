@@ -11,7 +11,8 @@ import { Cause, Effect, Exit, FileSystem, Layer, Option, Schema } from "effect";
 import {
 	PlanCache,
 	PlanSetup,
-	SetupBiome,
+	SetupBiomeConfig,
+	SetupBiomeVersion,
 	SetupInstall,
 	SetupPackageManager,
 	SetupRuntime,
@@ -93,6 +94,8 @@ const setUp = (
 		readonly restore?: (request: CacheRequest) => CacheRestored;
 		/** Makes saving state fail. */
 		readonly stateFails?: boolean;
+		/** Files written into the workspace before setup runs, by name. */
+		readonly workspaceFiles?: Readonly<Record<string, string>>;
 	} = {},
 ) =>
 	Effect.scoped(
@@ -100,6 +103,9 @@ const setUp = (
 			const fs = yield* FileSystem.FileSystem;
 			const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "silk-setup-workspace-" });
 			const tempDirectory = yield* fs.makeTempDirectoryScoped({ prefix: "silk-setup-temp-" });
+			for (const [name, text] of Object.entries(options.workspaceFiles ?? {})) {
+				yield* fs.writeFileString(`${workspace}/${name}`, text);
+			}
 			const staged = new Map<string, { readonly directory: string; readonly binDir: string }>();
 			for (const runtime of setup.runtimes ?? []) {
 				staged.set(
@@ -116,7 +122,10 @@ const setUp = (
 			const stagedTool =
 				wantedTool === undefined
 					? { directory: "/unused", binDir: "/unused" }
-					: yield* stageBinary("biome", options.toolScript ?? biomeVersionScript(wantedTool.version));
+					: yield* stageBinary(
+							"biome",
+							options.toolScript ?? biomeVersionScript("version" in wantedTool ? wantedTool.version : "2.3.14"),
+						);
 			const calls: Array<ProvisionCall> = [];
 			const fileCalls: Array<ProvisionFileCall> = [];
 			const managerCalls: Array<InstallCall> = [];
@@ -757,7 +766,7 @@ describe("runSetup", () => {
 		);
 	});
 	describe("the tools", () => {
-		const tools = new SetupTools({ biome: new SetupBiome({ version: "2.3.14" }) });
+		const tools = new SetupTools({ biome: new SetupBiomeVersion({ version: "2.3.14" }) });
 		const pnpm = new SetupPackageManager({ name: "pnpm", version: "12.10.1" });
 		const full = new PlanSetup({
 			runtimes: [node],
@@ -837,6 +846,72 @@ describe("runSetup", () => {
 				assert.strictEqual(exit.value.report.tools?.biome?.version, "2.3.14");
 			}),
 		);
+
+		describe("Biome at the version the repository declares", () => {
+			const configTools = new SetupTools({ biome: new SetupBiomeConfig({ source: "config" }) });
+			const fromConfig = new PlanSetup({ tools: configTools });
+			const declared = (version: string) => ({
+				"biome.jsonc": `// the repository's own\n{ "$schema": "https://biomejs.dev/schemas/${version}/schema.json", }\n`,
+			});
+
+			it.live("sets up the detected version, reports where it came from and probes for it", () =>
+				Effect.gen(function* () {
+					const { exit, fileCalls, stagedTool } = yield* setUp(fromConfig, { workspaceFiles: declared("2.3.14") });
+					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+					if (!Exit.isSuccess(exit)) return;
+					assert.deepStrictEqual(
+						fileCalls.map((call) => [call.tool, call.version, call.binary]),
+						[["biome", "2.3.14", "biome"]],
+					);
+					assert.deepStrictEqual(exit.value.pathPrepends, [stagedTool.binDir]);
+					assert.deepStrictEqual(exit.value.report, {
+						runtimes: [],
+						tools: { biome: { version: "2.3.14", source: "config" } },
+					});
+				}),
+			);
+
+			it.live("a binary that reports another version than the one detected fails at the probe", () =>
+				Effect.gen(function* () {
+					const { exit } = yield* setUp(fromConfig, {
+						workspaceFiles: declared("2.3.14"),
+						toolScript: biomeVersionScript("2.3.13"),
+					});
+					const error = stepErrorOf(exit);
+					assert.strictEqual(error.cause.component, "tools");
+					assert.include(error.message, "reported version 2.3.13");
+				}),
+			);
+
+			it.live(
+				"a workspace with no configuration fails the tools component with the fixed text, asking for nothing",
+				() =>
+					Effect.gen(function* () {
+						const { exit, fileCalls } = yield* setUp(new PlanSetup({ runtimes: [node], tools: configTools }));
+						const error = stepErrorOf(exit);
+						assert.strictEqual(error.cause.component, "tools");
+						assert.strictEqual(
+							error.message,
+							"Cannot detect the Biome version: the workspace has no biome.jsonc or biome.json. Name the version in the plan.",
+						);
+						assert.deepStrictEqual(fileCalls, []);
+						assert.deepStrictEqual(error.report, { runtimes: [{ name: "node", version: "22.11.0" }] });
+					}),
+			);
+
+			it.live("a configuration that names a Biome older than 2 fails the tools component", () =>
+				Effect.gen(function* () {
+					const { exit, fileCalls } = yield* setUp(fromConfig, { workspaceFiles: declared("1.9.4") });
+					const error = stepErrorOf(exit);
+					assert.strictEqual(error.cause.component, "tools");
+					assert.strictEqual(
+						error.message,
+						"Cannot detect the Biome version: biome.jsonc names a Biome older than 2, which is not supported.",
+					);
+					assert.deepStrictEqual(fileCalls, []);
+				}),
+			);
+		});
 
 		it.live("a plan with no tools asks the installer for no file and reports no tools", () =>
 			Effect.gen(function* () {
