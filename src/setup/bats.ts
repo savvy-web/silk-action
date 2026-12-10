@@ -26,7 +26,9 @@
  *    `.place-<name>-<suffix>` directory beside the target, whatever is there is moved aside whole (a link as a link,
  *    what it points at untouched) to another such name and the copy is renamed in, so the copy is never merged over
  *    what a previous install or the runner left, and every file keeps its mode. A failed copy leaves the target as it
- *    was and sweeps nothing; only the copy can be interrupted, the swap after it runs to its end; a successful one
+ *    was and sweeps nothing. Only the copy can be interrupted, so an interruption cannot stop the swap after it
+ *    partway; a process killed between the two renames can, and leaves no target and the old copy under its
+ *    `.place-` name, which the next successful placement of the same library replaces and sweeps. A successful one
  *    removes every leftover `.place-<name>-<suffix>` name for its own target (the moved-aside old copy included) and
  *    no other name. Two placements to one target at once are not supported by the kit: this action places each
  *    library once, in order, so it never makes them. `bats-mock`

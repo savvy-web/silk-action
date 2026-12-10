@@ -195,6 +195,14 @@ describe("probeVersion", () => {
 				} else {
 					visit(descriptor.get);
 					visit(descriptor.set);
+					// What the accessor answers, too: a value only a getter returns is part of what an exporter would read.
+					if (descriptor.get !== undefined) {
+						try {
+							visit(descriptor.get.call(value));
+						} catch {
+							// A getter that throws holds nothing to read.
+						}
+					}
 				}
 			}
 			const prototype = Object.getPrototypeOf(value);
@@ -207,7 +215,7 @@ describe("probeVersion", () => {
 	};
 
 	/** The text of one rendering that can throw (a cyclic structure, a getter): what it threw, as text. */
-	const attempt = (render: () => string | undefined): string => {
+	const tryRender = (render: () => string | undefined): string => {
 		try {
 			return render() ?? "";
 		} catch (error) {
@@ -220,13 +228,13 @@ describe("probeVersion", () => {
 	 * attributes, events and how it ended, the exit rendered every way an exporter could (the object as `util.inspect`
 	 * shows it with and without `showHidden`, `JSON.stringify` of the exit, of the failure and of a success's value,
 	 * a failure's `Cause.pretty`, `String` and `message`, and a walk of everything the exit holds). Answers the outcome
-	 * and everything recorded, as `records` and as one text. Spans of every level are kept, the kit's `Debug` ones
+	 * and everything recorded: the `records` of the spans and the `logs`. Spans of every level are kept, the kit's `Debug` ones
 	 * included. `run` is what runs under the recorder.
 	 */
-	const observedRun = <A>(
+	const observedRun = <A, R extends ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem>(
 		body: string,
 		limits: ProbeLimits,
-		run: (file: string, options: ProbeOptions) => Effect.Effect<A, never, ChildProcessSpawner.ChildProcessSpawner>,
+		run: (file: string, options: ProbeOptions) => Effect.Effect<A, never, R>,
 	) => {
 		const records: Array<Seen> = [];
 		const tracer = Tracer.make({
@@ -251,24 +259,25 @@ describe("probeVersion", () => {
 						note("exit-inspect-hidden", inspect(exit, { depth: null, showHidden: true }));
 						note(
 							"exit-json",
-							attempt(() => JSON.stringify(exit)),
+							tryRender(() => JSON.stringify(exit)),
 						);
 						note("exit-walk", holdings(exit));
 						if (Exit.isSuccess(exit)) {
 							note(
 								"exit-value",
-								attempt(() => JSON.stringify(exit.value)),
+								tryRender(() => JSON.stringify(exit.value)),
 							);
 							return;
 						}
 						note("exit-pretty", Cause.pretty(exit.cause));
+						note("exit-reasons", exit.cause.reasons.map((reason) => reason._tag).join(","));
 						for (const reason of exit.cause.reasons) {
 							if (Cause.isFailReason(reason)) {
 								note("exit-string", String(reason.error));
 								note("exit-message", reason.error instanceof Error ? reason.error.message : "");
 								note(
 									"exit-error-json",
-									attempt(() => JSON.stringify(reason.error)),
+									tryRender(() => JSON.stringify(reason.error)),
 								);
 							}
 						}
@@ -312,8 +321,7 @@ describe("probeVersion", () => {
 					Effect.provideService(References.MinimumLogLevel, "All"),
 					Effect.provideService(References.MinimumTraceLevel, "All"),
 				);
-				const seen = [...records.map((record) => `${record.kind} ${record.span} ${record.text}`), ...logs].join("\n");
-				return { outcome, seen, records, logs };
+				return { outcome, records, logs };
 			}),
 		).pipe(Effect.provide(NodeServices.layer));
 	};
@@ -378,7 +386,16 @@ describe("probeVersion", () => {
 				`printf '${MARKER}'; exit 7`,
 				["exit-inspect", "exit-inspect-hidden", "exit-value", "exit-json", "exit-walk"],
 			],
-			["a signalled child's failure", `printf '${MARKER}'; kill -KILL $$`, ["exit-error-json"]],
+			[
+				"a zero exit's result",
+				`printf '${MARKER}'`,
+				["exit-inspect", "exit-inspect-hidden", "exit-value", "exit-json", "exit-walk"],
+			],
+			[
+				"a signalled child's failure",
+				`printf '${MARKER}'; kill -KILL $$`,
+				["exit-inspect", "exit-inspect-hidden", "exit-json", "exit-walk", "exit-error-json"],
+			],
 		] as const) {
 			it.live(`a span of ours with no veil holds ${label}`, () =>
 				Effect.gen(function* () {
@@ -408,6 +425,7 @@ describe("probeVersion", () => {
 			const text = holdings(hidden);
 			for (const needle of [
 				"IN-NON-ENUMERABLE",
+				"A-GETTER",
 				"IN-A-SYMBOL-KEY",
 				"IN-BYTES",
 				"IN-MAP-KEY",
@@ -430,6 +448,69 @@ describe("probeVersion", () => {
 		}),
 	);
 
+	/** The pid a staged child wrote into `directory`, waited for; `NaN` when it never did. */
+	const awaitPid = (directory: string) =>
+		Effect.gen(function* () {
+			const fs = yield* FileSystem.FileSystem;
+			let pid = Number.NaN;
+			for (let tries = 0; tries < 200 && Number.isNaN(pid); tries++) {
+				yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 25)));
+				const text = yield* fs.readFileString(`${directory}/pid`).pipe(Effect.orElseSucceed(() => ""));
+				pid = text === "" ? Number.NaN : Number(text);
+			}
+			return pid;
+		});
+
+	it.live("an outside interruption: the kit's span ends as an interruption and holds nothing the child printed", () =>
+		Effect.scoped(
+			Effect.gen(function* () {
+				const fs = yield* FileSystem.FileSystem;
+				const directory = yield* fs.makeTempDirectoryScoped({ prefix: "silk-probe-interrupted-" });
+				const limits = { timeout: Duration.seconds(60), killGrace: Duration.millis(300) };
+				const { outcome, records, logs } = yield* observedRun(
+					`trap '' TERM; printf '${MARKER}'; printf '%s' "$$" > '${directory}/pid'; while :; do :; done`,
+					limits,
+					(file, options) =>
+						Effect.gen(function* () {
+							const fiber = yield* Effect.forkChild(probeVersion(file, options));
+							const pid = yield* awaitPid(directory);
+							assert.isFalse(Number.isNaN(pid), "the child never started");
+							yield* Fiber.interrupt(fiber);
+							const exit = yield* Fiber.await(fiber);
+							if (isAlive(pid)) process.kill(pid, "SIGKILL");
+							return exit;
+						}),
+				);
+				assert.isTrue(Exit.isFailure(outcome), "the probe was interrupted");
+				const own = records.filter((record) => record.span === KIT_SPAN);
+				assert.isTrue(
+					own.some((record) => record.kind === "span"),
+					"the kit's span is recorded",
+				);
+				assert.deepStrictEqual(
+					own.filter((record) => record.kind === "exit-reasons").map((record) => record.text),
+					["Interrupt"],
+				);
+				assert.deepStrictEqual(holding(records, logs), []);
+			}),
+		).pipe(Effect.provide(NodeServices.layer)),
+	);
+
+	it.live(
+		"a binary that cannot be run: the kit's span ends as a spawn failure, holding the command and nothing more",
+		() =>
+			Effect.gen(function* () {
+				const { outcome, records, logs } = yield* observedRun("exit 0", LIMITS, (_file, options) =>
+					probeVersion("/nonexistent/silk-probe/bin", options),
+				);
+				assert.deepStrictEqual(outcome, { _tag: "CouldNotRun" });
+				const own = records.filter((record) => record.span === KIT_SPAN);
+				assert.isTrue(own.some((record) => record.kind === "span"));
+				assert.isTrue(own.some((record) => record.kind === "exit-inspect" && record.text.includes("kind: 'spawn'")));
+				assert.deepStrictEqual(holding(records, logs), []);
+			}),
+	);
+
 	it.live(
 		"an interruption from outside ends a child that ignores SIGTERM within the kill grace",
 		() =>
@@ -446,12 +527,7 @@ describe("probeVersion", () => {
 					const fiber = yield* Effect.forkChild(
 						probeVersion(`${staged.binDir}/node`, { host: HOST, environment: {}, cwd: tmpdir(), limits }),
 					);
-					let pid = Number.NaN;
-					for (let attempt = 0; attempt < 200 && Number.isNaN(pid); attempt++) {
-						yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 25)));
-						const text = yield* fs.readFileString(`${marker}/pid`).pipe(Effect.orElseSucceed(() => ""));
-						pid = text === "" ? Number.NaN : Number(text);
-					}
+					const pid = yield* awaitPid(marker);
 					assert.isFalse(Number.isNaN(pid), "the child never started");
 					const started = Date.now();
 					yield* Fiber.interrupt(fiber);

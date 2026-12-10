@@ -27,9 +27,14 @@
  * limit: not in an error, a log line or a span. The kit's `Run.collect` opens a span that ends with a
  * stand-in (`OutputVeil`): an empty token for a result and, for a failure, an error with the same kind,
  * command, arguments, exit code and signal and none of the child's streams, while the caller gets the real ones. So the
- * span is left on and shows nothing a child printed (`probe.test.ts` renders its exit every way an exporter could for
- * each ending a child can have). The kit's errors are reduced to a {@link Probe} by their kind alone, so what they
- * carry never leaves this module either.
+ * span is left on and shows nothing a child printed for each ending the probe takes (`probe.test.ts` renders its exit
+ * every way an exporter could for a signal, a non-zero exit, the cap, the deadline, a zero exit, an outside interruption
+ * and a spawn failure). The kit's errors are reduced to a {@link Probe} by their kind alone, so what they carry never
+ * leaves this module either. One residual, short of "never": a defect raised while the spawn's scope closes after a
+ * child that ended itself with a signal is the one path where the kit's internal error, with the child's stdout,
+ * reaches the span (and leaves the probe as a defect, not as a {@link Probe}). The kit recovers that error with
+ * `Effect.catch`, which skips a cause that also holds a defect, and its stand-in maps only typed failures. The Node
+ * spawner is not known to raise such a defect; the gap is in the kit's veil and is reported upstream.
  *
  * Imports nothing from `bot/`, `steps/` or `program.ts`.
  *
