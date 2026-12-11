@@ -284,13 +284,15 @@
 				},
 				"binary": {
 					"type": "string",
-					"pattern": "^(?!\\.{1,2}$)[^/\\\\\\n\\r\\u2028\\u2029]+$",
-					"description": "The tool's executable: one file name, with no slash or backslash, not . or .., and no line break. It is found in the entry, or in its subdirectory, and must be a regular file there."
+					"pattern": "^(?!\\.{1,2}(?:\\/|$))[^/\\\\\\u0000-\\u001f\\u007f\\u2028\\u2029]+$",
+					"maxLength": 255,
+					"description": "The tool's executable: one file name of at most 255 characters, with no slash or backslash, not . or .., and no control character (a NUL or a line break among them), DEL, or line or paragraph separator. It is found in the entry, or in its subdirectory, and must be a regular file there."
 				},
 				"subdirectory": {
 					"type": "string",
-					"pattern": "^(?!\\/)(?![\\s\\S]*[\\n\\r\\u2028\\u2029\\\\])(?![\\s\\S]*(?:^|\\/)\\.\\.(?:\\/|$))[\\s\\S]+$",
-					"description": "The path inside the archive to the directory that holds the binary and goes on the PATH. A relative path with no .. segment, no backslash and no line break, not empty.",
+					"pattern": "^(?![A-Za-z]:)(?!\\.{1,2}(?:\\/|$))[^/\\\\\\u0000-\\u001f\\u007f\\u2028\\u2029]+(?:\\/(?!\\.{1,2}(?:\\/|$))[^/\\\\\\u0000-\\u001f\\u007f\\u2028\\u2029]+)*$",
+					"maxLength": 1024,
+					"description": "The path inside the archive to the directory that holds the binary and goes on the PATH: segments joined by a slash, at most 1024 characters. A segment is not empty (so no leading, trailing or doubled slash), not . or .., and holds no backslash, no control character (a NUL or a line break among them), no DEL and no line or paragraph separator. The path is relative and has no drive prefix such as C:.",
 					"allOf": [
 						{
 							"description": "Only for a tar or a zip: where the binary directory is inside the archive. Its first segment is the archive's wrapper directory and its contents are what is cached, so pkg-1.7.9/bin caches the contents of pkg-1.7.9 and puts the cached bin on the PATH, and pkg-1.7.9 alone puts the cached directory itself on it. Left out means the archive has no wrapper: the binary is at its top."
@@ -303,7 +305,7 @@
 					"description": "64 lower-case hex characters, with no algorithm in front.",
 					"allOf": [
 						{
-							"description": "The digest the download must hash to, checked before anything is cached. Left out means nothing is checked."
+							"description": "The digest the downloaded file must hash to, compared when the file is downloaded and before anything is cached. An entry already in the runner's tool cache under this name and version is used as it is and is not hashed, whatever digest or address the plan gives, so where the tool cache outlives a job the digest says nothing about an entry an earlier job left. Left out means no digest is compared."
 						}
 					]
 				}
@@ -318,7 +320,7 @@
 			],
 			"additionalProperties": false,
 			"title": "Setup download",
-			"description": "A tool the plan describes and the runner's tool installer provides: its name, version, address, format and binary. The runner's tool cache is looked in first, and the address is used only on a miss. The tool is not run to check its version, and nothing is built. A subdirectory needs format tar or zip, which this document cannot state. The binary's directory goes on the PATH of the operations, in the order of the list."
+			"description": "A tool the plan describes and the runner's tool installer provides: its name, version, address, format and binary. The runner's tool cache is looked in first, and the address and the sha256 are used only on a miss: an entry already there under this name and version is used as it is and is not hashed. The tool is not run to check its version, and nothing is built. A subdirectory needs format tar or zip, which this document cannot state. The binary's directory goes on the PATH of the operations, in the order of the list."
 		},
 		"PlanSetupEncoded": {
 			"type": "object",

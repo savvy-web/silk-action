@@ -97,16 +97,30 @@ export const SHA256 = /^[0-9a-f]{64}$/u;
  */
 export const DOWNLOAD_URL = /^https:\/\/[^\s\\/?#@]+(?:[/?#][^\s\\]*)?$/u;
 
-/**
- * A relative directory inside an archive, and the rule a command's `cwd` has: not absolute, no line terminator (never a
- * real directory name, and `.` stops at one, which would hide a `..` segment behind it) and no `..` segment, so the path
- * stays inside. A backslash is refused too: the installer reads it as a separator, so `a\..\b` would otherwise slip a
- * `..` segment past a check written for `/`.
- */
-const RELATIVE_DIRECTORY = /^(?!\/)(?![\s\S]*[\n\r\u2028\u2029\\])(?![\s\S]*(?:^|\/)\.\.(?:\/|$))[\s\S]+$/u;
+/** The longest `binary` a `download` may name, in characters. */
+export const MAX_BINARY_LENGTH = 255;
 
-/** A file name inside a directory: one segment, not `.` or `..`, with no slash, backslash or line terminator. */
-const FILE_NAME = /^(?!\.{1,2}$)[^/\\\n\r\u2028\u2029]+$/u;
+/** The longest `subdirectory` a `download` may name, in characters. */
+export const MAX_SUBDIRECTORY_LENGTH = 1024;
+
+/**
+ * One segment of a path inside an archive: not empty, not `.` or `..`, and with no slash, backslash, C0 control character
+ * (a NUL or a line break among them), DEL, or Unicode line or paragraph separator.
+ */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: the point of the class is to refuse the control characters.
+const SEGMENT = /(?!\.{1,2}(?:\/|$))[^/\\\u0000-\u001f\u007f\u2028\u2029]+/u;
+
+/**
+ * A relative directory inside an archive, written as the installer reads it: segments joined by `/`, none empty (so no
+ * leading, trailing or doubled `/`), none `.` or `..`, no drive prefix such as `C:bin`, no backslash (the installer reads
+ * it as a separator, so `a\..\b` would otherwise slip a `..` segment past a check written for `/`) and no control
+ * character. The installer drops an empty or `.` segment and refuses a drive prefix, an absolute path and a `..`
+ * segment, so what this accepts is a path whose first segment is the installer's first segment.
+ */
+const RELATIVE_DIRECTORY = new RegExp(`^(?![A-Za-z]:)${SEGMENT.source}(?:/${SEGMENT.source})*$`, "u");
+
+/** A file name inside a directory: one segment, not `.` or `..`, with no slash, backslash, control character or line separator. */
+const FILE_NAME = new RegExp(`^${SEGMENT.source}$`, "u");
 
 /** The `kind` literal of a tool entry: the word that says which tool the entry is. */
 export const toolKind = <const Kind extends string>(kind: Kind) =>
@@ -333,14 +347,12 @@ export class SetupDownload extends Schema.Class<SetupDownload>("SetupDownload")(
 			description: `Where the tool is downloaded from, on a miss in the runner's tool cache. An https address with no user or password, no whitespace and no backslash, at most ${MAX_URL_LENGTH} characters.`,
 		}),
 		format: DownloadFormat,
-		binary: Schema.String.check(Schema.isPattern(FILE_NAME)).annotate({
-			description:
-				"The tool's executable: one file name, with no slash or backslash, not . or .., and no line break. It is found in the entry, or in its subdirectory, and must be a regular file there.",
+		binary: Schema.String.check(Schema.isPattern(FILE_NAME), Schema.isMaxLength(MAX_BINARY_LENGTH)).annotate({
+			description: `The tool's executable: one file name of at most ${MAX_BINARY_LENGTH} characters, with no slash or backslash, not . or .., and no control character (a NUL or a line break among them), DEL, or line or paragraph separator. It is found in the entry, or in its subdirectory, and must be a regular file there.`,
 		}),
 		subdirectory: Schema.optionalKey(
-			Schema.String.check(Schema.isPattern(RELATIVE_DIRECTORY)).annotate({
-				description:
-					"The path inside the archive to the directory that holds the binary and goes on the PATH. A relative path with no .. segment, no backslash and no line break, not empty.",
+			Schema.String.check(Schema.isPattern(RELATIVE_DIRECTORY), Schema.isMaxLength(MAX_SUBDIRECTORY_LENGTH)).annotate({
+				description: `The path inside the archive to the directory that holds the binary and goes on the PATH: segments joined by a slash, at most ${MAX_SUBDIRECTORY_LENGTH} characters. A segment is not empty (so no leading, trailing or doubled slash), not . or .., and holds no backslash, no control character (a NUL or a line break among them), no DEL and no line or paragraph separator. The path is relative and has no drive prefix such as C:.`,
 			}),
 		).annotateKey({
 			description:
@@ -352,13 +364,13 @@ export class SetupDownload extends Schema.Class<SetupDownload>("SetupDownload")(
 			}),
 		).annotateKey({
 			description:
-				"The digest the download must hash to, checked before anything is cached. Left out means nothing is checked.",
+				"The digest the downloaded file must hash to, compared when the file is downloaded and before anything is cached. An entry already in the runner's tool cache under this name and version is used as it is and is not hashed, whatever digest or address the plan gives, so where the tool cache outlives a job the digest says nothing about an entry an earlier job left. Left out means no digest is compared.",
 		}),
 	})
 		.annotate({
 			title: "Setup download",
 			description:
-				"A tool the plan describes and the runner's tool installer provides: its name, version, address, format and binary. The runner's tool cache is looked in first, and the address is used only on a miss. The tool is not run to check its version, and nothing is built. A subdirectory needs format tar or zip, which this document cannot state. The binary's directory goes on the PATH of the operations, in the order of the list.",
+				"A tool the plan describes and the runner's tool installer provides: its name, version, address, format and binary. The runner's tool cache is looked in first, and the address and the sha256 are used only on a miss: an entry already there under this name and version is used as it is and is not hashed. The tool is not run to check its version, and nothing is built. A subdirectory needs format tar or zip, which this document cannot state. The binary's directory goes on the PATH of the operations, in the order of the list.",
 		})
 		.check(
 			Schema.makeFilter(
@@ -384,18 +396,22 @@ export const SetupTool = Schema.Union([SetupBiomeVersion, SetupBiomeConfig, Setu
 export type SetupTool = typeof SetupTool.Type;
 
 /**
- * Why a list of tools is refused for repeating itself, or `undefined` when it does not: a kind named twice (a Biome or
- * BATS), or a name used by two entries that have one. The first repeat in list order, kinds before names.
+ * Why a list of tools is refused for repeating itself, with the path of the entry that repeats, or `undefined` when it
+ * does not: a kind named twice (a Biome or BATS), at the second entry's `kind`, or a name used by two entries that have
+ * one, at the second entry's `name`. The first repeat in list order, kinds before names.
  */
-const repeated = (tools: ReadonlyArray<SetupTool>): string | undefined => {
+const repeated = (
+	tools: ReadonlyArray<SetupTool>,
+): { readonly path: ReadonlyArray<PropertyKey>; readonly issue: string } | undefined => {
 	for (const kind of TOOL_KINDS) {
-		if (tools.filter((tool) => tool.kind === kind).length > 1) return `tools names ${kind} more than once`;
+		const positions = tools.flatMap((tool, index) => (tool.kind === kind ? [index] : []));
+		if (positions.length > 1) return { path: [positions[1], "kind"], issue: `tools names ${kind} more than once` };
 	}
 	// Every entry that has a name, not a download alone: a kind that is added with one joins the rule as it stands.
 	const seen = new Set<string>();
-	for (const tool of tools) {
+	for (const [index, tool] of tools.entries()) {
 		if (!("name" in tool)) continue;
-		if (seen.has(tool.name)) return `tool "${tool.name}" appears more than once`;
+		if (seen.has(tool.name)) return { path: [index, "name"], issue: `tool "${tool.name}" appears more than once` };
 		seen.add(tool.name);
 	}
 	return undefined;

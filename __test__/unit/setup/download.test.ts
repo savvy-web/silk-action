@@ -298,6 +298,21 @@ describe("installDownload: the tool cache", () => {
 		}),
 	);
 
+	it.live("an entry already there is used as it is and is not hashed, whatever digest or address the plan gives", () =>
+		Effect.gen(function* () {
+			// No record of a digest sits beside a tool-cache entry, so a digest the entry cannot match changes nothing.
+			const { exit, downloads, directory } = yield* seeded(
+				downloadOf({ format: "file", url: "https://example.test/another-address", sha256: "0".repeat(64) }),
+				[{ tool: "silk-tool-actionlint", version: "1.7.9", files: { actionlint: "an earlier job's binary" } }],
+			);
+			assert.deepStrictEqual(downloads, []);
+			assert.deepStrictEqual(
+				exit,
+				Exit.succeed({ name: "actionlint", version: "1.7.9", binDir: directory("silk-tool-actionlint", "1.7.9") }),
+			);
+		}),
+	);
+
 	it.live("an entry without the binary is installed again", () =>
 		Effect.gen(function* () {
 			const { downloads } = yield* seeded(downloadOf({ format: "file", url: "https://example.test/actionlint" }), [
@@ -333,10 +348,12 @@ describe("installDownload: the tool cache", () => {
 	);
 });
 
-describe("installDownload: what it needs", () => {
-	it("is given the installer and nothing that can run a child: the requirement is the tool installer alone", () => {
-		// Compile-time: a download has no version probe, so its effect needs only `ToolInstaller`.
-		const effect: Effect.Effect<unknown, SetupError, ToolInstaller> = installDownload(downloadOf(), { host: LINUX });
-		assert.isDefined(effect);
-	});
-});
+// What it needs, at compile time: a download has no version probe, so its requirement is the tool installer and nothing
+// else (no spawner, no environment). Widening it makes `true` unassignable and `pnpm types:check` fail; there is no
+// runtime assertion because one would pass where this does not.
+type RequirementsOfEffect<T> = T extends Effect.Effect<infer _A, infer _E, infer R> ? R : never;
+type MutuallyAssignable<A, B> = [A] extends [B] ? ([B] extends [A] ? true : A) : B;
+export const _installDownloadNeedsTheToolInstallerAlone: MutuallyAssignable<
+	RequirementsOfEffect<ReturnType<typeof installDownload>>,
+	ToolInstaller
+> = true;

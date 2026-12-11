@@ -414,7 +414,8 @@ describe("setup and cache", () => {
 					{ kind: "biome", source: "config" },
 				],
 			}),
-			[[key("setup"), key("tools")]],
+			// The entry that repeats, at its `kind`: the third, not the list.
+			[[key("setup"), key("tools"), index(2), key("kind")]],
 		],
 		[
 			"bats named twice",
@@ -424,7 +425,7 @@ describe("setup and cache", () => {
 					{ kind: "bats", version: "1.13.0" },
 				],
 			}),
-			[[key("setup"), key("tools")]],
+			[[key("setup"), key("tools"), index(1), key("kind")]],
 		],
 		// A download, through the whole plan: the path names the entry's field, so the message points at the part that is wrong.
 		[
@@ -482,7 +483,8 @@ describe("setup and cache", () => {
 		[
 			"a download named twice",
 			withSetup({ tools: [download({}), { kind: "biome", version: "2.3.14" }, download({ version: "2.0.0" })] }),
-			[[key("setup"), key("tools")]],
+			// The second entry with the name, at its `name`.
+			[[key("setup"), key("tools"), index(2), key("name")]],
 		],
 		[
 			"more tools than the list may hold",
@@ -519,8 +521,8 @@ describe("setup and cache", () => {
 		);
 	}
 
-	// The path names the tools list and the decoder's message names the kind, so the two together point at the repeat.
-	for (const [kind, tools] of [
+	// The path is the entry that repeats and the decoder's message names the kind.
+	for (const [kind, tools, position] of [
 		[
 			"biome",
 			[
@@ -528,6 +530,7 @@ describe("setup and cache", () => {
 				{ kind: "bats", version: "1.14.0" },
 				{ kind: "biome", source: "config" },
 			],
+			2,
 		],
 		[
 			"bats",
@@ -535,27 +538,32 @@ describe("setup and cache", () => {
 				{ kind: "bats", version: "1.14.0" },
 				{ kind: "bats", version: "1.13.0" },
 			],
+			1,
 		],
 	] as const) {
-		it.effect(`a plan that names ${kind} twice is refused at setup.tools, with the rule's message`, () =>
-			Effect.gen(function* () {
-				const error = yield* Effect.flip(decodePlan(withSetup({ tools })));
-				assert.isTrue(Schema.isSchemaError(error), `expected a SchemaError, got ${String(error)}`);
-				assert.deepStrictEqual(issuePaths(error), [[key("setup"), key("tools")]]);
-				assert.include(String(error), `tools names ${kind} more than once`);
-			}),
+		it.effect(
+			`a plan that names ${kind} twice is refused at the kind of the second entry, with the rule's message`,
+			() =>
+				Effect.gen(function* () {
+					const error = yield* Effect.flip(decodePlan(withSetup({ tools })));
+					assert.isTrue(Schema.isSchemaError(error), `expected a SchemaError, got ${String(error)}`);
+					assert.deepStrictEqual(issuePaths(error), [[key("setup"), key("tools"), index(position), key("kind")]]);
+					assert.include(String(error), `tools names ${kind} more than once`);
+				}),
 		);
 	}
 
-	it.effect("a plan that names a download twice is refused at setup.tools, with the rule's message and the name", () =>
-		Effect.gen(function* () {
-			const error = yield* Effect.flip(
-				decodePlan(withSetup({ tools: [download({}), download({ version: "2.0.0" })] })),
-			);
-			assert.isTrue(Schema.isSchemaError(error), `expected a SchemaError, got ${String(error)}`);
-			assert.deepStrictEqual(issuePaths(error), [[key("setup"), key("tools")]]);
-			assert.include(String(error), 'tool "tool" appears more than once');
-		}),
+	it.effect(
+		"a plan that names a download twice is refused at the name of the second entry, with the rule's message",
+		() =>
+			Effect.gen(function* () {
+				const error = yield* Effect.flip(
+					decodePlan(withSetup({ tools: [download({}), download({ version: "2.0.0" })] })),
+				);
+				assert.isTrue(Schema.isSchemaError(error), `expected a SchemaError, got ${String(error)}`);
+				assert.deepStrictEqual(issuePaths(error), [[key("setup"), key("tools"), index(1), key("name")]]);
+				assert.include(String(error), 'tool "tool" appears more than once');
+			}),
 	);
 
 	it.effect("a download beside the file format and a subdirectory says what is wrong", () =>

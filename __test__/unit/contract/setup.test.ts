@@ -4,7 +4,9 @@ import {
 	BATS_LIBRARIES,
 	EXACT_VERSION,
 	INTEGRITY,
+	MAX_BINARY_LENGTH,
 	MAX_READ_NAMESPACES,
+	MAX_SUBDIRECTORY_LENGTH,
 	MAX_TOOLS,
 	MAX_URL_LENGTH,
 	NAMESPACE,
@@ -782,9 +784,16 @@ describe("SetupDownload", () => {
 		}),
 	);
 
+	it.effect("takes a binary and a subdirectory of exactly the limit", () =>
+		Effect.gen(function* () {
+			yield* decodeDownload({ ...actionlint, binary: "a".repeat(MAX_BINARY_LENGTH) });
+			yield* decodeDownload({ ...actionlint, subdirectory: "a".repeat(MAX_SUBDIRECTORY_LENGTH) });
+		}),
+	);
+
 	it.effect("decodes a subdirectory with dots that are not a segment of their own", () =>
 		Effect.gen(function* () {
-			for (const subdirectory of ["a..b", "..a", "a..", "...", "bin/.hidden", "./bin", "bin/"]) {
+			for (const subdirectory of ["a..b", "..a", "a..", "...", "bin/.hidden", "pkg/a:b", "ab:c"]) {
 				yield* decodeDownload({ ...actionlint, subdirectory });
 			}
 		}),
@@ -817,6 +826,12 @@ describe("SetupDownload", () => {
 		["a binary with a line break", { ...actionlint, binary: "action\nlint" }],
 		["a binary with a carriage return", { ...actionlint, binary: "action\rlint" }],
 		["a binary with a line separator", { ...actionlint, binary: "action\u2028lint" }],
+		["a binary with a paragraph separator", { ...actionlint, binary: "action\u2029lint" }],
+		["a binary with a NUL", { ...actionlint, binary: "action\u0000lint" }],
+		["a binary with a tab", { ...actionlint, binary: "action\tlint" }],
+		["a binary with a C0 control character", { ...actionlint, binary: "action\u001flint" }],
+		["a binary with DEL", { ...actionlint, binary: "action\u007flint" }],
+		["a binary one character over the limit", { ...actionlint, binary: "a".repeat(MAX_BINARY_LENGTH + 1) }],
 		["a sha256 in upper case", { ...actionlint, sha256: "A".repeat(64) }],
 		["a sha256 of 63 characters", { ...actionlint, sha256: "a".repeat(63) }],
 		["a sha256 with its algorithm", { ...actionlint, sha256: `sha256:${"a".repeat(64)}` }],
@@ -888,6 +903,24 @@ describe("SetupDownload", () => {
 		],
 		["a subdirectory with a backslash", "pkg\\bin"],
 		["a subdirectory that is not a string", 1],
+		// The installer drops an empty or `.` segment, so the plan's first segment would not be the installer's.
+		["a subdirectory with a leading ./", "./bin"],
+		["a subdirectory of one dot", "."],
+		["a subdirectory with a trailing slash", "bin/"],
+		["a subdirectory with a doubled slash", "pkg//bin"],
+		["a subdirectory with a . segment in the middle", "pkg/./bin"],
+		["a subdirectory with a trailing . segment", "pkg/."],
+		["a subdirectory that is a slash alone", "/"],
+		// The installer refuses a drive prefix as it does an absolute path.
+		["a subdirectory with a drive prefix", "C:bin"],
+		["a subdirectory with a drive prefix in lower case", "c:pkg/bin"],
+		["a subdirectory with a drive and a slash", "C:/pkg/bin"],
+		["a subdirectory with a NUL", "pkg\u0000bin"],
+		["a subdirectory with a tab", "pkg\tbin"],
+		["a subdirectory with a C0 control character", "pkg\u001fbin"],
+		["a subdirectory with an escape character", "pkg\u001bbin"],
+		["a subdirectory with DEL", "pkg\u007fbin"],
+		["a subdirectory one character over the limit", "a".repeat(MAX_SUBDIRECTORY_LENGTH + 1)],
 	] as const) {
 		it.effect(`refuses ${label}`, () =>
 			refuses(SetupDownload, ofKind("download", { ...actionlint, format: "zip", subdirectory })),
