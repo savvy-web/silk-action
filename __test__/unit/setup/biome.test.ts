@@ -824,7 +824,7 @@ describe("detectBiomeVersion: the error", () => {
 describe("installBiome: the version the repository declares", () => {
 	const config = new SetupBiomeConfig({ kind: "biome", source: "config" });
 
-	/** `installBiome` for `{ source: "config" }` over a workspace seeded with `seed`, answering a staged binary printing `script`. */
+	/** `installBiome` for a `{ kind: "biome", source: "config" }` entry over a workspace seeded with `seed`, answering a staged binary printing `script`. */
 	const installFromConfig = (seed: MemoryFileSystemSeed, script?: string) =>
 		Effect.scoped(
 			Effect.gen(function* () {

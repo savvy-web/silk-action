@@ -12,7 +12,7 @@
  * install, then the tools. The plan never states it. Within the tools the plan's list is the order, for setting up
  * and for the `PATH`. A part the plan leaves out is not set up. Two things a
  * plan can fail on with nothing downloaded are settled before the first runtime, in this fixed order whatever the
- * list's: the `HOME` for BATS libraries, then the version of a Biome that says `{ source: "config" }`, which is read
+ * list's: the `HOME` for BATS libraries, then the version of a `biome` entry that says `{ kind: "biome", source: "config" }`, which is read
  * from the commit as checked out and installed later, in its place in the list.
  *
  * The runtimes component installs each runtime in plan order through

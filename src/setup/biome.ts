@@ -5,7 +5,7 @@
  * @remarks
  * Three steps, in order (the first only for a plan that asks for it):
  *
- * 0. **Detect.** A plan that says `{ "source": "config" }` names no version:
+ * 0. **Detect.** A plan whose `biome` entry says `{ "kind": "biome", "source": "config" }` names no version:
  *    {@link chooseBiome} has {@link detectBiomeVersion} read the workspace's own
  *    `biome.jsonc` (or, when there is none, `biome.json`) and take the version
  *    from the top-level `$schema`. The setup phase does this first, before it
@@ -235,7 +235,7 @@ export interface BiomeChoice {
 }
 
 /**
- * Settles which Biome a plan asks for: the version it names, or, for `{ source: "config" }`, the one the repository's
+ * Settles which Biome a plan asks for: the version it names, or, for an entry of `{ kind: "biome", source: "config" }`, the one the repository's
  * own configuration declares ({@link detectBiomeVersion}).
  *
  * @remarks
@@ -298,7 +298,7 @@ export const installBiomeAt = (
  * cache and checks it reports that version.
  *
  * @remarks
- * A plan that names the version (`{ version }`) reads nothing from the workspace. One that says `{ source: "config" }`
+ * A plan that names the version (`{ kind: "biome", version }`) reads nothing from the workspace. One that says `{ kind: "biome", source: "config" }`
  * has it detected from the repository's own configuration first, and what comes back says `source: "config"`. The
  * setup phase does not call this: it settles the choice at the start and installs it later ({@link installBiomeAt}).
  *

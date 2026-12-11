@@ -860,7 +860,7 @@ describe("dist/ run as the runner runs it", () => {
 			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
 		}, 30_000);
 
-		// `{ source: "config" }` over the harness's empty workspace: the built bundle reads the real filesystem, finds no
+		// `{ kind: "biome", source: "config" }` over the harness's empty workspace: the built bundle reads the real filesystem, finds no
 		// configuration, and fails setup with the fixed message before anything else is done. The plan also names a node
 		// that is not in the (empty) tool cache, so a detection that ran after the runtimes would try to download it and
 		// not end here: the report holds nothing finished. The unit suites hold the detection rules; this is the one place

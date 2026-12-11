@@ -1209,18 +1209,21 @@ describe("runSetup", () => {
 
 				it.live("the variables BATS hands the commands do not depend on where it is in the list", () =>
 					Effect.gen(function* () {
-						const environments: Array<Readonly<Record<string, string>>> = [];
 						for (const tools of [
 							[batsWithLibraries, biomeAt],
 							[biomeAt, batsWithLibraries],
 						]) {
-							const { exit } = yield* setUp(listed(tools), { managerScript: installScript, withHome: true });
+							const { exit, stagedBats, home } = yield* setUp(listed(tools), {
+								managerScript: installScript,
+								withHome: true,
+							});
 							assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
-							if (Exit.isSuccess(exit)) environments.push(exit.value.environment);
+							if (!Exit.isSuccess(exit)) return;
+							assert.deepStrictEqual(exit.value.environment, {
+								BATS_PATH: `${stagedBats.binDir}/bats`,
+								BATS_LIB_PATH: `${home}/.local/share`,
+							});
 						}
-						assert.strictEqual(environments.length, 2);
-						assert.deepStrictEqual(Object.keys(environments[0] ?? {}).sort(), ["BATS_LIB_PATH", "BATS_PATH"]);
-						assert.deepStrictEqual(Object.keys(environments[1] ?? {}).sort(), ["BATS_LIB_PATH", "BATS_PATH"]);
 					}),
 				);
 

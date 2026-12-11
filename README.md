@@ -104,7 +104,7 @@ pnpm local --plan-file ./my-plan.json
 
 ## Setup
 
-A plan can ask the action to set up what its commands need, after the checkout and before the first command. Every part is optional and every version is exact. There is no `auto`: a plan that does not name a runtime does not get one. The one detected value is the version of Biome, when a plan asks for `{ "source": "config" }`.
+A plan can ask the action to set up what its commands need, after the checkout and before the first command. Every part is optional and every version is exact. There is no `auto`: a plan that does not name a runtime does not get one. The one detected value is the version of Biome, when a plan asks for a `biome` tool of `{ "kind": "biome", "source": "config" }`.
 
 ```json
 {
