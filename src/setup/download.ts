@@ -15,16 +15,24 @@
  *    inside the entry is the only check on what came down, beside the `sha256`.
  *
  * **The tool cache name.** The tool is cached under `silk-tool-<name>` ({@link TOOL_CACHE_PREFIX}), not under the plan's
- * name alone. The runner's tool cache is shared with every `setup-*` action and with this action's own runtimes, Biome
- * and BATS, and a hit is judged only by the entry holding the named file, so a plan's `node` or `biome` at the version
- * of one of those would otherwise be answered with their entry.
- * A name is a plan's word (`TOOL_NAME`: a single path segment), so no name can leave the
- * tool cache's directory.
+ * name alone, and under `silk-tool-<name>+<sha256>` when the plan gave a digest ({@link cacheName}). The runner's tool
+ * cache is shared with every `setup-*` action and with this action's own runtimes, Biome and BATS, and a hit is judged
+ * only by the entry holding the named file, so a plan's `node` or `biome` at the version of one of those would otherwise
+ * be answered with their entry. The digest is in the name because the kit compares it only when it downloads and answers
+ * a hit without hashing (an entry has no record of one): with the digest in the name, a hit under a digest's name is an
+ * entry that was checked against that digest when it was installed, and an entry left for the same name and version with
+ * no digest or another digest is never found, so the tool is downloaded and checked. That is a note of what was checked
+ * at install time, not a re-hash, and the runner's tool cache is not a boundary against code that runs on the runner.
+ * A name is a plan's word (`TOOL_NAME`: a single path segment, with no `+`), so no name can leave the tool cache's
+ * directory or spell another entry's digest name. The kit puts nothing else of the tool's name into a path or a message
+ * than the entry's directory (`<root>/<tool>/<version>/<arch>`, at most 138 characters here), its staging directory has
+ * a name of its own, and a `cacheFailed` line names the tool as the kit quotes any name.
  *
  * **What a failure says.** The one sentence a failed provision says (`installerFailed`, `reason.ts`): fixed text, the
  * plan's name and version, the host and the kit's own `ToolInstaller.show` line for the error, which is the only place
  * the address is printed, with its userinfo, query and fragment removed. Nothing here quotes the address or the digest
- * the plan gave; an integrity failure's `show` line holds the digests, which the plan and the download made. It never
+ * the plan gave; an integrity failure's `show` line holds the digests, which the plan and the download made, and a
+ * `cacheFailed` line names the entry, which holds the digest. It never
  * carries a child's `stderr`, a `cause` or a response body.
  *
  * Imports nothing from `bot/`, `steps/` or `program.ts`, and needs only the tool installer: no process is spawned.
@@ -50,6 +58,16 @@ import { installerFailed } from "./reason.js";
  * would otherwise find the runtime's entry and be handed a directory that has no such binary.
  */
 export const TOOL_CACHE_PREFIX = "silk-tool-";
+
+/**
+ * The name a tool the plan describes is cached under: the prefix and the plan's name, and `+` and the digest when the
+ * plan gave one.
+ *
+ * @remarks
+ * `+` is not in `TOOL_NAME`, so no plan's name can spell the name another plan's digest makes.
+ */
+export const cacheName = (tool: { readonly name: string; readonly sha256?: string | undefined }): string =>
+	`${TOOL_CACHE_PREFIX}${tool.name}${tool.sha256 === undefined ? "" : `+${tool.sha256}`}`;
 
 /** A downloaded tool once it is installed: what the result reports and where its executable is. */
 export interface InstalledDownload {
@@ -79,7 +97,7 @@ export const installDownload = (
 		const installer = yield* ToolInstaller;
 		const { name, version, url, binary, format, subdirectory, sha256 } = tool;
 		const common = {
-			tool: `${TOOL_CACHE_PREFIX}${name}`,
+			tool: cacheName(tool),
 			version,
 			url,
 			binary,

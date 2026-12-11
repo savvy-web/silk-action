@@ -1072,6 +1072,64 @@ describe("dist/ run as the runner runs it", () => {
 			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
 		}, 30_000);
 
+		// A digest is part of the cache name: an entry under the plain name, which nothing checked against this digest, is never
+		// a hit for a plan that gave one, and an entry under the digest's name is. The address answers nothing, so a run that
+		// did not hit fails at the download.
+		it("a download with a sha256 hits only the entry under its digest's name", async () => {
+			const sha256 = "ab".repeat(32);
+			const plan = withSetup(
+				{
+					tools: [
+						{
+							kind: "download",
+							name: "actionlint",
+							version: "1.7.9",
+							format: "tar",
+							url: "https://127.0.0.1:9/actionlint.tar.gz",
+							subdirectory: "pkg-1.7.9/bin",
+							binary: "actionlint",
+							sha256,
+						},
+					],
+				},
+				[
+					{ id: "found", command: "command -v actionlint" },
+					{ id: "run", command: "actionlint" },
+				],
+			);
+			const entry = (tool: string) => ({
+				tool,
+				version: "1.7.9",
+				files: { "bin/actionlint": "#!/bin/sh\nprintf 'FAKE-ACTIONLINT-RAN\\n'\n" },
+			});
+			const plainOnly = await runBundleAsync({
+				distDir,
+				inputs: runnerInputs({ plan: JSON.stringify(plan) }),
+				toolCache: [entry("silk-tool-actionlint")],
+			});
+			assert.strictEqual(plainOnly.main.status, 1, plainOnly.main.stdout + plainOnly.main.stderr);
+			const failed = await resultOf(plainOnly, "a download with a digest and only a plain entry");
+			assert.deepStrictEqual(phasesOf(failed), ["plan:success", "setup:failure"]);
+			assert.notInclude(plainOnly.main.stdout, "FAKE-ACTIONLINT-RAN");
+			const named = await runBundleAsync({
+				distDir,
+				inputs: runnerInputs({ plan: JSON.stringify(plan) }),
+				toolCache: [entry("silk-tool-actionlint"), entry(`silk-tool-actionlint+${sha256}`)],
+			});
+			assert.strictEqual(named.main.status, 0, named.main.stdout + named.main.stderr);
+			const lines = linesOf(named.main.stdout);
+			assert.include(lines, "FAKE-ACTIONLINT-RAN");
+			assert.isTrue(
+				lines.some((line) => line.endsWith(`silk-tool-actionlint+${sha256}/1.7.9/x64/bin/actionlint`)),
+				named.main.stdout,
+			);
+			const result = await resultOf(named, "a download with a digest and its entry");
+			assert.deepStrictEqual(result.setup, {
+				runtimes: [],
+				tools: [{ kind: "download", name: "actionlint", version: "1.7.9" }],
+			});
+		}, 30_000);
+
 		// The plan's own rules, through the built bundle: an address that is not https, or that names a user, is refused with
 		// the plan, at the entry's own field, and nothing is requested.
 		it("refuses a download whose address is http or holds a user, with the plan", async () => {

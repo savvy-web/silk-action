@@ -3,8 +3,8 @@ import { assert, describe, it } from "@effect/vitest";
 import type { ToolInstaller } from "@effected/github-actions";
 import { ToolInstallerError } from "@effected/github-actions";
 import { Cause, Effect, Exit, Option } from "effect";
-import { SetupDownload } from "../../../src/contract/setup.js";
-import { TOOL_CACHE_PREFIX, installDownload } from "../../../src/setup/download.js";
+import { SetupDownload, TOOL_NAME } from "../../../src/contract/setup.js";
+import { TOOL_CACHE_PREFIX, cacheName, installDownload } from "../../../src/setup/download.js";
 import { SetupError } from "../../../src/setup/error.js";
 import type { Host } from "../../../src/setup/host.js";
 import { installerFailed } from "../../../src/setup/reason.js";
@@ -120,6 +120,36 @@ describe("installDownload: what the kit is asked for", () => {
 			assert.isFalse("subdirectory" in (bareArchive.archiveCalls[0] ?? {}));
 		}),
 	);
+
+	it.effect(
+		"with a sha256 the tool is cached under the prefix, the name, a plus and the whole digest, in either form",
+		() =>
+			Effect.gen(function* () {
+				const sha256 = "ab".repeat(32);
+				const expected = `silk-tool-actionlint+${sha256}`;
+				const file = yield* install(downloadOf({ format: "file", sha256 }));
+				assert.strictEqual(file.fileCalls[0]?.tool, expected);
+				const tar = yield* install(downloadOf({ sha256 }));
+				assert.strictEqual(tar.archiveCalls[0]?.tool, expected);
+				const zip = yield* install(downloadOf({ format: "zip", subdirectory: "pkg/bin", sha256 }));
+				assert.strictEqual(zip.archiveCalls[0]?.tool, expected);
+				// The failure sentence and the result keep the plan's own name.
+				assert.deepStrictEqual(
+					file.exit,
+					Exit.succeed({ name: "actionlint", version: "1.7.9", binDir: ANSWER.binDir }),
+				);
+				// Without a digest the name carries no plus at all.
+				const bare = yield* install(downloadOf({ format: "file" }));
+				assert.strictEqual(bare.fileCalls[0]?.tool, "silk-tool-actionlint");
+			}),
+	);
+
+	it("a plan's name cannot spell the name a digest makes: the plus is not in a tool name", () => {
+		const sha256 = "cd".repeat(32);
+		assert.strictEqual(cacheName({ name: "actionlint", sha256 }), `silk-tool-actionlint+${sha256}`);
+		assert.strictEqual(cacheName({ name: "actionlint", sha256: undefined }), "silk-tool-actionlint");
+		assert.isFalse(TOOL_NAME.test(`actionlint+${sha256}`));
+	});
 
 	it.effect("answers the directory the installer answered, whatever the host", () =>
 		Effect.gen(function* () {
@@ -298,18 +328,81 @@ describe("installDownload: the tool cache", () => {
 		}),
 	);
 
-	it.live("an entry already there is used as it is and is not hashed, whatever digest or address the plan gives", () =>
+	const DIGEST = "ab".repeat(32);
+	const OTHER_DIGEST = "cd".repeat(32);
+
+	it.live(
+		"with a digest, an entry left under the plain name is not a hit: the tool is downloaded and its digest reaches the kit",
+		() =>
+			Effect.gen(function* () {
+				// An earlier job's entry for the same name and version with no digest: nothing says it was ever checked.
+				const { downloads } = yield* seeded(
+					downloadOf({ format: "file", url: "https://example.test/actionlint", sha256: DIGEST }),
+					[{ tool: "silk-tool-actionlint", version: "1.7.9", files: { actionlint: "an earlier job's binary" } }],
+				);
+				assert.deepStrictEqual(downloads, ["https://example.test/actionlint"]);
+			}),
+	);
+
+	it.live("with a digest, an entry under that digest's name is a hit: nothing is downloaded", () =>
 		Effect.gen(function* () {
-			// No record of a digest sits beside a tool-cache entry, so a digest the entry cannot match changes nothing.
 			const { exit, downloads, directory } = yield* seeded(
-				downloadOf({ format: "file", url: "https://example.test/another-address", sha256: "0".repeat(64) }),
-				[{ tool: "silk-tool-actionlint", version: "1.7.9", files: { actionlint: "an earlier job's binary" } }],
+				downloadOf({ format: "file", url: "https://example.test/actionlint", sha256: DIGEST }),
+				[{ tool: `silk-tool-actionlint+${DIGEST}`, version: "1.7.9", files: { actionlint: "checked at install" } }],
 			);
 			assert.deepStrictEqual(downloads, []);
 			assert.deepStrictEqual(
 				exit,
-				Exit.succeed({ name: "actionlint", version: "1.7.9", binDir: directory("silk-tool-actionlint", "1.7.9") }),
+				Exit.succeed({
+					name: "actionlint",
+					version: "1.7.9",
+					binDir: directory(`silk-tool-actionlint+${DIGEST}`, "1.7.9"),
+				}),
 			);
+		}),
+	);
+
+	it.live("with a digest, an entry under another digest's name is not a hit", () =>
+		Effect.gen(function* () {
+			const { downloads } = yield* seeded(
+				downloadOf({ format: "file", url: "https://example.test/actionlint", sha256: DIGEST }),
+				[{ tool: `silk-tool-actionlint+${OTHER_DIGEST}`, version: "1.7.9", files: { actionlint: "x" } }],
+			);
+			assert.deepStrictEqual(downloads, ["https://example.test/actionlint"]);
+		}),
+	);
+
+	it.live(
+		"with a digest, an archive entry under that digest's name is a hit, the wrapper stripped as for any archive",
+		() =>
+			Effect.gen(function* () {
+				const { exit, downloads, directory } = yield* seeded(
+					downloadOf({ subdirectory: "pkg-1.7.9/bin", sha256: DIGEST }),
+					[{ tool: `silk-tool-actionlint+${DIGEST}`, version: "1.7.9", files: { "bin/actionlint": "x" } }],
+				);
+				assert.deepStrictEqual(downloads, []);
+				assert.deepStrictEqual(
+					exit,
+					Exit.succeed({
+						name: "actionlint",
+						version: "1.7.9",
+						binDir: `${directory(`silk-tool-actionlint+${DIGEST}`, "1.7.9")}/bin`,
+					}),
+				);
+			}),
+	);
+
+	it.live("without a digest, an entry under the plain name is still a hit, and one under a digest's name is not", () =>
+		Effect.gen(function* () {
+			const plain = yield* seeded(downloadOf({ format: "file", url: "https://example.test/actionlint" }), [
+				{ tool: "silk-tool-actionlint", version: "1.7.9", files: { actionlint: "x" } },
+			]);
+			assert.deepStrictEqual(plain.downloads, []);
+			// Another plan's checked entry is not this plan's: it never asked for that digest.
+			const other = yield* seeded(downloadOf({ format: "file", url: "https://example.test/actionlint" }), [
+				{ tool: `silk-tool-actionlint+${DIGEST}`, version: "1.7.9", files: { actionlint: "x" } },
+			]);
+			assert.deepStrictEqual(other.downloads, ["https://example.test/actionlint"]);
 		}),
 	);
 

@@ -364,13 +364,13 @@ export class SetupDownload extends Schema.Class<SetupDownload>("SetupDownload")(
 			}),
 		).annotateKey({
 			description:
-				"The digest the downloaded file must hash to, compared when the file is downloaded and before anything is cached. An entry already in the runner's tool cache under this name and version is used as it is and is not hashed, whatever digest or address the plan gives, so where the tool cache outlives a job the digest says nothing about an entry an earlier job left. Left out means no digest is compared.",
+				"The digest the downloaded file must hash to, compared when the file is downloaded and before anything is cached. The tool is cached under a name that holds the digest, so a hit is only an entry installed under it: an entry an earlier job left for the same name and version with no digest or with another digest is never used, and the tool is downloaded and checked. A hit is not hashed again: the name is a note of what was checked when the entry was installed, and anything that can write the runner's tool cache can put an entry under it. Left out means no digest is compared and an entry under the name and version is used as it is.",
 		}),
 	})
 		.annotate({
 			title: "Setup download",
 			description:
-				"A tool the plan describes and the runner's tool installer provides: its name, version, address, format and binary. The runner's tool cache is looked in first, and the address and the sha256 are used only on a miss: an entry already there under this name and version is used as it is and is not hashed. The tool is not run to check its version, and nothing is built. A subdirectory needs format tar or zip, which this document cannot state. The binary's directory goes on the PATH of the operations, in the order of the list.",
+				"A tool the plan describes and the runner's tool installer provides: its name, version, address, format and binary. The runner's tool cache is looked in first, and the address is used only on a miss; with a sha256 the entry is looked for under a name that holds the digest. The tool is not run to check its version, and nothing is built. A subdirectory needs format tar or zip, which this document cannot state. The binary's directory goes on the PATH of the operations, in the order of the list.",
 		})
 		.check(
 			Schema.makeFilter(
