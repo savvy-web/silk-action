@@ -1,0 +1,28 @@
+{
+	"Linux-X64": {
+		"actionlint": {
+			"version": "1.7.12",
+			"url": "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz",
+			"sha256": "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+		},
+		"zig": {
+			"version": "0.17.1",
+			"url": "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz",
+			"subdirectory": "zig-x86_64-linux-0.17.1",
+			"sha256": "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+		}
+	},
+	"macOS-ARM64": {
+		"actionlint": {
+			"version": "1.7.12",
+			"url": "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_darwin_arm64.tar.gz",
+			"sha256": "aba9ced2dee8d27fecca3dc7feb1a7f9a52caefa1eb46f3271ea66b6e0e6953f"
+		},
+		"zig": {
+			"version": "0.17.1",
+			"url": "https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz",
+			"subdirectory": "zig-aarch64-macos-0.17.1",
+			"sha256": "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d"
+		}
+	}
+}
