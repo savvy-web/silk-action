@@ -161,6 +161,15 @@ describe("setup and cache", () => {
 		binary: "tool",
 		...fields,
 	});
+	/** A build entry that decodes, with `fields` laid over it. */
+	const build = (fields: Json): Json => ({
+		kind: "build",
+		name: "kcov",
+		version: "43",
+		build: "make install",
+		check: '"$SILK_TOOL_PREFIX/bin/kcov" --version',
+		...fields,
+	});
 	const withCache = (cache: Json, setup: Json = setupFull): Json => ({ ...valid, setup, cache });
 	const key = (name: string) => ({ _tag: "Key", name }) as const;
 	const index = (at: number) => ({ _tag: "Index", index: at }) as const;
@@ -477,14 +486,101 @@ describe("setup and cache", () => {
 		],
 		[
 			"a download with an unknown key",
+			withSetup({ tools: [download({ probe: "tool --version" })] }),
+			[[key("setup"), key("tools"), index(0), other("probe")]],
+		],
+		[
+			// `check` is a build's field, so the contract spells it and it is shown as a key, but a download has none.
+			"a download with a build's check",
 			withSetup({ tools: [download({ check: "tool --version" })] }),
-			[[key("setup"), key("tools"), index(0), other("check")]],
+			[[key("setup"), key("tools"), index(0), key("check")]],
 		],
 		[
 			"a download named twice",
 			withSetup({ tools: [download({}), { kind: "biome", version: "2.3.14" }, download({ version: "2.0.0" })] }),
 			// The second entry with the name, at its `name`.
 			[[key("setup"), key("tools"), index(2), key("name")]],
+		],
+		// A build, through the whole plan (Review Focus 1): the path names the field that is wrong.
+		[
+			"a build whose path climbs out of its directory",
+			withSetup({ tools: [build({ path: ["../x"] })] }),
+			[[key("setup"), key("tools"), index(0), key("path"), index(0)]],
+		],
+		[
+			"a build whose path is absolute",
+			withSetup({ tools: [build({ path: ["bin", "/usr/bin"] })] }),
+			[[key("setup"), key("tools"), index(0), key("path"), index(1)]],
+		],
+		[
+			"a build whose path holds a line break in the middle",
+			withSetup({ tools: [build({ path: ["a\nb"] })] }),
+			[[key("setup"), key("tools"), index(0), key("path"), index(0)]],
+		],
+		[
+			"a build whose path has a .. segment in the middle",
+			withSetup({ tools: [build({ path: ["a/../b"] })] }),
+			[[key("setup"), key("tools"), index(0), key("path"), index(0)]],
+		],
+		[
+			"a build whose env path climbs out",
+			withSetup({ tools: [build({ env: { HOME_OF: { path: "../x" } } })] }),
+			[[key("setup"), key("tools"), index(0), key("env"), other("HOME_OF"), key("path")]],
+		],
+		[
+			"a build whose env path holds a line break in the middle",
+			withSetup({ tools: [build({ env: { HOME_OF: { path: "a\nb" } } })] }),
+			[[key("setup"), key("tools"), index(0), key("env"), other("HOME_OF"), key("path")]],
+		],
+		[
+			"a build whose env names PATH",
+			withSetup({ tools: [build({ env: { PATH: { value: "/x" } } })] }),
+			[[key("setup"), key("tools"), index(0), key("env"), other("PATH")]],
+		],
+		[
+			"a build whose env names path in lower case",
+			withSetup({ tools: [build({ env: { path: { value: "/x" } } })] }),
+			[[key("setup"), key("tools"), index(0), key("env"), key("path")]],
+		],
+		[
+			"a build whose env names the prefix variable",
+			withSetup({ tools: [build({ env: { SILK_TOOL_PREFIX: { value: "/x" } } })] }),
+			[[key("setup"), key("tools"), index(0), key("env"), other("SILK_TOOL_PREFIX")]],
+		],
+		[
+			"a build whose env has two names that differ only by case",
+			withSetup({ tools: [build({ env: { Foo: { value: "1" }, FOO: { value: "2" } } })] }),
+			[[key("setup"), key("tools"), index(0), key("env"), other("FOO")]],
+		],
+		[
+			"a build with an empty build",
+			withSetup({ tools: [build({ build: "" })] }),
+			[[key("setup"), key("tools"), index(0), key("build")]],
+		],
+		[
+			"a build with no check",
+			withSetup({ tools: [{ kind: "build", name: "a", version: "1", build: "true" }] }),
+			[[key("setup"), key("tools"), index(0), key("check")]],
+		],
+		[
+			"a build with a timeout of 0",
+			withSetup({ tools: [build({ timeoutSeconds: 0 })] }),
+			[[key("setup"), key("tools"), index(0), key("timeoutSeconds")]],
+		],
+		[
+			"a build with an unknown key",
+			withSetup({ tools: [build({ output: "tail" })] }),
+			[[key("setup"), key("tools"), index(0), other("output")]],
+		],
+		[
+			"a build and a download that share a name",
+			withSetup({ tools: [download({ name: "zig" }), build({ name: "zig" })] }),
+			[[key("setup"), key("tools"), index(1), key("name")]],
+		],
+		[
+			"a build named twice",
+			withSetup({ tools: [build({}), build({ version: "44" })] }),
+			[[key("setup"), key("tools"), index(1), key("name")]],
 		],
 		[
 			"more tools than the list may hold",
@@ -583,6 +679,34 @@ describe("setup and cache", () => {
 				}),
 			);
 			assert.strictEqual(plan.setup?.tools?.[1]?.kind, "download");
+		}),
+	);
+
+	it.effect("decodes a plan with a build among the other three kinds, in the order given", () =>
+		Effect.gen(function* () {
+			const plan = yield* decodePlan(
+				withSetup({
+					tools: [
+						build({ path: ["bin"], env: { KCOV_PATH: { path: "bin/kcov" } } }),
+						{ kind: "biome", version: "2.3.14" },
+						download({ name: "actionlint", binary: "actionlint" }),
+						{ kind: "bats", version: "1.14.0" },
+					],
+				}),
+			);
+			assert.deepStrictEqual(
+				plan.setup?.tools?.map((tool) => tool.kind),
+				["build", "biome", "download", "bats"],
+			);
+		}),
+	);
+
+	it.effect("names a refused env's rule in the message, whatever the variable is called", () =>
+		Effect.gen(function* () {
+			const error = yield* Effect.flip(
+				decodePlan(withSetup({ tools: [build({ env: { SILK_TOOL_PREFIX: { value: "/x" } } })] })),
+			);
+			assert.include(String(error), "SILK_TOOL_PREFIX");
 		}),
 	);
 
@@ -904,6 +1028,10 @@ describe("the keys the contract defines", () => {
 			"SetupBiomeConfig",
 			"SetupBats",
 			"SetupBatsLibraries",
+			"SetupDownload",
+			"SetupBuild",
+			"BuildEnvPath",
+			"BuildEnvLiteral",
 			"PlanCache",
 		]) {
 			assert.include(names, expected);

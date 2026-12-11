@@ -11,7 +11,9 @@
  * install, then the tools); the plan never states it. Within the tools the plan does: `tools` is one list, each
  * entry says its `kind`, and the list's order is the order they are set up in and the order of their directories on
  * the `PATH` of the operations. A `download` entry is the plan's own description of a tool (a name, a version, an
- * address, a format and a binary) handed to the kit's tool installer: the action learns no tool's name.
+ * address, a format and a binary) handed to the kit's tool installer: the action learns no tool's name. A `build` entry
+ * is a tool the plan builds with its own commands (what to run, what to check, which directories go on the `PATH` and
+ * which variables the commands get), which the action runs into a directory of its own.
  *
  * The patterns carry the `u` flag so the JSON Schema generator emits them. The
  * rules between fields (what a package manager needs, what an install needs,
@@ -99,6 +101,24 @@ export const SHA256 = /^[0-9a-f]{64}$/u;
 // biome-ignore lint/suspicious/noControlCharactersInRegex: the point of the class is to refuse the control characters.
 export const DOWNLOAD_URL = /^https:\/\/[^\s\\/?#@\u0000-\u001f\u007f]+(?:[/?#][^\s\\\u0000-\u001f\u007f]*)?$/u;
 
+/** The longest `build` or `check` command a `build` tool may carry, in characters. */
+export const MAX_COMMAND_LENGTH = 65536;
+
+/** The most `path` entries a `build` tool may name. */
+export const MAX_PATH_ENTRIES = 32;
+
+/** The most variables a `build` tool's `env` may name. */
+export const MAX_ENV_VARIABLES = 64;
+
+/** The longest variable name a `build` tool's `env` may use, in characters. */
+export const MAX_ENV_NAME_LENGTH = 255;
+
+/** The longest literal value a `build` tool's `env` may give, in characters. */
+export const MAX_ENV_VALUE_LENGTH = 4096;
+
+/** The variable the action gives a `build` tool's `build` and `check`: the directory the tool is built into. A plan's `env` may not name it. */
+export const TOOL_PREFIX_VARIABLE = "SILK_TOOL_PREFIX";
+
 /** The longest `binary` a `download` may name, in characters. */
 export const MAX_BINARY_LENGTH = 255;
 
@@ -123,6 +143,23 @@ const RELATIVE_DIRECTORY = new RegExp(`^(?![A-Za-z]:)${SEGMENT.source}(?:/${SEGM
 
 /** A file name inside a directory: one segment, not `.` or `..`, with no slash, backslash, control character or line separator. */
 const FILE_NAME = new RegExp(`^${SEGMENT.source}$`, "u");
+
+/** A relative directory, as a schema with its own words: {@link RELATIVE_DIRECTORY}, at most {@link MAX_SUBDIRECTORY_LENGTH} characters. */
+const relativeDirectory = (description: string) =>
+	Schema.String.check(Schema.isPattern(RELATIVE_DIRECTORY), Schema.isMaxLength(MAX_SUBDIRECTORY_LENGTH)).annotate({
+		description,
+	});
+
+/**
+ * A variable name in a `build` tool's `env`: 1 to {@link MAX_ENV_NAME_LENGTH} characters, none of them `=` or a NUL, which
+ * no environment can carry. Two further rules (not `PATH` or the prefix variable in any case, and no two names equal
+ * ignoring case) need the whole record and are a check on it.
+ */
+const ENV_NAME = new RegExp(`^[^=\\u0000]{1,${MAX_ENV_NAME_LENGTH}}$`, "u");
+
+/** A literal value in a `build` tool's `env`: no NUL, which no environment can carry. */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: the point of the class is to refuse the NUL.
+const ENV_VALUE = /^[^\u0000]*$/u;
 
 /** The `kind` literal of a tool entry: the word that says which tool the entry is. */
 export const toolKind = <const Kind extends string>(kind: Kind) =>
@@ -353,9 +390,9 @@ export class SetupDownload extends Schema.Class<SetupDownload>("SetupDownload")(
 			description: `The tool's executable: one file name of at most ${MAX_BINARY_LENGTH} characters, with no slash or backslash, not . or .., and no control character (a NUL or a line break among them), DEL, or line or paragraph separator. It is found in the entry, or in its subdirectory, and must be a regular file there.`,
 		}),
 		subdirectory: Schema.optionalKey(
-			Schema.String.check(Schema.isPattern(RELATIVE_DIRECTORY), Schema.isMaxLength(MAX_SUBDIRECTORY_LENGTH)).annotate({
-				description: `The path inside the archive to the directory that holds the binary and goes on the PATH: segments joined by a slash, at most ${MAX_SUBDIRECTORY_LENGTH} characters. A segment is not empty (so no leading, trailing or doubled slash), not . or .., and holds no backslash, no control character (a NUL or a line break among them), no DEL and no line or paragraph separator. The path is relative and has no drive prefix such as C:.`,
-			}),
+			relativeDirectory(
+				`The path inside the archive to the directory that holds the binary and goes on the PATH: segments joined by a slash, at most ${MAX_SUBDIRECTORY_LENGTH} characters. A segment is not empty (so no leading, trailing or doubled slash), not . or .., and holds no backslash, no control character (a NUL or a line break among them), no DEL and no line or paragraph separator. The path is relative and has no drive prefix such as C:.`,
+			),
 		).annotateKey({
 			description:
 				"Only for a tar or a zip: where the binary directory is inside the archive. Its first segment is the archive's wrapper directory and its contents are what is cached, so pkg-1.7.9/bin caches the contents of pkg-1.7.9 and puts the cached bin on the PATH, and pkg-1.7.9 alone puts the cached directory itself on it. Left out means the archive has no wrapper: the binary is at its top.",
@@ -385,13 +422,134 @@ export class SetupDownload extends Schema.Class<SetupDownload>("SetupDownload")(
 		),
 ) {}
 
+/** The two forms of an `env` value that name a place inside the tool's own directory and a literal. */
+export const BuildEnvPath = Schema.Struct({
+	path: relativeDirectory(
+		`A path inside the tool's own directory, joined under it by the action and given to the commands as the variable's value. Relative, at most ${MAX_SUBDIRECTORY_LENGTH} characters: segments joined by a slash, none empty, not . or .., and holding no backslash, no control character (a NUL or a line break among them), no DEL and no line or paragraph separator, and no drive prefix such as C:.`,
+	),
+}).annotate({
+	title: "Build env path",
+	description: "A variable whose value is a path inside the tool's own directory.",
+});
+
+/** An `env` value the commands get as it is. */
+export const BuildEnvLiteral = Schema.Struct({
+	value: Schema.String.check(Schema.isPattern(ENV_VALUE), Schema.isMaxLength(MAX_ENV_VALUE_LENGTH)).annotate({
+		description: `The variable's value, as it is: at most ${MAX_ENV_VALUE_LENGTH} characters, none of them a NUL.`,
+	}),
+}).annotate({
+	title: "Build env value",
+	description: "A variable whose value is given as it is.",
+});
+
+/** One variable a `build` tool's commands get: a path inside the tool's directory, or a literal value. */
+export const BuildEnvValue = Schema.Union([BuildEnvPath, BuildEnvLiteral]).annotate({
+	description:
+		"Exactly one of a path (a place inside the tool's own directory, resolved by the action) and a value (a literal string, passed as it is).",
+});
+
+/** One variable a `build` tool's commands get: a path inside the tool's directory, or a literal value. */
+export type BuildEnvValue = typeof BuildEnvValue.Type;
+
+/** Why a `build` tool's `env` is refused, with the path of the name at fault, or `undefined` when it is not. */
+const unusableEnv = (
+	env: Readonly<Record<string, unknown>>,
+): { readonly path: ReadonlyArray<PropertyKey>; readonly issue: string } | undefined => {
+	const seen = new Map<string, string>();
+	for (const name of Object.keys(env)) {
+		const folded = name.toUpperCase();
+		if (folded === "PATH") return { path: [name], issue: "env may not name PATH, in any case" };
+		if (folded === TOOL_PREFIX_VARIABLE) {
+			return { path: [name], issue: `env may not name ${TOOL_PREFIX_VARIABLE}, in any case: it is the action's own` };
+		}
+		const first = seen.get(folded);
+		if (first !== undefined)
+			return { path: [name], issue: `env names "${first}" and "${name}", which differ only by case` };
+		seen.set(folded, name);
+	}
+	return undefined;
+};
+
+/** The command a `build` tool runs, as a schema: not empty, at most {@link MAX_COMMAND_LENGTH} characters. */
+const buildCommand = (description: string) =>
+	Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(MAX_COMMAND_LENGTH)).annotate({ description });
+
+/**
+ * A tool the plan builds with its own commands: what to run, what to check, and which directories and variables the
+ * commands then get. The action knows no tool by name, and builds into a directory of its own.
+ */
+export class SetupBuild extends Schema.Class<SetupBuild>("SetupBuild")(
+	Schema.Struct({
+		kind: toolKind("build"),
+		name: ToolName.annotate({
+			description:
+				"The tool's name. It appears once in the plan's tools, and names the directory the tool is built into, under a prefix of the action's own.",
+		}),
+		version: ToolVersion,
+		build: buildCommand(
+			`The command that builds the tool, run exactly as an operation's command is (bash --noprofile --norc -eo pipefail -c <build>), so several steps are lines of one script. Not empty, at most ${MAX_COMMAND_LENGTH} characters. It runs in an empty scratch directory, not the workspace, with the action's environment as a command gets it (its inputs, state and credentials removed), the tool's own path and env, and ${TOOL_PREFIX_VARIABLE}, the directory to build into, which exists and is empty. Nothing the rest of setup installed is on its PATH. Its output goes to the log unchanged and the action reads none of it.`,
+		),
+		check: buildCommand(
+			`The command that says the tree is usable: exit code 0 means it is. Run the same way as build, after a build in this run and before a tree found on the runner is used. Name the tool's binary by ${TOOL_PREFIX_VARIABLE}, because the runner image's own PATH may hold another copy of it. Not empty, at most ${MAX_COMMAND_LENGTH} characters.`,
+		),
+		path: Schema.optionalKey(
+			Schema.Array(
+				relativeDirectory(
+					`A directory inside the tool's own directory that goes on the PATH of the operations. Relative: segments joined by a slash, none empty, not . or .., and holding no backslash, no control character (a NUL or a line break among them), no DEL and no line or paragraph separator, and no drive prefix such as C:. At most ${MAX_SUBDIRECTORY_LENGTH} characters.`,
+				),
+			)
+				.annotate({
+					description: `Directories inside the tool's own directory that go on the PATH of the operations, in this order, at the tool's place in the list. At most ${MAX_PATH_ENTRIES}, each once.`,
+				})
+				.check(Schema.isMaxLength(MAX_PATH_ENTRIES), Schema.isUnique()),
+		).annotateKey({
+			description: "Left out means the tool puts nothing on the PATH.",
+		}),
+		env: Schema.optionalKey(
+			Schema.Record(
+				Schema.String.check(Schema.isPattern(ENV_NAME)).annotate({
+					description: `A variable name: 1 to ${MAX_ENV_NAME_LENGTH} characters, none of them = or a NUL.`,
+				}),
+				BuildEnvValue,
+			)
+				.annotate({
+					description: `Variables the operations get, beside the build and the check, each a path inside the tool's own directory or a literal value. At most ${MAX_ENV_VARIABLES}. No name is PATH or ${TOOL_PREFIX_VARIABLE} in any case, and no two names differ only by case. This document cannot state those two rules.`,
+				})
+				.check(
+					Schema.isMaxProperties(MAX_ENV_VARIABLES),
+					Schema.makeFilter(unusableEnv, {
+						description: `No name is PATH or ${TOOL_PREFIX_VARIABLE} in any case, and no two names differ only by case.`,
+					}),
+				),
+		).annotateKey({
+			description:
+				"Left out means the tool adds no variable. An operation's own env wins over a variable named here, in any case.",
+		}),
+		timeoutSeconds: Schema.optionalKey(
+			Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(1)),
+		).annotateKey({
+			description:
+				"Seconds before the build's process tree is killed and setup fails, and, separately, before the check's is. Left out means no deadline, as for the install.",
+		}),
+	}).annotate({
+		title: "Setup build",
+		description: `A tool the plan builds with its own commands: a build, a check and the directories and variables its operations get. The build and the check run on every run that does not find the tool already on the runner. They get ${TOOL_PREFIX_VARIABLE} and the tool's own path and env, and do not get anything the rest of setup installed or the workspace; that is hygiene and reproducibility, not a sandbox, and the plan's commands are trusted. A tool already built on the runner is checked and used, and a tool whose check fails is deleted and built again. Nothing the commands print is read, kept or reported.`,
+	}),
+) {}
+
 /** The kinds of tool the plan's list may name, each at most once. */
 const TOOL_KINDS = ["biome", "bats"] as const;
 
 /** One tool to set up. Its `kind` says which. */
-export const SetupTool = Schema.Union([SetupBiomeVersion, SetupBiomeConfig, SetupBats, SetupDownload]).annotate({
+export const SetupTool = Schema.Union([
+	SetupBiomeVersion,
+	SetupBiomeConfig,
+	SetupBats,
+	SetupDownload,
+	SetupBuild,
+]).annotate({
 	description:
-		"One tool to set up. Its kind says which: biome (at an exact version, or at the version the repository's Biome configuration declares), bats (BATS, with its helper libraries) or download (a tool the plan describes: name, version, address, format and binary).",
+		"One tool to set up. Its kind says which: biome (at an exact version, or at the version the repository's Biome configuration declares), bats (BATS, with its helper libraries), download (a tool the plan describes: name, version, address, format and binary) or build (a tool the plan builds with its own commands).",
 });
 
 /** One tool to set up. Its `kind` says which. */
@@ -423,7 +581,7 @@ const repeated = (
 export const SetupTools = Schema.Array(SetupTool)
 	.annotate({
 		title: "Setup tools",
-		description: `The tools to set up, in this order: the order of the list is the order they are installed and the order of their directories on the PATH of the operations, the first entry first. At least one entry and at most ${MAX_TOOLS}. A biome appears at most once, a bats appears at most once, and a name appears once among the tools that have one (a download). This document cannot state those rules.`,
+		description: `The tools to set up, in this order: the order of the list is the order they are installed and the order of their directories on the PATH of the operations, the first entry first. At least one entry and at most ${MAX_TOOLS}. A biome appears at most once, a bats appears at most once, and a name appears once among the tools that have one (a download or a build). This document cannot state those rules.`,
 	})
 	.check(
 		Schema.isMinLength(1),
@@ -514,7 +672,7 @@ export class PlanSetup extends Schema.Class<PlanSetup>("PlanSetup")(
 		.annotate({
 			title: "Plan setup",
 			description:
-				"What to set up before the operations run, always in this order: runtimes, package manager, install, tools. A part left out is not set up. Every version is exact, except a download's, which is the plan's own text. At least one part is named. The action refuses a plan that breaks a rule between fields, which this document cannot state: a Biome has major version 2 or later, bats-assert and bats-file need bats-support, a tools list names biome at most once and bats at most once and uses each tool name once, a download's subdirectory needs format tar or zip, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity.",
+				"What to set up before the operations run, always in this order: runtimes, package manager, install, tools. A part left out is not set up. Every version is exact, except a download's and a build's, which are the plan's own text. At least one part is named. The action refuses a plan that breaks a rule between fields, which this document cannot state: a Biome has major version 2 or later, bats-assert and bats-file need bats-support, a tools list names biome at most once and bats at most once and uses each tool name once, a download's subdirectory needs format tar or zip, a build's env names neither PATH nor SILK_TOOL_PREFIX in any case and no two names that differ only by case, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity.",
 		})
 		.check(
 			Schema.makeFilter(

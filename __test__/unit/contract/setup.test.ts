@@ -2,9 +2,15 @@ import { assert, describe, it } from "@effect/vitest";
 import { Effect, Schema } from "effect";
 import {
 	BATS_LIBRARIES,
+	BuildEnvValue,
 	EXACT_VERSION,
 	INTEGRITY,
 	MAX_BINARY_LENGTH,
+	MAX_COMMAND_LENGTH,
+	MAX_ENV_NAME_LENGTH,
+	MAX_ENV_VALUE_LENGTH,
+	MAX_ENV_VARIABLES,
+	MAX_PATH_ENTRIES,
 	MAX_READ_NAMESPACES,
 	MAX_SUBDIRECTORY_LENGTH,
 	MAX_TOOLS,
@@ -20,6 +26,7 @@ import {
 	SetupBiome,
 	SetupBiomeConfig,
 	SetupBiomeVersion,
+	SetupBuild,
 	SetupDownload,
 	SetupInstall,
 	SetupPackageManager,
@@ -27,6 +34,7 @@ import {
 	SetupTool,
 	SetupTools,
 	TOOL_NAME,
+	TOOL_PREFIX_VARIABLE,
 	TOOL_VERSION,
 } from "../../../src/contract/setup.js";
 
@@ -54,7 +62,7 @@ const refuses = (schema: Schema.Top, input: unknown) =>
 	});
 
 /** An entry of a kind: the input with its `kind` put in front, a value that is not an object left as it is. */
-const ofKind = (kind: "biome" | "bats" | "download", input: unknown): unknown =>
+const ofKind = (kind: "biome" | "bats" | "download" | "build", input: unknown): unknown =>
 	typeof input === "object" && input !== null && !Array.isArray(input) ? { kind, ...input } : input;
 
 describe("EXACT_VERSION", () => {
@@ -1043,6 +1051,356 @@ describe("SetupTools download", () => {
 	);
 });
 
+describe("SetupBuild", () => {
+	/** The spec's two example tools, written as `build` entries (the kcov and rust of the design, section 20). */
+	const kcov = {
+		name: "kcov",
+		version: "43",
+		build:
+			'sudo apt-get update\nsudo apt-get install -y --no-install-recommends cmake g++\ncurl -fsSL https://github.com/SimonKagstrom/kcov/archive/refs/tags/v43.tar.gz | tar -xz\ncmake -S kcov-43 -B build -DCMAKE_INSTALL_PREFIX="$SILK_TOOL_PREFIX"\nmake -C build -j install',
+		check: '"$SILK_TOOL_PREFIX/bin/kcov" --version',
+		path: ["bin"],
+		env: { KCOV_PATH: { path: "bin/kcov" } },
+	} as const;
+	const rust = {
+		name: "rust",
+		version: "1.92.0",
+		build:
+			"curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.92.0",
+		check: "\"$SILK_TOOL_PREFIX/cargo/bin/rustc\" --version | grep -F 'rustc 1.92.0 '",
+		path: ["cargo/bin"],
+		env: { RUSTUP_HOME: { path: "rustup" }, CARGO_HOME: { path: "cargo" } },
+	} as const;
+	/** The least a build entry says. */
+	const least = { name: "tool", version: "1", build: "true", check: "true" } as const;
+	const decodeBuild = (input: unknown) => decodeStrict(SetupBuild, ofKind("build", input));
+	const refusesBuild = (input: unknown) => refuses(SetupBuild, ofKind("build", input));
+
+	it.effect("decodes the spec's kcov and rust, and keeps what each said", () =>
+		Effect.gen(function* () {
+			const decoded = (yield* decodeBuild(kcov)) as SetupBuild;
+			assert.instanceOf(decoded, SetupBuild);
+			assert.strictEqual(decoded.kind, "build");
+			assert.strictEqual(decoded.name, "kcov");
+			assert.strictEqual(decoded.version, "43");
+			assert.strictEqual(decoded.build, kcov.build);
+			assert.strictEqual(decoded.check, kcov.check);
+			assert.deepStrictEqual([...(decoded.path ?? [])], ["bin"]);
+			assert.deepStrictEqual({ ...decoded.env }, { KCOV_PATH: { path: "bin/kcov" } });
+			assert.isUndefined(decoded.timeoutSeconds);
+			const second = (yield* decodeBuild(rust)) as SetupBuild;
+			assert.deepStrictEqual({ ...second.env }, { RUSTUP_HOME: { path: "rustup" }, CARGO_HOME: { path: "cargo" } });
+		}),
+	);
+
+	it.effect("takes the least an entry may say, with path, env and timeoutSeconds left out", () =>
+		Effect.gen(function* () {
+			const decoded = (yield* decodeBuild(least)) as SetupBuild;
+			assert.isUndefined(decoded.path);
+			assert.isUndefined(decoded.env);
+			assert.isUndefined(decoded.timeoutSeconds);
+		}),
+	);
+
+	it.effect("takes a whole number of seconds of 1 or more, and nothing else", () =>
+		Effect.gen(function* () {
+			for (const timeoutSeconds of [1, 2, 3600, 86400]) {
+				assert.strictEqual(
+					((yield* decodeBuild({ ...least, timeoutSeconds })) as SetupBuild).timeoutSeconds,
+					timeoutSeconds,
+				);
+			}
+			for (const timeoutSeconds of [0, -1, 1.5, 0.5, Number.NaN, Number.POSITIVE_INFINITY, "5", null]) {
+				yield* refusesBuild({ ...least, timeoutSeconds });
+			}
+		}),
+	);
+
+	it.effect("takes a build and a check of exactly the limit, and refuses one more or an empty one", () =>
+		Effect.gen(function* () {
+			yield* decodeBuild({ ...least, build: "a".repeat(MAX_COMMAND_LENGTH), check: "a".repeat(MAX_COMMAND_LENGTH) });
+			yield* refusesBuild({ ...least, build: "a".repeat(MAX_COMMAND_LENGTH + 1) });
+			yield* refusesBuild({ ...least, check: "a".repeat(MAX_COMMAND_LENGTH + 1) });
+			yield* refusesBuild({ ...least, build: "" });
+			yield* refusesBuild({ ...least, check: "" });
+		}),
+	);
+
+	it.effect("refuses a missing build, a missing check and a build or check that is not a string", () =>
+		Effect.gen(function* () {
+			const { build: _build, ...noBuild } = least;
+			const { check: _check, ...noCheck } = least;
+			yield* refusesBuild(noBuild);
+			yield* refusesBuild(noCheck);
+			yield* refusesBuild({ ...least, build: 1 });
+			yield* refusesBuild({ ...least, check: ["true"] });
+			yield* refusesBuild({ ...least, build: null });
+		}),
+	);
+
+	it.effect("takes the name and version rules a download does, and refuses a missing one", () =>
+		Effect.gen(function* () {
+			yield* decodeBuild({ ...least, name: "a".repeat(63), version: "1.2.3-rc.1+build_5" });
+			for (const name of ["", "A", "a b", "a/b", "-a", ".a", "a".repeat(64), "a\n"]) {
+				yield* refusesBuild({ ...least, name });
+			}
+			for (const version of ["", "a b", "1/2", "-1", "1\n", "1".repeat(65)]) {
+				yield* refusesBuild({ ...least, version });
+			}
+			const { name: _name, ...noName } = least;
+			const { version: _version, ...noVersion } = least;
+			yield* refusesBuild(noName);
+			yield* refusesBuild(noVersion);
+		}),
+	);
+
+	it.effect("takes up to the most path entries, each once, and refuses one more or a repeat", () =>
+		Effect.gen(function* () {
+			const many = (count: number) => Array.from({ length: count }, (_, at) => `bin${at}`);
+			yield* decodeBuild({ ...least, path: many(MAX_PATH_ENTRIES) });
+			yield* refusesBuild({ ...least, path: many(MAX_PATH_ENTRIES + 1) });
+			yield* refusesBuild({ ...least, path: ["bin", "bin"] });
+			yield* decodeBuild({ ...least, path: ["bin", "bin2", "sbin/x"] });
+		}),
+	);
+
+	// Review focus 1: a path that leaves the tool's directory, or hides a segment behind a line break.
+	for (const [label, bad] of [
+		["an empty path", ""],
+		["a path that is .", "."],
+		["a path that is ..", ".."],
+		["a path that climbs out", "../x"],
+		["a path that climbs out in the middle", "a/../b"],
+		["a path that climbs out at the end", "a/.."],
+		["an absolute path", "/usr/bin"],
+		["a path with a . segment", "a/./b"],
+		["a path with a leading ./", "./bin"],
+		["a path with a trailing slash", "bin/"],
+		["a path with a doubled slash", "a//b"],
+		["a path with a backslash", "a\\b"],
+		["a backslash that hides a .. segment", "a\\..\\b"],
+		["a drive prefix", "C:bin"],
+		["a drive prefix with a slash", "C:/bin"],
+		["a line break in the middle", "a\nb"],
+		["a line break that hides a .. segment", "a\n/../b"],
+		["a carriage return", "a\rb"],
+		["a NUL", "a\u0000b"],
+		["a tab", "a\tb"],
+		["DEL", "a\u007fb"],
+		["a line separator", "a\u2028b"],
+		["a paragraph separator", "a\u2029b"],
+		["a path longer than the limit", `${"a".repeat(MAX_SUBDIRECTORY_LENGTH)}x`],
+	] as const) {
+		it.effect(`refuses ${label} in path and in an env path`, () =>
+			Effect.gen(function* () {
+				yield* refusesBuild({ ...least, path: [bad] });
+				yield* refusesBuild({ ...least, env: { HOME_OF_TOOL: { path: bad } } });
+			}),
+		);
+	}
+
+	it.effect("takes a path of exactly the limit and one with dots that are not a segment of their own", () =>
+		Effect.gen(function* () {
+			yield* decodeBuild({ ...least, path: ["a".repeat(MAX_SUBDIRECTORY_LENGTH)] });
+			for (const path of ["a..b", "..a", "a..", "...", "bin/.hidden", "pkg/a:b", "ab:c", "cargo/bin"]) {
+				yield* decodeBuild({ ...least, path: [path], env: { X: { path } } });
+			}
+		}),
+	);
+
+	describe("env", () => {
+		it.effect("takes a relative path and a literal value, each strict", () =>
+			Effect.gen(function* () {
+				const decoded = (yield* decodeBuild({
+					...least,
+					env: { A: { path: "lib" }, B: { value: "" }, C: { value: "x y\nz" } },
+				})) as SetupBuild;
+				assert.deepStrictEqual({ ...decoded.env }, { A: { path: "lib" }, B: { value: "" }, C: { value: "x y\nz" } });
+			}),
+		);
+
+		for (const [label, value] of [
+			["a value that holds both path and value", { path: "a", value: "b" }],
+			["an empty value object", {}],
+			["a value with an unknown key", { value: "a", extra: 1 }],
+			["a path with an unknown key", { path: "a", extra: 1 }],
+			["a bare string", "a"],
+			["a number", 1],
+			["null", null],
+			["a path that is not a string", { path: 1 }],
+			["a value that is not a string", { value: 1 }],
+			["a value that holds a NUL", { value: "a\u0000b" }],
+			["a value one character over the limit", { value: "a".repeat(MAX_ENV_VALUE_LENGTH + 1) }],
+		] as const) {
+			it.effect(`refuses ${label}`, () => refusesBuild({ ...least, env: { NAME: value } }));
+		}
+
+		it.effect("takes a value of exactly the limit", () =>
+			decodeBuild({ ...least, env: { A: { value: "a".repeat(MAX_ENV_VALUE_LENGTH) } } }),
+		);
+
+		it.effect("decodes the two forms as the union members they are, and refuses each one's key in the other", () =>
+			Effect.gen(function* () {
+				yield* decodeStrict(BuildEnvValue, { path: "a" });
+				yield* decodeStrict(BuildEnvValue, { value: "a" });
+				yield* refuses(BuildEnvValue, { path: "a", value: "a" });
+				yield* refuses(BuildEnvValue, { path: "../a" });
+			}),
+		);
+
+		for (const [label, name] of [
+			["an empty name", ""],
+			["a name with an =", "A=B"],
+			["a name that is =", "="],
+			["a name with a NUL", "A\u0000B"],
+			["a name of one character over the limit", "A".repeat(MAX_ENV_NAME_LENGTH + 1)],
+			["PATH", "PATH"],
+			["path", "path"],
+			["Path", "Path"],
+			["pAtH", "pAtH"],
+			[TOOL_PREFIX_VARIABLE, TOOL_PREFIX_VARIABLE],
+			["the prefix variable in lower case", TOOL_PREFIX_VARIABLE.toLowerCase()],
+			["the prefix variable in mixed case", "Silk_Tool_Prefix"],
+		] as const) {
+			it.effect(`refuses an env named ${label}`, () => refusesBuild({ ...least, env: { [name]: { value: "x" } } }));
+		}
+
+		it.effect("takes names that only look like the refused ones, and a name of exactly the limit", () =>
+			Effect.gen(function* () {
+				for (const name of [
+					"PATHS",
+					"MY_PATH",
+					"XPATH",
+					"PATH2",
+					"SILK_TOOL_PREFIX2",
+					"SILK_TOOL",
+					"_",
+					"a-b",
+					"A".repeat(MAX_ENV_NAME_LENGTH),
+				]) {
+					yield* decodeBuild({ ...least, env: { [name]: { value: "x" } } });
+				}
+			}),
+		);
+
+		it.effect("refuses two names that differ only by case, and names the rule and the second name", () =>
+			Effect.gen(function* () {
+				const error = yield* Effect.flip(
+					decodeStrict(SetupBuild, ofKind("build", { ...least, env: { Foo: { value: "1" }, FOO: { value: "2" } } })),
+				);
+				assert.isTrue(Schema.isSchemaError(error));
+				assert.include(String(error), "differ only by case");
+				// Names that differ in more than case are fine.
+				yield* decodeBuild({ ...least, env: { Foo: { value: "1" }, FOO2: { value: "2" } } });
+			}),
+		);
+
+		it.effect("takes the most variables a tool may name, and refuses one more", () =>
+			Effect.gen(function* () {
+				const many = (count: number) =>
+					Object.fromEntries(Array.from({ length: count }, (_, at) => [`V${at}`, { value: "x" }]));
+				yield* decodeBuild({ ...least, env: many(MAX_ENV_VARIABLES) });
+				yield* refusesBuild({ ...least, env: many(MAX_ENV_VARIABLES + 1) });
+			}),
+		);
+	});
+
+	it.effect("refuses an unknown key in the tool and a field of another kind", () =>
+		Effect.gen(function* () {
+			yield* refusesBuild({ ...least, extra: 1 });
+			yield* refusesBuild({ ...least, url: "https://example.test/x" });
+			yield* refusesBuild({ ...least, format: "tar" });
+			yield* refusesBuild({ ...least, binary: "tool" });
+			yield* refusesBuild({ ...least, sha256: "a".repeat(64) });
+			yield* refusesBuild({ ...least, source: "config" });
+			yield* refusesBuild({ ...least, libraries: {} });
+			yield* refusesBuild({ ...least, cache: "a" });
+		}),
+	);
+
+	it.effect("refuses what is not an entry of this kind", () =>
+		Effect.gen(function* () {
+			yield* refuses(SetupBuild, { ...least, kind: "download" });
+			yield* refuses(SetupBuild, { ...least, kind: "Build" });
+			yield* refuses(SetupBuild, least);
+			yield* refuses(SetupBuild, null);
+		}),
+	);
+});
+
+describe("SetupTools build", () => {
+	const build = (name: string, fields: Record<string, unknown> = {}) =>
+		({ kind: "build", name, version: "1", build: "true", check: "true", ...fields }) as const;
+	const download = (name: string) =>
+		({
+			kind: "download",
+			name,
+			version: "1.0.0",
+			format: "tar",
+			url: "https://example.test/t.tar.gz",
+			binary: name,
+		}) as const;
+	const biome = { kind: "biome", version: "2.3.14" } as const;
+	const bats = { kind: "bats", version: "1.14.0" } as const;
+
+	it.effect("decodes a build among the other three kinds, each as its own class, in the order given", () =>
+		Effect.gen(function* () {
+			const tools = (yield* decodeStrict(SetupTools, [
+				build("kcov"),
+				biome,
+				download("actionlint"),
+				bats,
+			])) as SetupTools;
+			assert.instanceOf(tools[0], SetupBuild);
+			assert.instanceOf(tools[1], SetupBiomeVersion);
+			assert.instanceOf(tools[2], SetupDownload);
+			assert.instanceOf(tools[3], SetupBats);
+			const last = (yield* decodeStrict(SetupTools, [biome, build("kcov")])) as SetupTools;
+			assert.instanceOf(last[1], SetupBuild);
+		}),
+	);
+
+	it.effect("names the rule and the name when a build is named twice, at the second entry's name", () =>
+		Effect.gen(function* () {
+			const error = yield* Effect.flip(
+				decodeStrict(SetupTools, [build("kcov"), biome, build("kcov", { version: "2" })]),
+			);
+			assert.isTrue(Schema.isSchemaError(error));
+			assert.include(String(error), 'tool "kcov" appears more than once');
+		}),
+	);
+
+	it.effect("refuses a download and a build that share a name, in either order", () =>
+		Effect.gen(function* () {
+			for (const tools of [
+				[download("zig"), build("zig")],
+				[build("zig"), download("zig")],
+			]) {
+				const error = yield* Effect.flip(decodeStrict(SetupTools, tools));
+				assert.include(String(error), 'tool "zig" appears more than once');
+			}
+		}),
+	);
+
+	it.effect("takes two builds with different names, a build named for a kind and as many as a list may hold", () =>
+		Effect.gen(function* () {
+			yield* decodeStrict(SetupTools, [build("one"), build("two")]);
+			yield* decodeStrict(SetupTools, [biome, bats, build("biome"), build("bats")]);
+			yield* decodeStrict(
+				SetupTools,
+				Array.from({ length: MAX_TOOLS }, (_, at) => build(`tool${at}`)),
+			);
+		}),
+	);
+
+	it.effect("a setup that holds only a build is accepted", () =>
+		Effect.gen(function* () {
+			const setup = (yield* decodeStrict(PlanSetup, { tools: [build("kcov")] })) as PlanSetup;
+			assert.instanceOf(setup.tools?.[0], SetupBuild);
+		}),
+	);
+});
+
 describe("PlanCache", () => {
 	it.effect("decodes a write namespace with reads, either alone, and reads only", () =>
 		Effect.gen(function* () {
@@ -1157,6 +1515,45 @@ describe("the generated document", () => {
 		// The stand-in it replaced is gone from every sentence.
 		assert.notInclude(document, "name that holds the digest");
 		assert.notInclude(document, "under a name that holds");
+	});
+
+	it("states a build's patterns and bounds, and the rules it cannot state in words", () => {
+		for (const bound of [
+			`"maxLength":${MAX_COMMAND_LENGTH}`,
+			`"maxItems":${MAX_PATH_ENTRIES}`,
+			`"maxProperties":${MAX_ENV_VARIABLES}`,
+			`"maxLength":${MAX_ENV_VALUE_LENGTH}`,
+			'"uniqueItems":true',
+		]) {
+			assert.include(document, bound);
+		}
+		// The env's name pattern is a key pattern in the document.
+		assert.include(document, `{1,${MAX_ENV_NAME_LENGTH}}`);
+		assert.include(document, "differ only by case");
+		assert.include(document, `No name is PATH or ${TOOL_PREFIX_VARIABLE} in any case`);
+		assert.include(document, "This document cannot state those two rules.");
+		// A build's name is a name among the tools that have one.
+		assert.include(document, "a name appears once among the tools that have one (a download or a build)");
+	});
+
+	it("says what a build and a check run with, that it is hygiene and not a sandbox, and that no deadline is the default", () => {
+		assert.include(document, "do not get anything the rest of setup installed or the workspace");
+		assert.include(document, "that is hygiene and reproducibility, not a sandbox, and the plan's commands are trusted");
+		assert.include(document, "Left out means no deadline, as for the install");
+		assert.include(document, "Name the tool's binary by SILK_TOOL_PREFIX");
+		// Nothing the build's own part says a command cannot do: namespaces and the runner are not a boundary.
+		const parts: Array<string> = [];
+		const walk = (node: unknown): void => {
+			if (Array.isArray(node)) {
+				node.forEach(walk);
+			} else if (node !== null && typeof node === "object") {
+				if ("title" in node && String(node.title).startsWith("Setup build")) parts.push(JSON.stringify(node));
+				Object.values(node).forEach(walk);
+			}
+		};
+		walk(JSON.parse(document));
+		assert.strictEqual(parts.length, 1, "the build's part is found once");
+		assert.notMatch(parts[0] ?? "", /\b(?:cannot (?!state\b)|can not|can never|never can)/u);
 	});
 
 	it("says no wall clock and no auto", () => {

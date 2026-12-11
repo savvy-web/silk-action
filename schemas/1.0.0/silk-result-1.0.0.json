@@ -376,6 +376,55 @@
 										],
 										"additionalProperties": false,
 										"description": "A downloaded tool, set up under this name and version."
+									},
+									{
+										"type": "object",
+										"properties": {
+											"kind": {
+												"type": "string",
+												"enum": [
+													"build"
+												],
+												"description": "The kind of tool: build."
+											},
+											"name": {
+												"type": "string",
+												"pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+												"description": "A tool's name: lower-case letters, digits, dots, underscores and dashes, 1 to 63 characters, starting with a letter or digit."
+											},
+											"version": {
+												"type": "string",
+												"pattern": "^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$",
+												"description": "The version of a tool as the plan spells it: letters, digits, dots, pluses, underscores and dashes, 1 to 64 characters, starting with a letter or digit. It names the tool's entry in the runner's tool cache and is not read as a version."
+											},
+											"origin": {
+												"type": "string",
+												"enum": [
+													"runner",
+													"cache",
+													"build"
+												],
+												"description": "Where the tree the commands got came from: runner (it was already on the runner and passed its check), cache (an entry was restored and passed its check) or build (it was built in this run)."
+											},
+											"cache": {
+												"type": "string",
+												"enum": [
+													"hit",
+													"miss",
+													"off"
+												],
+												"description": "What the cache answered: hit (an entry was restored, even when it then failed its check and was built again), miss (it was asked and gave nothing, or failed) or off (it was not asked: the plan has no cache, or the tree was already on the runner)."
+											}
+										},
+										"required": [
+											"kind",
+											"name",
+											"version",
+											"origin",
+											"cache"
+										],
+										"additionalProperties": false,
+										"description": "A tool the plan builds, set up under this name and version."
 									}
 								]
 							}

@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -18,6 +19,7 @@ import {
 	SetupBatsLibraries,
 	SetupBiomeConfig,
 	SetupBiomeVersion,
+	SetupBuild,
 	SetupDownload,
 	SetupInstall,
 	SetupPackageManager,
@@ -117,6 +119,8 @@ const setUp = (
 		readonly downloadVerified?: boolean;
 		/** Sets `HOME` in the environment to a temp directory the libraries can be installed under. */
 		readonly withHome?: boolean;
+		/** Sets `RUNNER_TOOL_CACHE` in the environment to a temp directory the build tools are built under. */
+		readonly withToolCache?: boolean;
 		/** What the kit says about the integrity check on the package manager it answers. */
 		readonly managerVerified?: boolean;
 		readonly environment?: Record<string, string>;
@@ -174,6 +178,7 @@ const setUp = (
 				}
 			}
 			const home = yield* fs.makeTempDirectoryScoped({ prefix: "silk-setup-home-" });
+			const toolCache = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "silk-setup-toolcache-" }));
 			const calls: Array<ProvisionCall> = [];
 			const fileCalls: Array<ProvisionFileCall> = [];
 			// Every tool provisioned, archive or file, in the order it was asked for: the two lists above cannot say it.
@@ -256,7 +261,11 @@ const setUp = (
 					...context,
 					workspace,
 					tempDirectory,
-					environment: { ...options.environment, ...(options.withHome === true ? { HOME: home } : {}) },
+					environment: {
+						...options.environment,
+						...(options.withHome === true ? { HOME: home } : {}),
+						...(options.withToolCache === true ? { RUNNER_TOOL_CACHE: toolCache } : {}),
+					},
 					...(options.cache === undefined ? {} : { cache: options.cache }),
 				}).pipe(Effect.provide(Layer.mergeAll(installer, cacheLayer, stateLayer, captureLogger(lines)))),
 			);
@@ -285,6 +294,7 @@ const setUp = (
 				stagedDownloads,
 				libraryLoaders,
 				home,
+				toolCache,
 				written,
 				where,
 				requests,
@@ -1684,6 +1694,322 @@ describe("runSetup", () => {
 				});
 				assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
 			}),
+		);
+	});
+
+	describe("a build tool in the list", () => {
+		const SIDE = "/usr/bin:/bin";
+		/** A build tool that writes `f` into its prefix and checks it, with `fields` laid over it. */
+		const buildOf = (name: string, fields: Partial<ConstructorParameters<typeof SetupBuild>[0]> = {}) =>
+			new SetupBuild({
+				kind: "build",
+				name,
+				version: "1",
+				build: 'printf x > "$SILK_TOOL_PREFIX/f"',
+				check: 'test -f "$SILK_TOOL_PREFIX/f"',
+				...fields,
+			});
+		const biomeAt = new SetupBiomeVersion({ kind: "biome", version: "2.3.14" });
+		const batsAlone = new SetupBats({ kind: "bats", version: "1.14.0" });
+		const actionlint = new SetupDownload({
+			kind: "download",
+			name: "actionlint",
+			version: "1.7.9",
+			format: "tar",
+			url: "https://example.test/actionlint.tar.gz",
+			binary: "actionlint",
+		});
+		const prefixIn = (toolCache: string, name: string) => `${toolCache}/silk-build/${name}/1/x64`;
+		/** An environment the commands have a `PATH` in: a build's `bash` is found on it. */
+		const base = { PATH: SIDE };
+
+		it.live("a plan with only a build tool sets up nothing else and answers its directories and variables", () =>
+			Effect.gen(function* () {
+				const kcov = buildOf("kcov", {
+					path: ["bin"],
+					env: { KCOV_PATH: { path: "bin/kcov" }, MODE: { value: "fast" } },
+				});
+				const { exit, calls, fileCalls, managerCalls, toolCache } = yield* setUp(new PlanSetup({ tools: [kcov] }), {
+					withToolCache: true,
+					environment: base,
+				});
+				assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+				if (!Exit.isSuccess(exit)) return;
+				assert.deepStrictEqual(calls, []);
+				assert.deepStrictEqual(fileCalls, []);
+				assert.deepStrictEqual(managerCalls, []);
+				const prefix = prefixIn(toolCache, "kcov");
+				assert.deepStrictEqual(exit.value.pathPrepends, [`${prefix}/bin`]);
+				assert.deepStrictEqual(exit.value.environment, { KCOV_PATH: `${prefix}/bin/kcov`, MODE: "fast" });
+				assert.deepStrictEqual(exit.value.report, {
+					runtimes: [],
+					tools: [{ kind: "build", name: "kcov", version: "1", origin: "build", cache: "off" }],
+				});
+			}),
+		);
+
+		it.live(
+			"goes where the list puts it among all four kinds: PATH, the report and the installers' order follow it",
+			() =>
+				Effect.gen(function* () {
+					const first = buildOf("first", { path: ["bin", "sbin"] });
+					const last = buildOf("last", { path: ["cargo/bin"] });
+					const { exit, order, stagedTool, stagedBats, stagedDownloads, toolCache } = yield* setUp(
+						new PlanSetup({ tools: [first, biomeAt, actionlint, batsAlone, last] }),
+						{ withToolCache: true, environment: base },
+					);
+					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+					if (!Exit.isSuccess(exit)) return;
+					// A build is no call of the kit's installer; the other three are asked in the list's order.
+					assert.deepStrictEqual(order, ["biome", "silk-tool-actionlint", "bats"]);
+					assert.deepStrictEqual(exit.value.pathPrepends, [
+						`${prefixIn(toolCache, "first")}/bin`,
+						`${prefixIn(toolCache, "first")}/sbin`,
+						stagedTool.binDir,
+						binDirOf(stagedDownloads, "silk-tool-actionlint"),
+						stagedBats.binDir,
+						`${prefixIn(toolCache, "last")}/cargo/bin`,
+					]);
+					assert.deepStrictEqual(exit.value.report.tools, [
+						{ kind: "build", name: "first", version: "1", origin: "build", cache: "off" },
+						{ kind: "biome", version: "2.3.14", source: "plan" },
+						{ kind: "download", name: "actionlint", version: "1.7.9", verified: false },
+						{ kind: "bats", version: "1.14.0", libraries: {} },
+						{ kind: "build", name: "last", version: "1", origin: "build", cache: "off" },
+					]);
+				}),
+		);
+
+		it.live(
+			"a later tool's variable wins over an earlier one's, BATS's included, and each is the one the list says",
+			() =>
+				Effect.gen(function* () {
+					const earlier = buildOf("earlier", { env: { SHARED: { value: "earlier" }, ONLY_EARLIER: { value: "1" } } });
+					const later = buildOf("later", { env: { SHARED: { value: "later" } } });
+					const overBats = buildOf("overbats", { env: { BATS_PATH: { value: "/mine/bats" } } });
+					const twoBuilds = yield* setUp(new PlanSetup({ tools: [earlier, later] }), {
+						withToolCache: true,
+						environment: base,
+					});
+					assert.isTrue(Exit.isSuccess(twoBuilds.exit));
+					if (Exit.isSuccess(twoBuilds.exit)) {
+						assert.deepStrictEqual(twoBuilds.exit.value.environment, { SHARED: "later", ONLY_EARLIER: "1" });
+					}
+					const reversed = yield* setUp(new PlanSetup({ tools: [later, earlier] }), {
+						withToolCache: true,
+						environment: base,
+					});
+					if (Exit.isSuccess(reversed.exit)) {
+						assert.strictEqual(reversed.exit.value.environment.SHARED, "earlier");
+					}
+					// BATS's variable is overridden by a build listed after it, and wins over one listed before it.
+					const after = yield* setUp(new PlanSetup({ tools: [batsAlone, overBats] }), {
+						withToolCache: true,
+						environment: base,
+					});
+					assert.isTrue(Exit.isSuccess(after.exit));
+					if (Exit.isSuccess(after.exit)) assert.strictEqual(after.exit.value.environment.BATS_PATH, "/mine/bats");
+					const before = yield* setUp(new PlanSetup({ tools: [overBats, batsAlone] }), {
+						withToolCache: true,
+						environment: base,
+					});
+					assert.isTrue(Exit.isSuccess(before.exit));
+					if (Exit.isSuccess(before.exit)) {
+						assert.strictEqual(before.exit.value.environment.BATS_PATH, `${before.stagedBats.binDir}/bats`);
+					}
+				}),
+		);
+
+		it.live("a second build tool failing leaves the first and the tools before it in the report", () =>
+			Effect.gen(function* () {
+				const second = buildOf("second", { build: "exit 3" });
+				const third = buildOf("third", {
+					build: 'touch "$SIDE_FILE"',
+					env: { SIDE_FILE: { value: "/nonexistent/never" } },
+				});
+				const { exit, toolCache } = yield* setUp(new PlanSetup({ tools: [biomeAt, buildOf("first"), second, third] }), {
+					withToolCache: true,
+					environment: base,
+				});
+				const error = stepErrorOf(exit);
+				assert.strictEqual(error.cause.component, "tools");
+				assert.strictEqual(error.message, "Building second 1 failed: its build command exited with exit code 3.");
+				assert.deepStrictEqual(error.report, {
+					runtimes: [],
+					tools: [
+						{ kind: "biome", version: "2.3.14", source: "plan" },
+						{ kind: "build", name: "first", version: "1", origin: "build", cache: "off" },
+					],
+				});
+				// The third was never started: its directory was not made.
+				assert.isFalse(existsSync(prefixIn(toolCache, "third")));
+			}),
+		);
+
+		it.live("a build failing leaves the runtimes, the manager and the install in the report", () =>
+			Effect.gen(function* () {
+				const setup = new PlanSetup({
+					runtimes: [node],
+					packageManager: new SetupPackageManager({ name: "pnpm", version: "12.10.1" }),
+					install: new SetupInstall({ mode: "frozen", ignoreScripts: true }),
+					tools: [buildOf("broken", { check: "exit 1" })],
+				});
+				const { exit } = yield* setUp(setup, {
+					withToolCache: true,
+					environment: base,
+					managerScript: managerWithInstallScript("12.10.1", ""),
+				});
+				const error = stepErrorOf(exit);
+				assert.strictEqual(error.cause.component, "tools");
+				assert.deepStrictEqual(error.report, {
+					runtimes: [{ name: "node", version: "22.11.0" }],
+					packageManager: { name: "pnpm", version: "12.10.1", verified: false },
+					install: { mode: "frozen", ignoreScripts: true, cache: "off" },
+				});
+			}),
+		);
+
+		describe("an unusable RUNNER_TOOL_CACHE", () => {
+			const withRuntime = (tools: ReadonlyArray<SetupTool>) => new PlanSetup({ runtimes: [node], tools });
+
+			for (const [label, environment] of [
+				["unset", {}],
+				["empty", { RUNNER_TOOL_CACHE: "" }],
+				["relative", { RUNNER_TOOL_CACHE: "toolcache" }],
+			] as const) {
+				it.live(`${label} fails before the first runtime is installed, with nothing finished`, () =>
+					Effect.gen(function* () {
+						const { exit, calls, fileCalls, order } = yield* setUp(withRuntime([buildOf("kcov")]), {
+							environment: { ...base, ...environment },
+						});
+						const error = stepErrorOf(exit);
+						assert.strictEqual(error.cause.component, "tools");
+						assert.include(error.message, "RUNNER_TOOL_CACHE");
+						assert.deepStrictEqual(error.report, { runtimes: [] });
+						assert.deepStrictEqual(order, []);
+						assert.deepStrictEqual(calls, []);
+						assert.deepStrictEqual(fileCalls, []);
+					}),
+				);
+			}
+
+			it.live("is no failure for a plan with no build tool", () =>
+				Effect.gen(function* () {
+					const { exit } = yield* setUp(withRuntime([biomeAt, actionlint]), {
+						environment: { ...base, RUNNER_TOOL_CACHE: "relative" },
+					});
+					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+				}),
+			);
+
+			it.live("is the third and last early check: BATS's HOME and Biome's detection are settled first", () =>
+				Effect.gen(function* () {
+					const libraries = new SetupBats({
+						kind: "bats",
+						version: "1.14.0",
+						libraries: new SetupBatsLibraries({ "bats-support": "0.3.0" }),
+					});
+					// HOME is unset and the tool cache is unusable: HOME's message, whatever the order of the list.
+					for (const tools of [
+						[buildOf("kcov"), libraries],
+						[libraries, buildOf("kcov")],
+					]) {
+						const { exit } = yield* setUp(new PlanSetup({ tools }), { environment: base });
+						assert.notInclude(stepErrorOf(exit).message, "RUNNER_TOOL_CACHE");
+						assert.include(stepErrorOf(exit).message, "HOME");
+					}
+					// Biome has no configuration to read in the empty workspace: its message, not the tool cache's.
+					const detected = new SetupBiomeConfig({ kind: "biome", source: "config" });
+					for (const tools of [
+						[buildOf("kcov"), detected],
+						[detected, buildOf("kcov")],
+					]) {
+						const { exit } = yield* setUp(new PlanSetup({ tools }), { environment: base });
+						assert.notInclude(stepErrorOf(exit).message, "RUNNER_TOOL_CACHE");
+					}
+				}),
+			);
+		});
+
+		it.live(
+			"each build's children see nothing setup installed, none of the store or BATS variables and nothing of another tool",
+			() =>
+				Effect.gen(function* () {
+					const pnpm = new SetupPackageManager({ name: "pnpm", version: "12.10.1" });
+					const record = (name: string) =>
+						buildOf(name, {
+							path: ["bin"],
+							build: 'env > "$SIDE/env-$SILK_NAME"; printf x > "$SILK_TOOL_PREFIX/f"',
+							env: { SILK_NAME: { value: name }, [`${name.toUpperCase()}_VAR`]: { value: "mine" } },
+						});
+					// `SIDE` is the action's own environment, so every child has it.
+					const side = yield* Effect.gen(function* () {
+						const fs = yield* FileSystem.FileSystem;
+						return yield* fs.makeTempDirectory({ prefix: "silk-setup-side-" });
+					}).pipe(Effect.provide(NodeServices.layer));
+					const setup = new PlanSetup({
+						runtimes: [node],
+						packageManager: pnpm,
+						install: new SetupInstall({ mode: "frozen", ignoreScripts: true }),
+						tools: [biomeAt, actionlint, batsAlone, record("alpha"), record("beta")],
+					});
+					const { exit, staged, stagedManager, stagedTool, stagedBats, stagedDownloads, toolCache } = yield* setUp(
+						setup,
+						{
+							withToolCache: true,
+							environment: { ...base, SIDE: side, HOME: "/home/runner" },
+							managerScript: managerWithInstallScript("12.10.1", ""),
+							cache: new PlanCache({ write: "deps", read: [] }),
+							restore: () => ({
+								outcome: "exact",
+								state: Option.none(),
+								matched: Option.none(),
+								problem: Option.none(),
+							}),
+						},
+					);
+					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+					if (!Exit.isSuccess(exit)) return;
+					// The control: the phase did hand the operations the store and BATS variables, so their absence below means something.
+					assert.property(exit.value.environment, "BATS_PATH");
+					assert.property(exit.value.environment, "PNPM_CONFIG_STORE_DIR");
+					const lines = (name: string) => {
+						const text = readFileSync(`${side}/env-${name}`, "utf8");
+						return new Map(
+							text
+								.split("\n")
+								.filter((line) => line.includes("="))
+								.map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)] as const),
+						);
+					};
+					const alpha = lines("alpha");
+					const beta = lines("beta");
+					// The tool's own directory in front of the runner's PATH as the action got it, and nothing setup added.
+					assert.strictEqual(alpha.get("PATH"), `${prefixIn(toolCache, "alpha")}/bin:${SIDE}`);
+					assert.strictEqual(beta.get("PATH"), `${prefixIn(toolCache, "beta")}/bin:${SIDE}`);
+					const installedDirectories = [
+						binDirOf(staged, "node"),
+						stagedManager.binDir,
+						stagedTool.binDir,
+						binDirOf(stagedDownloads, "silk-tool-actionlint"),
+						stagedBats.binDir,
+					];
+					for (const env of [alpha, beta]) {
+						for (const directory of installedDirectories) assert.notInclude(env.get("PATH") ?? "", directory);
+						for (const name of env.keys()) {
+							assert.notMatch(name, /^(BATS_|pnpm_config_|PNPM_CONFIG_|NPM_CONFIG_)/u, `${name} reached a build`);
+						}
+					}
+					// The tool's own, and not another's.
+					assert.strictEqual(alpha.get("ALPHA_VAR"), "mine");
+					assert.strictEqual(alpha.get("SILK_TOOL_PREFIX"), prefixIn(toolCache, "alpha"));
+					assert.isFalse(alpha.has("BETA_VAR"));
+					assert.strictEqual(beta.get("SILK_TOOL_PREFIX"), prefixIn(toolCache, "beta"));
+					assert.isFalse(beta.has("ALPHA_VAR"), "the second tool saw the first's variable");
+					assert.notInclude(beta.get("PATH") ?? "", prefixIn(toolCache, "alpha"));
+					// SILK_TOOL_PREFIX is for the tool's own commands, not for the operations.
+					assert.notProperty(exit.value.environment, "SILK_TOOL_PREFIX");
+				}),
 		);
 	});
 });

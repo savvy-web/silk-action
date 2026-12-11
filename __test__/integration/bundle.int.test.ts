@@ -1157,6 +1157,99 @@ describe("dist/ run as the runner runs it", () => {
 			}
 		}, 30_000);
 
+		// A tool the plan builds, through the built bundle: the commands run for real in the run's own tool cache, the
+		// operation reads the file the build wrote through the variable the tool declared, and finds its binary on the PATH.
+		it("a build tool is built into the tool cache, and an operation finds its binary and its variable", async () => {
+			const plan = withSetup(
+				{
+					tools: [
+						{
+							kind: "build",
+							name: "kcov",
+							version: "43",
+							build:
+								'mkdir -p "$SILK_TOOL_PREFIX/bin"; printf "#!/bin/sh\\necho kcov-43\\n" > "$SILK_TOOL_PREFIX/bin/kcov"; chmod +x "$SILK_TOOL_PREFIX/bin/kcov"',
+							check: '"$SILK_TOOL_PREFIX/bin/kcov" | grep -q kcov-43',
+							path: ["bin"],
+							env: { KCOV_PATH: { path: "bin/kcov" } },
+						},
+					],
+				},
+				[
+					{ id: "variable", command: 'printf "VAR=%s\\n" "$KCOV_PATH"' },
+					{ id: "found", command: 'printf "FOUND=%s\\n" "$(command -v kcov)"' },
+					{ id: "run", command: "kcov" },
+					{ id: "prefix", command: `printf 'PREFIX-COUNT=%s\\n' "$(env | grep -c '^SILK_TOOL_PREFIX=')"` },
+				],
+			);
+			const run = await runBundleAsync({ distDir, inputs: runnerInputs({ plan: JSON.stringify(plan) }) });
+			assert.strictEqual(run.main.status, 0, run.main.stdout + run.main.stderr);
+			const result = await resultOf(run, "a build tool");
+			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:success", "operations:success"]);
+			assert.deepStrictEqual(result.setup, {
+				runtimes: [],
+				tools: [{ kind: "build", name: "kcov", version: "43", origin: "build", cache: "off" }],
+			});
+			assert.include(run.main.stdout, "Set up kcov 43 (built)");
+			const lines = linesOf(run.main.stdout);
+			const variable = lines.find((line) => line.startsWith("VAR="));
+			assert.match(
+				variable ?? "",
+				/^VAR=.*[\\/]toolcache[\\/]silk-build[\\/]kcov[\\/]43[\\/]x64[\\/]bin[\\/]kcov$/u,
+				run.main.stdout,
+			);
+			// The binary a command finds is the one in that variable, and it ran.
+			assert.strictEqual(
+				lines.find((line) => line.startsWith("FOUND=")),
+				`FOUND=${(variable ?? "").slice("VAR=".length)}`,
+			);
+			assert.include(lines, "kcov-43");
+			// Only the tool's own commands get the prefix.
+			assert.include(lines, "PREFIX-COUNT=0");
+			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+		}, 30_000);
+
+		it("a build tool whose path leaves its directory is refused with the plan, at the entry's own field", async () => {
+			for (const path of [["../x"], ["/usr/bin"], ["a\nb"]]) {
+				const plan = withSetup(
+					{ tools: [{ kind: "build", name: "kcov", version: "43", build: "true", check: "true", path }] },
+					[{ id: "one", command: "echo one" }],
+				);
+				const run = await runBundleAsync({ distDir, inputs: runnerInputs({ plan: JSON.stringify(plan) }) });
+				assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
+				const errors = linesOf(run.main.stdout).filter((line) => line.startsWith("::error::"));
+				assert.strictEqual(errors.length, 1, run.main.stdout);
+				assert.include(errors[0] ?? "", "The plan is not valid at setup.tools.0.path.0.");
+				const result = await resultOf(run, "a build with a path that leaves its directory");
+				assert.deepStrictEqual(phasesOf(result), ["plan:failure"]);
+			}
+		}, 30_000);
+
+		it("a build tool with an unusable RUNNER_TOOL_CACHE fails setup before any runtime is installed", async () => {
+			const plan = withSetup(
+				{
+					// The node is not in the (empty) tool cache: a check that ran after the runtimes would try to download it.
+					runtimes: [{ name: "node", version: "22.11.0" }],
+					tools: [{ kind: "build", name: "kcov", version: "43", build: "true", check: "true" }],
+				},
+				[{ id: "one", command: "echo one" }],
+			);
+			const run = await runBundleAsync({
+				distDir,
+				inputs: runnerInputs({ plan: JSON.stringify(plan) }),
+				runner: { RUNNER_TOOL_CACHE: "" },
+			});
+			assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
+			const result = await resultOf(run, "a build tool, no tool cache");
+			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:failure"]);
+			assert.deepStrictEqual(result.setup, { runtimes: [] });
+			const errors = linesOf(run.main.stdout).filter((line) => line.startsWith("::error::"));
+			assert.strictEqual(errors.length, 1);
+			assert.include(errors[0] ?? "", "RUNNER_TOOL_CACHE");
+			assert.notInclude(run.main.stdout, "$ echo one");
+			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+		}, 30_000);
+
 		// Without a usable HOME the libraries have nowhere to go: the built bundle refuses before any request, and a plan
 		// that names no library needs no HOME at all.
 		it("bats libraries with no HOME fail setup with the fixed message, before anything is requested", async () => {

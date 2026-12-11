@@ -10,10 +10,11 @@
  *
  * The action owns the order of the components: runtimes, then the package manager, then the
  * install, then the tools. The plan never states it. Within the tools the plan's list is the order, for setting up
- * and for the `PATH`. A part the plan leaves out is not set up. Two things a
+ * and for the `PATH`. A part the plan leaves out is not set up. Three things a
  * plan can fail on with nothing downloaded are settled before the first runtime, in this fixed order whatever the
  * list's: the `HOME` for BATS libraries, then the version of a `biome` entry that says `{ kind: "biome", source: "config" }`, which is read
- * from the commit as checked out and installed later, in its place in the list.
+ * from the commit as checked out and installed later, in its place in the list, then the `RUNNER_TOOL_CACHE` a `build`
+ * tool is built under (`buildRoot`, asked only for a plan that has one).
  *
  * The runtimes component installs each runtime in plan order through
  * `installRuntime` (`setup/runtimes.ts`): the tool cache first, a download on a
@@ -25,7 +26,7 @@
  * package manager's store restored first (`setup/dependency-cache.ts`) and the install
  * told where the store is ({@link runSetup}); `post` saves it afterwards. The tools
  * follow the install, one at a time in the plan's order (Biome through `setup/biome.ts`, BATS through
- * `setup/bats.ts`, a download through `setup/download.ts`), so a tool is never on the `PATH` of the install itself.
+ * `setup/bats.ts`, a download through `setup/download.ts`, a build through `setup/build-tool.ts`), so a tool is never on the `PATH` of the install itself.
  *
  * **The cache degrades to a warning and never fails the phase.** A backend that cannot
  * be reached, a lockfile that cannot be read, a `HOME` that is not set and state that
@@ -49,17 +50,19 @@ import type { FileSystem, Path } from "effect";
 import { Data, Effect, Option, Result } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 import type { RunResult } from "../contract/result.js";
-import type { PlanCache, PlanSetup, SetupBats, SetupDownload, SetupInstall } from "../contract/setup.js";
+import type { PlanCache, PlanSetup, SetupBats, SetupBuild, SetupDownload, SetupInstall } from "../contract/setup.js";
 import { formatCacheProblem, formatCacheRestored, formatCacheStateUnsaved, formatCacheUnlocated } from "../format.js";
 import type { InstalledBats } from "../setup/bats.js";
 import { installBats, libraryRoot, namedLibraries } from "../setup/bats.js";
 import type { BiomeChoice, InstalledBiome } from "../setup/biome.js";
 import { chooseBiome, installBiomeAt } from "../setup/biome.js";
+import type { BuiltTool } from "../setup/build-tool.js";
+import { buildRoot, installBuild } from "../setup/build-tool.js";
 import type { CacheOutcome } from "../setup/dependency-cache.js";
 import { DependencyCache, DependencyCacheState, storeDirectory } from "../setup/dependency-cache.js";
 import type { InstalledDownload } from "../setup/download.js";
 import { installDownload } from "../setup/download.js";
-import { SetupError } from "../setup/error.js";
+import { SetupError, toolsFailed } from "../setup/error.js";
 import type { Host } from "../setup/host.js";
 import { hostOf } from "../setup/host.js";
 import { installDependencies } from "../setup/install.js";
@@ -188,13 +191,19 @@ interface InstallState {
 type InstalledTool =
 	| ({ readonly kind: "biome" } & InstalledBiome)
 	| ({ readonly kind: "bats" } & InstalledBats)
-	| ({ readonly kind: "download" } & InstalledDownload);
+	| ({ readonly kind: "download" } & InstalledDownload)
+	| ({ readonly kind: "build" } & BuiltTool);
 
 /** A tool of the plan's list with whatever had to be settled before anything was downloaded: Biome's version. */
 type PreparedTool =
 	| { readonly kind: "biome"; readonly choice: BiomeChoice }
 	| { readonly kind: "bats"; readonly tool: SetupBats }
-	| { readonly kind: "download"; readonly tool: SetupDownload };
+	| { readonly kind: "download"; readonly tool: SetupDownload }
+	| { readonly kind: "build"; readonly tool: SetupBuild };
+
+/** The directories a finished tool puts on the `PATH` of the commands, in its own order: its `binDir`, or each `path` a build tool declared. */
+const pathsOfTool = (tool: InstalledTool): ReadonlyArray<string> =>
+	tool.kind === "build" ? tool.pathPrepends : [tool.binDir];
 
 /** What a finished tool says in the report: its kind and what the plan can check it by, never where it is. */
 const reportOfTool = (tool: InstalledTool): NonNullable<SetupReport["tools"]>[number] => {
@@ -205,6 +214,8 @@ const reportOfTool = (tool: InstalledTool): NonNullable<SetupReport["tools"]>[nu
 			return { kind: "bats", version: tool.version, libraries: tool.libraries };
 		case "download":
 			return { kind: "download", name: tool.name, version: tool.version, verified: tool.verified };
+		case "build":
+			return { kind: "build", name: tool.name, version: tool.version, origin: tool.origin, cache: tool.cache };
 	}
 };
 
@@ -352,6 +363,8 @@ export const runSetup = (
 						return Effect.succeed({ kind: "bats", tool });
 					case "download":
 						return Effect.succeed({ kind: "download", tool });
+					case "build":
+						return Effect.succeed({ kind: "build", tool });
 					case "biome":
 						return chooseBiome(tool, context.workspace).pipe(
 							Effect.map((choice): PreparedTool => ({ kind: "biome", choice })),
@@ -360,6 +373,11 @@ export const runSetup = (
 				}
 			},
 		);
+		// The third and last of the early checks: a plan that builds a tool needs a tool cache to build it in, settled
+		// before a runtime is downloaded.
+		const buildRootPath = (setup.tools ?? []).some((tool) => tool.kind === "build")
+			? yield* Effect.fromResult(buildRoot(context.environment)).pipe(Effect.mapError((cause) => stopped(cause)))
+			: undefined;
 		for (const runtime of setup.runtimes ?? []) {
 			installed.push(
 				yield* installRuntime(runtime, context.host, context.environment, context.tempDirectory).pipe(
@@ -460,12 +478,30 @@ export const runSetup = (
 						...(yield* installDownload(step.tool, toolContext).pipe(Effect.mapError(failedWith))),
 					});
 					break;
+				case "build":
+					// The early check settled the root for every plan that has a build tool; this is the invariant.
+					if (buildRootPath === undefined) {
+						return yield* Effect.fail(
+							failedWith(toolsFailed("Cannot build the plan's tools: no place to build them was settled.")),
+						);
+					}
+					tools.push({
+						kind: "build",
+						...(yield* installBuild(step.tool, { ...toolContext, root: buildRootPath }).pipe(
+							Effect.mapError(failedWith),
+						)),
+					});
+					break;
 			}
 		}
-		const bats = tools.find((tool) => tool.kind === "bats");
+		// In the order of the plan's list, so a later tool's variable wins over an earlier one's.
+		const environment: Record<string, string> = { ...afterInstall?.environment };
+		for (const tool of tools) {
+			if (tool.kind === "bats" || tool.kind === "build") Object.assign(environment, tool.environment);
+		}
 		return {
 			report: reportOf(installed, manager, finishedInstall, tools),
-			pathPrepends: withTools(tools.map(({ binDir }) => binDir)),
-			environment: { ...afterInstall?.environment, ...bats?.environment },
+			pathPrepends: withTools(tools.flatMap(pathsOfTool)),
+			environment,
 		};
 	});

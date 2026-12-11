@@ -254,6 +254,60 @@ describe("RunResult setup", () => {
 		}),
 	);
 
+	it.effect("reports a build by its name, version, origin and cache, in the order it finished", () =>
+		Effect.gen(function* () {
+			const biome = { kind: "biome", version: "2.3.14", source: "plan" };
+			for (const built of [
+				{ kind: "build", name: "kcov", version: "43", origin: "build", cache: "off" },
+				{ kind: "build", name: "kcov", version: "43", origin: "runner", cache: "off" },
+				{ kind: "build", name: "kcov", version: "43", origin: "cache", cache: "hit" },
+				{ kind: "build", name: "kcov", version: "43", origin: "build", cache: "miss" },
+				{ kind: "build", name: "kcov", version: "43", origin: "build", cache: "hit" },
+			]) {
+				for (const tools of [[built], [biome, built], [built, biome]]) {
+					const withTools = { ...example, setup: { runtimes: [], tools } };
+					const decoded = yield* decodeStrict(withTools);
+					assert.deepStrictEqual(
+						decoded.setup?.tools?.map((tool) => tool.kind),
+						tools.map((tool) => tool.kind),
+					);
+					const encoded = yield* Schema.encodeUnknownEffect(RunResult)(decoded);
+					assert.deepStrictEqual(JSON.parse(JSON.stringify(encoded)), withTools);
+				}
+			}
+		}),
+	);
+
+	it.effect("refuses a build report that says more, less or something else", () =>
+		Effect.gen(function* () {
+			const build = (fields: Record<string, unknown>) => ({
+				...setupExample,
+				tools: [{ kind: "build", ...fields }],
+			});
+			const complete: Record<string, string> = { name: "kcov", version: "43", origin: "build", cache: "off" };
+			yield* decodeStrict({ ...example, setup: build(complete) });
+			for (const missing of ["name", "version", "origin", "cache"]) {
+				const { [missing]: _left, ...rest } = complete;
+				yield* refuse(build(rest));
+			}
+			yield* refuse(build({ ...complete, origin: "auto" }));
+			yield* refuse(build({ ...complete, origin: "restored" }));
+			yield* refuse(build({ ...complete, origin: "Build" }));
+			yield* refuse(build({ ...complete, cache: "exact" }));
+			yield* refuse(build({ ...complete, cache: "partial" }));
+			yield* refuse(build({ ...complete, cache: true }));
+			yield* refuse(build({ ...complete, name: "KCOV" }));
+			yield* refuse(build({ ...complete, name: "a/b" }));
+			yield* refuse(build({ ...complete, version: "4 3" }));
+			// Nothing a command or a build wrote, and nothing of what the plan carried.
+			yield* refuse(build({ ...complete, verified: false }));
+			yield* refuse(build({ ...complete, output: "x" }));
+			yield* refuse(build({ ...complete, build: "make" }));
+			yield* refuse(build({ ...complete, prefix: "/opt/x" }));
+			yield* refuse(build({ ...complete, path: ["bin"] }));
+		}),
+	);
+
 	it.effect("says whether a download was verified: a boolean, and nothing else is accepted in its place", () =>
 		Effect.gen(function* () {
 			const download = (fields: Record<string, unknown>) => ({
@@ -443,12 +497,14 @@ describe("RunResult setup", () => {
 			"setup.packageManager.version",
 			"setup.runtimes[].name",
 			"setup.runtimes[].version",
+			"setup.tools[].cache",
 			"setup.tools[].kind",
 			"setup.tools[].libraries.bats-assert",
 			"setup.tools[].libraries.bats-file",
 			"setup.tools[].libraries.bats-mock",
 			"setup.tools[].libraries.bats-support",
 			"setup.tools[].name",
+			"setup.tools[].origin",
 			"setup.tools[].source",
 			"setup.tools[].version",
 		]);

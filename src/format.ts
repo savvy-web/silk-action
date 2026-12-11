@@ -57,6 +57,13 @@ export const formatPlanResolved = (planId: string, operations: number): string =
  */
 export const formatCheckedOut = (ref: string, sha: string): string => `Checked out ${ref} at ${sha}`;
 
+/** How a built tool's tree is said to have come, in the setup headline. */
+const BUILD_ORIGINS = {
+	runner: "found on the runner",
+	cache: "restored",
+	build: "built",
+} as const;
+
 /** One finished tool, as the setup headline names it. */
 const formatTool = (tool: NonNullable<NonNullable<RunResult["setup"]>["tools"]>[number]): string => {
 	switch (tool.kind) {
@@ -68,6 +75,8 @@ const formatTool = (tool: NonNullable<NonNullable<RunResult["setup"]>["tools"]>[
 		}
 		case "download":
 			return `${tool.name} ${tool.version}`;
+		case "build":
+			return `${tool.name} ${tool.version} (${BUILD_ORIGINS[tool.origin]})`;
 	}
 };
 

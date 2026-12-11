@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -27,6 +28,7 @@ import {
 	PlanSetup,
 	SetupBats,
 	SetupBiomeVersion,
+	SetupBuild,
 	SetupInstall,
 	SetupPackageManager,
 	SetupRuntime,
@@ -1251,6 +1253,157 @@ describe("program", () => {
 					);
 				}),
 			);
+		});
+
+		describe("with a build tool", () => {
+			/** A tool that builds a script into its prefix, and a check that runs it. */
+			const KCOV = new SetupBuild({
+				kind: "build",
+				name: "kcov",
+				version: "43",
+				build:
+					'mkdir -p "$SILK_TOOL_PREFIX/bin"; printf "#!/bin/sh\\necho kcov-43\\n" > "$SILK_TOOL_PREFIX/bin/kcov"; chmod +x "$SILK_TOOL_PREFIX/bin/kcov"',
+				check: '"$SILK_TOOL_PREFIX/bin/kcov" | grep -q kcov-43',
+				path: ["bin"],
+				env: { KCOV_PATH: { path: "bin/kcov" } },
+			});
+			const SETUP_KCOV = new PlanSetup({ tools: [KCOV] });
+
+			/** A run whose one operation records what it saw: its `PATH`, the tool's variable and what `kcov` prints. */
+			const runWithBuild = (
+				setup: PlanSetup,
+				options: { readonly toolCache?: "empty" | "relative"; readonly operationEnv?: Record<string, string> } = {},
+			) =>
+				Effect.scoped(
+					Effect.gen(function* () {
+						const fs = yield* FileSystem.FileSystem;
+						const out = yield* fs.makeTempDirectoryScoped({ prefix: "silk-program-out-" });
+						const toolCache = yield* fs.realPath(
+							yield* fs.makeTempDirectoryScoped({ prefix: "silk-program-toolcache-" }),
+						);
+						const command = `printf '%s' "$PATH" > '${out}/path'; printf '%s' "\${KCOV_PATH-unset}" > '${out}/var'; printf '%s' "\${kcov_path-unset}" > '${out}/lower'; kcov > '${out}/ran'`;
+						const run = yield* runProgram({
+							plan: planOf(
+								[
+									new RunOperation({
+										kind: "run",
+										id: "a",
+										name: "Name of a",
+										command,
+										...(options.operationEnv === undefined ? {} : { env: options.operationEnv }),
+									}),
+									op("b", "true"),
+								],
+								{ setup },
+							),
+							runner: {
+								// The kit's test environment defaults the variable, and "" is how a test leaves one unset.
+								RUNNER_TOOL_CACHE:
+									options.toolCache === "empty" ? "" : options.toolCache === "relative" ? "toolcache" : toolCache,
+							},
+						});
+						const read = (file: string) =>
+							fs.readFileString(`${out}/${file}`).pipe(Effect.orElseSucceed(() => undefined));
+						return {
+							...run,
+							toolCache,
+							path: yield* read("path"),
+							variable: yield* read("var"),
+							lower: yield* read("lower"),
+							ran: yield* read("ran"),
+						};
+					}),
+				).pipe(Effect.provide(NodeServices.layer));
+
+			it.live("builds the tool, puts its directory first on the operations' PATH and gives them its variable", () =>
+				Effect.gen(function* () {
+					const { exit, toolCache, path, variable, ran, outputs } = yield* runWithBuild(SETUP_KCOV);
+					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+					const prefix = `${toolCache}/silk-build/kcov/43/x64`;
+					assert.strictEqual(path?.split(":")[0], `${prefix}/bin`);
+					assert.strictEqual(variable, `${prefix}/bin/kcov`);
+					assert.strictEqual(ran, "kcov-43\n");
+					assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "setup:success", "operations:success"]);
+				}),
+			);
+
+			it.live("the final result, the interim result after setup, the event and the headline carry the tool", () =>
+				Effect.gen(function* () {
+					const { outputs, events, lines } = yield* runWithBuild(SETUP_KCOV);
+					const expected: NonNullable<RunResult["setup"]> = {
+						runtimes: [],
+						tools: [{ kind: "build", name: "kcov", version: "43", origin: "build", cache: "off" }],
+					};
+					assert.deepStrictEqual(resultPayload(outputs).setup, expected);
+					assert.deepStrictEqual(resultPayload(outputs, 2).setup, expected);
+					assert.strictEqual(resultPayload(outputs, 2).conclusion, "failure");
+					const finished = events.find((event) => event.type === "run-finished");
+					assert.isTrue(finished?.type === "run-finished");
+					if (finished?.type === "run-finished") assert.deepStrictEqual(finished.result.setup, expected);
+					assert.isTrue(lines.some((line) => line.level === "Info" && line.message === "Set up kcov 43 (built)"));
+				}),
+			);
+
+			it.live("an operation's own env wins over the tool's variable, in any case, and removes it", () =>
+				Effect.gen(function* () {
+					const { exit, variable, lower } = yield* runWithBuild(SETUP_KCOV, { operationEnv: { kcov_path: "mine" } });
+					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+					assert.strictEqual(
+						variable,
+						"unset",
+						"the tool's variable stayed beside the operation's own, in another case",
+					);
+					assert.strictEqual(lower, "mine");
+					const same = yield* runWithBuild(SETUP_KCOV, { operationEnv: { KCOV_PATH: "exact" } });
+					assert.strictEqual(same.variable, "exact");
+				}),
+			);
+
+			it.live(
+				"a build that fails fails setup: the result is published, every operation is skipped, one event is sent",
+				() =>
+					Effect.gen(function* () {
+						const broken = new SetupBuild({
+							kind: "build",
+							name: "broken",
+							version: "1",
+							build: "exit 3",
+							check: "true",
+						});
+						const { exit, outputs, events, ran } = yield* runWithBuild(new PlanSetup({ tools: [broken] }));
+						const error = failureOf(exit);
+						assert.instanceOf(error, SetupStepError);
+						if (error instanceof SetupStepError) {
+							assert.strictEqual(error.cause.component, "tools");
+							assert.strictEqual(error.message, "Building broken 1 failed: its build command exited with exit code 3.");
+						}
+						assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "setup:failure"]);
+						assert.deepStrictEqual(resultPayload(outputs).setup, { runtimes: [] });
+						assert.deepStrictEqual(
+							resultPayload(outputs).operations.map((operation) => `${operation.id}:${operation.conclusion}`),
+							["a:skipped", "b:skipped"],
+						);
+						assert.isUndefined(ran);
+						assert.deepStrictEqual(
+							events.map((event) => event.type),
+							["run-finished"],
+						);
+					}),
+			);
+
+			for (const toolCache of ["empty", "relative"] as const) {
+				it.live(`a RUNNER_TOOL_CACHE that is ${toolCache} fails setup before anything is built`, () =>
+					Effect.gen(function* () {
+						const { exit, outputs, toolCache: unused } = yield* runWithBuild(SETUP_KCOV, { toolCache });
+						const error = failureOf(exit);
+						assert.instanceOf(error, SetupStepError);
+						if (error instanceof SetupStepError) assert.include(error.message, "RUNNER_TOOL_CACHE");
+						assert.deepStrictEqual(phaseSummary(outputs), ["plan:success", "setup:failure"]);
+						assert.deepStrictEqual(resultPayload(outputs).setup, { runtimes: [] });
+						assert.isFalse(existsSync(`${unused}/silk-build`));
+					}),
+				);
+			}
 		});
 
 		describe("with an install", () => {

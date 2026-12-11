@@ -137,6 +137,19 @@ const SetupResult = Schema.Struct({
 							"True only when the plan gave a sha256 and the download was checked against it: a fresh download that hashed to it, or a tool-cache entry whose record holds it. False when the plan gave none. The record is a note of what was verified when the entry was installed, not a re-hash, and anything that can write the runner's tool cache can forge it.",
 					}),
 				}).annotate({ description: "A downloaded tool, set up under this name and version." }),
+				Schema.Struct({
+					kind: toolKind("build"),
+					name: ToolName,
+					version: ToolVersion,
+					origin: Schema.Literals(["runner", "cache", "build"]).annotate({
+						description:
+							"Where the tree the commands got came from: runner (it was already on the runner and passed its check), cache (an entry was restored and passed its check) or build (it was built in this run).",
+					}),
+					cache: Schema.Literals(["hit", "miss", "off"]).annotate({
+						description:
+							"What the cache answered: hit (an entry was restored, even when it then failed its check and was built again), miss (it was asked and gave nothing, or failed) or off (it was not asked: the plan has no cache, or the tree was already on the runner).",
+					}),
+				}).annotate({ description: "A tool the plan builds, set up under this name and version." }),
 			]),
 		)
 			.annotate({

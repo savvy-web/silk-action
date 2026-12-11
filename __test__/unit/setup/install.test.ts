@@ -2,8 +2,8 @@ import { chmodSync, existsSync, readdirSync } from "node:fs";
 import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
 import type { Layer, Scope } from "effect";
-import { Cause, Duration, Effect, Exit, Fiber, FileSystem, Option, Stream } from "effect";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { Cause, Duration, Effect, Exit, Fiber, FileSystem, Option } from "effect";
+import type { ChildProcess } from "effect/process";
 import { SetupInstall } from "../../../src/contract/setup.js";
 import { formatCommandLine } from "../../../src/format.js";
 import { SetupError } from "../../../src/setup/error.js";
@@ -14,7 +14,7 @@ import type { LogLine } from "../../utils/doubles.js";
 import { captureLogger } from "../../utils/doubles.js";
 import { stageManager } from "../../utils/package-manager.js";
 import { stageRuntime } from "../../utils/runtimes.js";
-import { expectShared, recording as recordingSpawner } from "../../utils/spawner.js";
+import { capturingOutput, expectShared, recording as recordingSpawner } from "../../utils/spawner.js";
 
 const frozen = new SetupInstall({ mode: "frozen", ignoreScripts: false });
 const update = new SetupInstall({ mode: "update", ignoreScripts: false });
@@ -73,43 +73,6 @@ const recording = (out: string, rest = ""): string =>
 		`/usr/bin/env > '${out}/env'`,
 		rest,
 	].join("\n");
-
-/**
- * Runs `effect` with each command it spawns having its stdout and stderr piped instead of inherited, and read: what the
- * child printed goes here and not to the test run's own output, and the test can say it was printed.
- */
-const capturingOutput = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-	Effect.gen(function* () {
-		const real = yield* ChildProcessSpawner.ChildProcessSpawner;
-		// The test's own scope: the readers outlive the child's, so what it wrote just before it exited is still read.
-		const outer = yield* Effect.scope;
-		const captured: { stdout: string; stderr: string } = { stdout: "", stderr: "" };
-		const spawner = ChildProcessSpawner.make((command) =>
-			Effect.gen(function* () {
-				assert.strictEqual(command._tag, "StandardCommand");
-				if (command._tag !== "StandardCommand") throw new Error("unreachable");
-				const handle = yield* real.spawn(
-					ChildProcess.make(command.command, command.args, { ...command.options, stdout: "pipe", stderr: "pipe" }),
-				);
-				const read = (stream: "stdout" | "stderr") =>
-					handle[stream].pipe(
-						Stream.decodeText(),
-						Stream.runForEach((text) =>
-							Effect.sync(() => {
-								captured[stream] += text;
-							}),
-						),
-					);
-				yield* Effect.forkIn(read("stdout"), outer);
-				yield* Effect.forkIn(read("stderr"), outer);
-				return handle;
-			}),
-		);
-		const exit = yield* Effect.exit(
-			effect.pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)),
-		);
-		return { exit, captured };
-	});
 
 /** Runs a test body in a scope with the real Node services. */
 const live = <A, E>(effect: Effect.Effect<A, E, Scope.Scope | Layer.Success<typeof NodeServices.layer>>) =>
