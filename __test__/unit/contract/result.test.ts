@@ -357,17 +357,17 @@ describe("RunResult setup", () => {
 		}),
 	);
 
-	it("describes verified as a note of what the install checked, not a re-hash", () => {
-		const document = JSON.stringify(Schema.toJsonSchemaDocument(RunResult));
-		assert.include(document, "not a re-hash");
-	});
-
-	it("describes a download's verified as checked against the plan's sha256, and as a note, not a re-hash", () => {
-		const document: Json = Schema.toJsonSchemaDocument(RunResult);
-		const text = JSON.stringify(document);
-		// One description for the package manager's field and one for the download's.
-		assert.strictEqual(text.split("not a re-hash").length - 1, 2);
-		assert.include(text, "True only when the plan gave a sha256 and the download was checked against it");
+	it("describes each verified (the package manager's and a download's) as a note of what was checked, not a re-hash", () => {
+		const text = JSON.stringify(Schema.toJsonSchemaDocument(RunResult));
+		// Each description is found by its own first words, and must itself hold the phrase.
+		for (const start of [
+			"True only when the plan gave an integrity and the package was checked against it",
+			"True only when the plan gave a sha256 and the download was checked against it",
+		]) {
+			const found = new RegExp(`${start}[^"]*`, "u").exec(text);
+			assert.isNotNull(found, start);
+			assert.include(found?.[0] ?? "", "not a re-hash", start);
+		}
 		assert.include(text, "False when the plan gave none.");
 	});
 

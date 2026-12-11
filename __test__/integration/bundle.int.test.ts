@@ -2025,8 +2025,8 @@ describe("dist/ carries no heavy engine", () => {
 		});
 	}
 
-	// `@effected/npm` resolves to one version in this tree (0.39.0), but the development toolchain has asked for another
-	// before (0.38.1 under `@savvy-web/silk` 5.1.21), and only one copy may reach the bundle. `InvalidPackageManagerPinError` is the class tag of
+	// `@effected/npm` resolves to two versions in this tree (0.39.0 for this repository and the kit, 0.38.1 inside the
+	// development toolchain under `@savvy-web/silk` 5.1.21), and only one of them may reach the bundle. `InvalidPackageManagerPinError` is the class tag of
 	// the package's pin parser: it survives minification as one string per copy, and the control is that the
 	// installed source of each copy holds it, so a second copy in `main.js` would make the count two.
 	it("carries one copy of @effected/npm: its pin parser's tag appears once in main.js and never in post.js", () => {

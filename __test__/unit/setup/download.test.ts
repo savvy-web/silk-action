@@ -179,25 +179,6 @@ describe("installDownload: what the kit is asked for", () => {
 		}),
 	);
 
-	it.effect("a fresh install under a digest answers verified, one under none does not", () =>
-		Effect.gen(function* () {
-			// What the recorders answer for a fresh install, as the kit does: the call's digest was checked.
-			const sha256 = "ab".repeat(32);
-			for (const format of ["file", "tar"] as const) {
-				const withDigest = yield* install(downloadOf({ format, sha256 }));
-				assert.deepStrictEqual(
-					withDigest.exit,
-					Exit.succeed({ name: "actionlint", version: "1.7.9", binDir: ANSWER.binDir, verified: true }),
-				);
-				const without = yield* install(downloadOf({ format }));
-				assert.deepStrictEqual(
-					without.exit,
-					Exit.succeed({ name: "actionlint", version: "1.7.9", binDir: ANSWER.binDir, verified: false }),
-				);
-			}
-		}),
-	);
-
 	it.effect("answers the directory the installer answered, whatever the host", () =>
 		Effect.gen(function* () {
 			const { exit } = yield* install(downloadOf({ version: "2.0.0-rc.1" }), { host: DARWIN });

@@ -7,7 +7,8 @@
 # The record the installer wrote beside an entry, found under the tool's version directory (the architecture is
 # one more directory the action does not need to spell).
 record_of() {
-	find "$RUNNER_TOOL_CACHE/$1/$2" -type f -name .effected-integrity.json 2>/dev/null | head -n 1
+	# A missing directory answers nothing, so the caller's own error line is what a person reads (the shell is `-e -o pipefail`).
+	{ find "$RUNNER_TOOL_CACHE/$1/$2" -type f -name .effected-integrity.json 2>/dev/null || true; } | head -n 1
 }
 
 # GNU stat on Linux, BSD stat on macOS: the same two numbers.

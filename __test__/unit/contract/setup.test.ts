@@ -1142,6 +1142,10 @@ describe("the generated document", () => {
 		// A tarball under any compression the runner's tar reads, with the one thing a runner can lack said.
 		assert.include(document, "tar xf, which detects the compression");
 		assert.include(document, "xz or bzip2 program");
+		assert.include(
+			document,
+			"a runner whose tar cannot read the compression fails the install with the installer's extractFailed line",
+		);
 		assert.notInclude(document, "gzip-compressed");
 		assert.notInclude(document, "zstd");
 		// The record, what a hit under a digest needs, and what happens to an entry without it.

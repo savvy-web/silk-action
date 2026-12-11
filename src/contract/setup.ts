@@ -330,7 +330,7 @@ export const ToolVersion = Schema.String.check(Schema.isPattern(TOOL_VERSION)).a
 /** The formats a downloaded tool may come in. */
 const DownloadFormat = Schema.Literals(["file", "tar", "zip"]).annotate({
 	description:
-		"How the address serves the tool: file is the executable itself, tar is a tarball under gzip, xz, bzip2 or no compression (.tar.gz, .tgz, .tar.xz, .tar.bz2 or .tar) and zip is a zip archive. A tarball is extracted with tar xf, which detects the compression. On Linux GNU tar needs the xz or bzip2 program for those two, which the hosted images have, and a runner without it fails the install. No other compression is promised.",
+		"How the address serves the tool: file is the executable itself, tar is a tarball under gzip, xz, bzip2 or no compression (.tar.gz, .tgz, .tar.xz, .tar.bz2 or .tar) and zip is a zip archive. A tarball is extracted with tar xf, which detects the compression. On Linux GNU tar needs the xz or bzip2 program for those two, which the hosted images have, and a runner whose tar cannot read the compression fails the install with the installer's extractFailed line. No other compression is promised.",
 });
 
 /**
