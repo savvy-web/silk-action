@@ -25,11 +25,11 @@ import { RunResult, emptyResult } from "../../src/contract/result.js";
 import {
 	PlanCache,
 	PlanSetup,
+	SetupBats,
 	SetupBiomeVersion,
 	SetupInstall,
 	SetupPackageManager,
 	SetupRuntime,
-	SetupTools,
 } from "../../src/contract/setup.js";
 import { RunFailedError, makeProgram } from "../../src/program.js";
 import { DependencyCache, DependencyCacheState } from "../../src/setup/dependency-cache.js";
@@ -54,7 +54,15 @@ import {
 	stageManager,
 } from "../utils/package-manager.js";
 import type { ProvisionCall, ProvisionFileCall } from "../utils/runtimes.js";
-import { biomeVersionScript, recordingInstaller, stageBinary, stageRuntime, versionScript } from "../utils/runtimes.js";
+import {
+	batsVersionScript,
+	biomeVersionScript,
+	recordingInstaller,
+	stageBats,
+	stageBinary,
+	stageRuntime,
+	versionScript,
+} from "../utils/runtimes.js";
 
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 const REF = "refs/pull/128/head";
@@ -216,7 +224,7 @@ const resultPayload = (recording: ActionOutputsRecording, index = -1) => {
 			readonly runtimes: ReadonlyArray<{ readonly name: string; readonly version: string }>;
 			readonly packageManager?: { readonly name: string; readonly version: string; readonly verified: boolean };
 			readonly install?: { readonly mode: string; readonly ignoreScripts: boolean; readonly cache: string };
-			readonly tools?: { readonly biome?: { readonly version: string; readonly source: string } };
+			readonly tools?: ReadonlyArray<{ readonly kind: string; readonly version: string; readonly source?: string }>;
 		};
 		readonly operations: ReadonlyArray<{ readonly id: string; readonly conclusion: string }>;
 	};
@@ -1097,7 +1105,9 @@ describe("program", () => {
 		});
 
 		describe("with tools", () => {
-			const TOOLS = new SetupTools({ biome: new SetupBiomeVersion({ version: "2.3.14" }) });
+			const BIOME = new SetupBiomeVersion({ kind: "biome", version: "2.3.14" });
+			const BATS = new SetupBats({ kind: "bats", version: "1.14.0" });
+			const TOOLS = [BIOME];
 			const SETUP_TOOLS = new PlanSetup({ tools: TOOLS });
 			const SETUP_ALL = new PlanSetup({
 				runtimes: [new SetupRuntime({ name: "node", version: "22.11.0" })],
@@ -1117,18 +1127,31 @@ describe("program", () => {
 						const node = yield* stageRuntime("node", versionScript("node", "22.11.0"));
 						const pnpm = yield* stageManager("pnpm", managerWithInstallScript("12.10.1", "true"));
 						const tool = yield* stageBinary("biome", biomeVersionScript("2.3.14"));
+						const bats = yield* stageBats(batsVersionScript("1.14.0"));
 						const out = yield* fs.makeTempDirectoryScoped({ prefix: "silk-program-out-" });
 						const calls: Array<ProvisionFileCall> = [];
 						const run = yield* runProgram({
 							plan: planOf([op("a", `printf '%s' "$PATH" > '${out}/path' && biome --version > '${out}/version'`)], {
 								setup,
 							}),
-							installer: recordingInstaller([], () => node, { calls, answer: () => options.failing ?? tool }),
+							installer: recordingInstaller([], (call) => (call.tool === "bats" ? bats : node), {
+								calls,
+								answer: () => options.failing ?? tool,
+							}),
 							managerInstaller: recordingManagerInstaller([], () => pnpm),
 						});
 						const read = (file: string) =>
 							fs.readFileString(`${out}/${file}`).pipe(Effect.orElseSucceed(() => undefined));
-						return { ...run, tool, node, pnpm, calls, path: yield* read("path"), version: yield* read("version") };
+						return {
+							...run,
+							tool,
+							bats,
+							node,
+							pnpm,
+							calls,
+							path: yield* read("path"),
+							version: yield* read("version"),
+						};
 					}),
 				).pipe(Effect.provide(NodeServices.layer));
 
@@ -1148,7 +1171,7 @@ describe("program", () => {
 					const { outputs, events, lines } = yield* runWithTools(SETUP_TOOLS);
 					const expected: NonNullable<RunResult["setup"]> = {
 						runtimes: [],
-						tools: { biome: { version: "2.3.14", source: "plan" } },
+						tools: [{ kind: "biome", version: "2.3.14", source: "plan" }],
 					};
 					assert.deepStrictEqual(resultPayload(outputs).setup, expected);
 					// The baseline, the interim result after plan, then after setup, then the final.
@@ -1169,6 +1192,35 @@ describe("program", () => {
 					assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
 					assert.deepStrictEqual(path?.split(":").slice(0, 3), [pnpm.binDir, node.binDir, tool.binDir]);
 				}),
+			);
+
+			it.live(
+				"a list of [bats, biome] hands the operations BATS's directory before Biome's, and reports them in that order",
+				() =>
+					Effect.gen(function* () {
+						const { exit, bats, tool, path, outputs, events, lines } = yield* runWithTools(
+							new PlanSetup({ tools: [BATS, BIOME] }),
+						);
+						assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+						assert.deepStrictEqual(path?.split(":").slice(0, 2), [bats.binDir, tool.binDir]);
+						const expected: NonNullable<RunResult["setup"]> = {
+							runtimes: [],
+							tools: [
+								{ kind: "bats", version: "1.14.0", libraries: {} },
+								{ kind: "biome", version: "2.3.14", source: "plan" },
+							],
+						};
+						assert.deepStrictEqual(resultPayload(outputs).setup, expected);
+						assert.deepStrictEqual(resultPayload(outputs, 2).setup, expected);
+						const finished = events.find((event) => event.type === "run-finished");
+						assert.isTrue(finished?.type === "run-finished");
+						if (finished?.type === "run-finished") {
+							assert.deepStrictEqual(finished.result.setup, expected);
+						}
+						assert.isTrue(
+							lines.some((line) => line.level === "Info" && line.message === "Set up bats 1.14.0, biome 2.3.14"),
+						);
+					}),
 			);
 
 			it.live("a tool failing after a good install fails setup: the report holds the install and no tools", () =>

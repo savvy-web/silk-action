@@ -842,7 +842,7 @@ describe("dist/ run as the runner runs it", () => {
 				inputs: runnerInputs({
 					plan: JSON.stringify({
 						...planOf([{ id: "one", command: "echo one" }]),
-						setup: { tools: { biome: { version: "1.9.4" } } },
+						setup: { tools: [{ kind: "biome", version: "1.9.4" }] },
 					}),
 				}),
 			});
@@ -853,7 +853,8 @@ describe("dist/ run as the runner runs it", () => {
 			assert.isFalse("setup" in result);
 			const errors = linesOf(run.main.stdout).filter((line) => line.startsWith("::error::"));
 			assert.strictEqual(errors.length, 1);
-			assert.include(errors[0] ?? "", "The plan is not valid at setup.tools.biome.");
+			// The entry, and the `version` the decoder's other Biome form does not know: both are the contract's own words.
+			assert.include(errors[0] ?? "", "The plan is not valid at setup.tools.0, setup.tools.0.version.");
 			assert.notInclude(run.main.stdout, "Set up");
 			assert.notInclude(run.main.stdout, "$ echo one");
 			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
@@ -870,7 +871,7 @@ describe("dist/ run as the runner runs it", () => {
 				inputs: runnerInputs({
 					plan: JSON.stringify({
 						...planOf([{ id: "one", command: "echo one" }]),
-						setup: { runtimes: [{ name: "node", version: "22.11.0" }], tools: { biome: { source: "config" } } },
+						setup: { runtimes: [{ name: "node", version: "22.11.0" }], tools: [{ kind: "biome", source: "config" }] },
 					}),
 				}),
 			});
@@ -903,12 +904,13 @@ describe("dist/ run as the runner runs it", () => {
 					"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'Bats 1.14.0\\n'; else printf 'FAKE-BATS-RAN\\n'; fi\n";
 				const plan = withSetup(
 					{
-						tools: {
-							bats: {
+						tools: [
+							{
+								kind: "bats",
 								version: "1.14.0",
 								libraries: { "bats-support": "0.3.0", "bats-mock": "1.2.5" },
 							},
-						},
+						],
 					},
 					[
 						{ id: "vars", command: 'printf "BATS_PATH=%s\\nBATS_LIB_PATH=%s\\n" "$BATS_PATH" "$BATS_LIB_PATH"' },
@@ -935,7 +937,7 @@ describe("dist/ run as the runner runs it", () => {
 				assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:success", "operations:success"]);
 				assert.deepStrictEqual(result.setup, {
 					runtimes: [],
-					tools: { bats: { version: "1.14.0", libraries: { "bats-support": "0.3.0", "bats-mock": "1.2.5" } } },
+					tools: [{ kind: "bats", version: "1.14.0", libraries: { "bats-support": "0.3.0", "bats-mock": "1.2.5" } }],
 				});
 				assert.include(run.main.stdout, "Set up bats 1.14.0 (bats-support 0.3.0, bats-mock 1.2.5)");
 				const libraries = `${home}/.local/share`;
@@ -959,6 +961,45 @@ describe("dist/ run as the runner runs it", () => {
 			}
 		}, 30_000);
 
+		// A list of two tools, through the built bundle: the list is the order, for setting up and for the PATH the commands
+		// get. BATS is named first here, so its directory comes before Biome's, and the result lists them the same way.
+		it("puts the first tool of the list first on the commands' PATH, and reports the tools in that order", async () => {
+			const plan = withSetup(
+				{
+					tools: [
+						{ kind: "bats", version: "1.14.0" },
+						{ kind: "biome", version: "2.3.14" },
+					],
+				},
+				[{ id: "path", command: `printf '%s\\n' "$PATH" | tr ':' '\\n' | head -2` }],
+			);
+			const run = await runBundleAsync({
+				distDir,
+				inputs: runnerInputs({ plan: JSON.stringify(plan) }),
+				toolCache: [
+					{ tool: "bats", version: "1.14.0", files: { "bin/bats": "#!/bin/sh\nprintf 'Bats 1.14.0\\n'\n" } },
+					{ tool: "biome", version: "2.3.14", files: { biome: "#!/bin/sh\nprintf 'Version: 2.3.14\\n'\n" } },
+				],
+			});
+			assert.strictEqual(run.main.status, 0, run.main.stdout + run.main.stderr);
+			const result = await resultOf(run, "two tools in a list");
+			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:success", "operations:success"]);
+			assert.deepStrictEqual(result.setup, {
+				runtimes: [],
+				tools: [
+					{ kind: "bats", version: "1.14.0", libraries: {} },
+					{ kind: "biome", version: "2.3.14", source: "plan" },
+				],
+			});
+			assert.include(run.main.stdout, "Set up bats 1.14.0, biome 2.3.14");
+			const lines = linesOf(run.main.stdout);
+			const first = lines.findIndex((line) => /[\\/]toolcache[\\/]bats[\\/]1\.14\.0[\\/]x64[\\/]bin$/u.test(line));
+			const second = lines.findIndex((line) => /[\\/]toolcache[\\/]biome[\\/]2\.3\.14[\\/]x64$/u.test(line));
+			assert.isAtLeast(first, 0, run.main.stdout);
+			assert.strictEqual(second, first + 1, run.main.stdout);
+			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+		}, 30_000);
+
 		// Without a usable HOME the libraries have nowhere to go: the built bundle refuses before any request, and a plan
 		// that names no library needs no HOME at all.
 		it("bats libraries with no HOME fail setup with the fixed message, before anything is requested", async () => {
@@ -970,7 +1011,7 @@ describe("dist/ run as the runner runs it", () => {
 						withSetup(
 							{
 								runtimes: [{ name: "node", version: "22.11.0" }],
-								tools: { bats: { version: "1.14.0", libraries: { "bats-mock": "1.2.5" } } },
+								tools: [{ kind: "bats", version: "1.14.0", libraries: { "bats-mock": "1.2.5" } }],
 							},
 							[{ id: "one", command: "echo one" }],
 						),

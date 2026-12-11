@@ -124,6 +124,13 @@
 		"SetupBiomeVersionEncoded": {
 			"type": "object",
 			"properties": {
+				"kind": {
+					"type": "string",
+					"enum": [
+						"biome"
+					],
+					"description": "The kind of tool: biome."
+				},
 				"version": {
 					"type": "string",
 					"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
@@ -131,6 +138,7 @@
 				}
 			},
 			"required": [
+				"kind",
 				"version"
 			],
 			"additionalProperties": false,
@@ -140,6 +148,13 @@
 		"SetupBiomeConfigEncoded": {
 			"type": "object",
 			"properties": {
+				"kind": {
+					"type": "string",
+					"enum": [
+						"biome"
+					],
+					"description": "The kind of tool: biome."
+				},
 				"source": {
 					"type": "string",
 					"enum": [
@@ -149,6 +164,7 @@
 				}
 			},
 			"required": [
+				"kind",
 				"source"
 			],
 			"additionalProperties": false,
@@ -207,6 +223,13 @@
 		"SetupBatsEncoded": {
 			"type": "object",
 			"properties": {
+				"kind": {
+					"type": "string",
+					"enum": [
+						"bats"
+					],
+					"description": "The kind of tool: bats."
+				},
 				"version": {
 					"type": "string",
 					"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
@@ -217,39 +240,12 @@
 				}
 			},
 			"required": [
+				"kind",
 				"version"
 			],
 			"additionalProperties": false,
 			"title": "Setup BATS",
 			"description": "BATS (bats-core) installed at an exact version, with the helper libraries the plan names. The action gives the commands BATS_PATH, and BATS_LIB_PATH when it installed a library."
-		},
-		"SetupToolsEncoded": {
-			"type": "object",
-			"properties": {
-				"biome": {
-					"anyOf": [
-						{
-							"$ref": "#/$defs/SetupBiomeVersionEncoded"
-						},
-						{
-							"$ref": "#/$defs/SetupBiomeConfigEncoded"
-						}
-					],
-					"description": "Exactly one of a version (an exact version of major version 2 or later) and a source of config (the version the repository's Biome configuration declares).",
-					"allOf": [
-						{
-							"description": "Biome to install. Left out means it is not set up."
-						}
-					]
-				},
-				"bats": {
-					"$ref": "#/$defs/SetupBatsEncoded"
-				}
-			},
-			"additionalProperties": false,
-			"title": "Setup tools",
-			"description": "The tools to install, each on the PATH of the operations, in this order: Biome, then BATS. A tool left out is not set up. At least one tool is named.",
-			"minProperties": 1
 		},
 		"PlanSetupEncoded": {
 			"type": "object",
@@ -274,12 +270,35 @@
 					"$ref": "#/$defs/SetupInstallEncoded"
 				},
 				"tools": {
-					"$ref": "#/$defs/SetupToolsEncoded"
+					"type": "array",
+					"title": "Setup tools",
+					"description": "The tools to set up, in this order: the order of the list is the order they are installed and the order of their directories on the PATH of the operations, the first entry first. At least one entry and at most 32. Each kind (biome, bats) appears at most once, a rule this document cannot state.",
+					"minItems": 1,
+					"maxItems": 32,
+					"allOf": [
+						{
+							"description": "The tools to install after the dependencies, as a list. Left out means none is set up."
+						}
+					],
+					"items": {
+						"anyOf": [
+							{
+								"$ref": "#/$defs/SetupBiomeVersionEncoded"
+							},
+							{
+								"$ref": "#/$defs/SetupBiomeConfigEncoded"
+							},
+							{
+								"$ref": "#/$defs/SetupBatsEncoded"
+							}
+						],
+						"description": "One tool to set up. Its kind says which: biome (at an exact version, or at the version the repository's Biome configuration declares) or bats (BATS, with its helper libraries)."
+					}
 				}
 			},
 			"additionalProperties": false,
 			"title": "Plan setup",
-			"description": "What to set up before the operations run, always in this order: runtimes, package manager, install, tools. A part left out is not set up. Every version is exact. At least one part is named. The action refuses a plan that breaks a rule between fields, which this document cannot state: a Biome has major version 2 or later, bats-assert and bats-file need bats-support, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity.",
+			"description": "What to set up before the operations run, always in this order: runtimes, package manager, install, tools. A part left out is not set up. Every version is exact. At least one part is named. The action refuses a plan that breaks a rule between fields, which this document cannot state: a Biome has major version 2 or later, bats-assert and bats-file need bats-support, a tools list names biome at most once and bats at most once, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity.",
 			"minProperties": 1
 		},
 		"PlanCacheEncoded": {

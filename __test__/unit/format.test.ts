@@ -95,47 +95,58 @@ describe("run headlines", () => {
 			formatSetUp({
 				runtimes: [{ name: "node", version: "22.11.0" }],
 				install: { mode: "update", ignoreScripts: false, cache: "off" },
-				tools: { biome: { version: "2.3.14", source: "plan" } },
+				tools: [{ kind: "biome", version: "2.3.14", source: "plan" }],
 			}),
 			"Set up node 22.11.0, install (update), biome 2.3.14",
 		);
 		assert.strictEqual(
-			formatSetUp({ runtimes: [], tools: { biome: { version: "2.3.14", source: "plan" } } }),
+			formatSetUp({ runtimes: [], tools: [{ kind: "biome", version: "2.3.14", source: "plan" }] }),
 			"Set up biome 2.3.14",
 		);
 	});
 
 	it("says when the Biome version was detected from the repository, and says nothing more for one the plan named", () => {
 		assert.strictEqual(
-			formatSetUp({ runtimes: [], tools: { biome: { version: "2.6.9", source: "config" } } }),
+			formatSetUp({ runtimes: [], tools: [{ kind: "biome", version: "2.6.9", source: "config" }] }),
 			"Set up biome 2.6.9 (from the repository)",
 		);
 		assert.strictEqual(
 			formatSetUp({
 				runtimes: [],
-				tools: {
-					biome: { version: "2.6.9", source: "config" },
-					bats: { version: "1.14.0", libraries: {} },
-				},
+				tools: [
+					{ kind: "biome", version: "2.6.9", source: "config" },
+					{ kind: "bats", version: "1.14.0", libraries: {} },
+				],
 			}),
 			"Set up biome 2.6.9 (from the repository), bats 1.14.0",
 		);
 	});
 
-	it("names bats and the libraries installed with it, after Biome", () => {
+	it("names bats and the libraries installed with it, in the order the tools finished", () => {
 		assert.strictEqual(
-			formatSetUp({ runtimes: [], tools: { bats: { version: "1.14.0", libraries: {} } } }),
+			formatSetUp({ runtimes: [], tools: [{ kind: "bats", version: "1.14.0", libraries: {} }] }),
 			"Set up bats 1.14.0",
 		);
 		assert.strictEqual(
 			formatSetUp({
 				runtimes: [],
-				tools: {
-					biome: { version: "2.3.14", source: "plan" },
-					bats: { version: "1.14.0", libraries: { "bats-support": "0.3.0", "bats-mock": "1.2.5" } },
-				},
+				tools: [
+					{ kind: "biome", version: "2.3.14", source: "plan" },
+					{ kind: "bats", version: "1.14.0", libraries: { "bats-support": "0.3.0", "bats-mock": "1.2.5" } },
+				],
 			}),
 			"Set up biome 2.3.14, bats 1.14.0 (bats-support 0.3.0, bats-mock 1.2.5)",
+		);
+		// The list's order is the headline's order.
+		assert.strictEqual(
+			formatSetUp({
+				runtimes: [],
+				tools: [
+					{ kind: "bats", version: "1.14.0", libraries: { "bats-support": "0.3.0" } },
+					{ kind: "biome", version: "2.3.14", source: "plan" },
+				],
+			}),
+			"Set up bats 1.14.0 (bats-support 0.3.0), biome 2.3.14",
 		);
 	});
 

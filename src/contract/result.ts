@@ -14,7 +14,7 @@
 
 import { Schema } from "effect";
 import { ResultIdentity } from "./identity.js";
-import { ExactVersion, Integrity, PackageManagerName, RuntimeName } from "./setup.js";
+import { ExactVersion, Integrity, MAX_TOOLS, PackageManagerName, RuntimeName } from "./setup.js";
 
 /** How one operation ended. */
 export const OperationConclusion = Schema.Literals(["success", "failure", "timed_out", "skipped"]).annotate({
@@ -97,17 +97,17 @@ const SetupResult = Schema.Struct({
 		}).annotate({ description: "The dependency install that finished." }),
 	).annotateKey({ description: "Absent when none was named or it did not finish." }),
 	tools: Schema.optionalKey(
-		Schema.Struct({
-			biome: Schema.optionalKey(
+		Schema.Array(
+			Schema.Union([
 				Schema.Struct({
+					kind: Schema.Literal("biome").annotate({ description: "The kind of tool: biome." }),
 					version: ExactVersion,
 					source: Schema.Literals(["plan", "config"]).annotate({
 						description: "Where the version came from: the plan named it, or the repository's own configuration did.",
 					}),
 				}).annotate({ description: "Biome, set up at this version." }),
-			).annotateKey({ description: "Absent when Biome was not named or it did not finish." }),
-			bats: Schema.optionalKey(
 				Schema.Struct({
+					kind: Schema.Literal("bats").annotate({ description: "The kind of tool: bats." }),
 					version: ExactVersion,
 					libraries: Schema.Struct({
 						"bats-support": Schema.optionalKey(ExactVersion),
@@ -119,8 +119,13 @@ const SetupResult = Schema.Struct({
 							"The helper libraries that were installed, each at its exact version. Empty when none was named.",
 					}),
 				}).annotate({ description: "BATS, set up at this version, with the helper libraries installed beside it." }),
-			).annotateKey({ description: "Absent when BATS was not named or it did not finish." }),
-		}).annotate({ description: "The tools that were set up." }),
+			]),
+		)
+			.annotate({
+				description:
+					"The tools that were set up, in the order they finished, which is the order of the plan's list. A tool that did not finish is not in it.",
+			})
+			.check(Schema.isMinLength(1), Schema.isMaxLength(MAX_TOOLS)),
 	).annotateKey({ description: "Absent when the plan named no tool or none finished." }),
 }).annotate({
 	description:

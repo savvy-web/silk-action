@@ -67,7 +67,11 @@ const LINUX: Host = { platform: "linux", arch: "x64" };
 const NO_HOME = "Cannot install the BATS libraries: HOME is not an absolute path on this runner.";
 
 const batsOf = (libraries?: Partial<Record<LibraryName, string>>, version: string = VERSION) =>
-	new SetupBats({ version, ...(libraries === undefined ? {} : { libraries: new SetupBatsLibraries(libraries) }) });
+	new SetupBats({
+		kind: "bats",
+		version,
+		...(libraries === undefined ? {} : { libraries: new SetupBatsLibraries(libraries) }),
+	});
 
 /** Every library, at the versions the job in `act-test.yml` uses. */
 const ALL = batsOf(LIBRARY_VERSIONS);

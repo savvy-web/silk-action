@@ -8,11 +8,12 @@
  * failure carries the report of what finished before it ({@link SetupStepError}),
  * and the program publishes that report with the failed phase.
  *
- * The action owns the order: runtimes, then the package manager, then the
- * install, then the tools. The plan never states it. A part the plan leaves out is not set up. Two things a
- * plan can fail on with nothing downloaded are settled before the first runtime: the `HOME` for BATS libraries
- * and the version of a Biome that says `{ source: "config" }`, which is read from the commit as checked out
- * and installed later, in its place.
+ * The action owns the order of the components: runtimes, then the package manager, then the
+ * install, then the tools. The plan never states it. Within the tools the plan's list is the order, for setting up
+ * and for the `PATH`. A part the plan leaves out is not set up. Two things a
+ * plan can fail on with nothing downloaded are settled before the first runtime, in this fixed order whatever the
+ * list's: the `HOME` for BATS libraries, then the version of a Biome that says `{ source: "config" }`, which is read
+ * from the commit as checked out and installed later, in its place in the list.
  *
  * The runtimes component installs each runtime in plan order through
  * `installRuntime` (`setup/runtimes.ts`): the tool cache first, a download on a
@@ -23,7 +24,8 @@
  * with the setup directories in front of its `PATH`. A plan with a `cache` has the
  * package manager's store restored first (`setup/dependency-cache.ts`) and the install
  * told where the store is ({@link runSetup}); `post` saves it afterwards. The tools
- * follow the install, Biome first (`setup/biome.ts`) and then BATS (`setup/bats.ts`), so a tool is never on the `PATH` of the install itself.
+ * follow the install, one at a time in the plan's order (Biome through `setup/biome.ts`, BATS through
+ * `setup/bats.ts`), so a tool is never on the `PATH` of the install itself.
  *
  * **The cache degrades to a warning and never fails the phase.** A backend that cannot
  * be reached, a lockfile that cannot be read, a `HOME` that is not set and state that
@@ -47,11 +49,11 @@ import type { FileSystem, Path } from "effect";
 import { Data, Effect, Option, Result } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 import type { RunResult } from "../contract/result.js";
-import type { PlanCache, PlanSetup, SetupInstall } from "../contract/setup.js";
+import type { PlanCache, PlanSetup, SetupBats, SetupInstall } from "../contract/setup.js";
 import { formatCacheProblem, formatCacheRestored, formatCacheStateUnsaved, formatCacheUnlocated } from "../format.js";
 import type { InstalledBats } from "../setup/bats.js";
 import { installBats, libraryRoot, namedLibraries } from "../setup/bats.js";
-import type { InstalledBiome } from "../setup/biome.js";
+import type { BiomeChoice, InstalledBiome } from "../setup/biome.js";
 import { chooseBiome, installBiomeAt } from "../setup/biome.js";
 import type { CacheOutcome } from "../setup/dependency-cache.js";
 import { DependencyCache, DependencyCacheState, storeDirectory } from "../setup/dependency-cache.js";
@@ -72,7 +74,7 @@ type SetupReport = NonNullable<RunResult["setup"]>;
 export interface SetupOutcome {
 	/** What was set up, for the result. */
 	readonly report: SetupReport;
-	/** Directories to put in front of a command's `PATH`, first wins: the package manager's, then each runtime's in plan order, then each tool's (Biome's, then BATS's). */
+	/** Directories to put in front of a command's `PATH`, first wins: the package manager's, then each runtime's in plan order, then each tool's in the order of the plan's list. */
 	readonly pathPrepends: ReadonlyArray<string>;
 	/**
 	 * Variables to add to a command's environment, under its own `env`: the store directory the install was told, in
@@ -180,17 +182,19 @@ interface InstallState {
 	readonly cache: CacheOutcome;
 }
 
-/** The tools that finished. */
-interface InstalledTools {
-	readonly biome?: InstalledBiome;
-	readonly bats?: InstalledBats;
-}
+/** A tool that finished, with its kind. */
+type InstalledTool = ({ readonly kind: "biome" } & InstalledBiome) | ({ readonly kind: "bats" } & InstalledBats);
+
+/** A tool of the plan's list with whatever had to be settled before anything was downloaded: Biome's version. */
+type PreparedTool =
+	| { readonly kind: "biome"; readonly choice: BiomeChoice }
+	| { readonly kind: "bats"; readonly tool: SetupBats };
 
 /** What had finished when a component failed, beyond the runtimes: each part is there only once it finished. */
 interface Progress {
 	readonly packageManager?: PackageManagerState | undefined;
 	readonly install?: InstallState | undefined;
-	readonly tools?: InstalledTools | undefined;
+	readonly tools?: ReadonlyArray<InstalledTool> | undefined;
 }
 
 /** The report of what finished: the runtimes, the package manager when it did (with the integrity the plan gave), the install when it did and the tools that did. */
@@ -198,7 +202,7 @@ const reportOf = (
 	installed: ReadonlyArray<InstalledRuntime>,
 	packageManager?: PackageManagerState,
 	install?: InstallState,
-	tools: InstalledTools = {},
+	tools: ReadonlyArray<InstalledTool> = [],
 ): SetupReport => ({
 	runtimes: installed.map(({ name, version }) => ({ name, version })),
 	...(packageManager === undefined
@@ -216,15 +220,14 @@ const reportOf = (
 		: {
 				install: { mode: install.install.mode, ignoreScripts: install.install.ignoreScripts, cache: install.cache },
 			}),
-	...(tools.biome === undefined && tools.bats === undefined
+	...(tools.length === 0
 		? {}
 		: {
-				tools: {
-					...(tools.biome === undefined ? {} : { biome: { version: tools.biome.version, source: tools.biome.source } }),
-					...(tools.bats === undefined
-						? {}
-						: { bats: { version: tools.bats.version, libraries: tools.bats.libraries } }),
-				},
+				tools: tools.map((tool) =>
+					tool.kind === "biome"
+						? ({ kind: "biome", version: tool.version, source: tool.source } as const)
+						: ({ kind: "bats", version: tool.version, libraries: tool.libraries } as const),
+				),
 			}),
 });
 
@@ -286,12 +289,12 @@ const restoreStore = (
  * directories this phase built in front of its `PATH`; the report then carries it, with how the
  * cache served it (`off` for a plan with no `cache`). A failed install leaves it out of the report.
  *
- * The tools follow, after the install (or after the package manager when the plan has no install): Biome,
- * then BATS. Their directories go after the runtimes' on the `PATH` the operations get, in that order. BATS also
- * answers the variables the commands receive (`BATS_PATH`, and `BATS_LIB_PATH` when it installed a library), which
- * go into `environment` beside the store variables. A tool that fails ends the phase with a report that holds
- * everything that finished before it, the install and Biome included, and no entry for the tool that failed
- * (BATS is reported only when its libraries finished too).
+ * The tools follow, after the install (or after the package manager when the plan has no install), one at a time in
+ * the order of the plan's list. Their directories go after the runtimes' on the `PATH` the operations get, in that
+ * order. BATS also answers the variables the commands receive (`BATS_PATH`, and `BATS_LIB_PATH` when it installed a
+ * library), which go into `environment` beside the store variables. A tool that fails ends the phase with a report that
+ * holds everything that finished before it, the install and the tools listed before it included, and no entry for the
+ * tool that failed (BATS is reported only when its libraries finished too).
  *
  * A plan with a `cache` has the store restored just before the install ({@link restoreStore}), and
  * the install is told the store directory. The state `post` saves from is written twice: after the
@@ -321,18 +324,26 @@ export const runSetup = (
 				cause,
 				report: reportOf(installed, progress.packageManager, progress.install, progress.tools),
 			});
-		// A plan that names BATS libraries needs a place for them. Settled first, so a runner without a usable `HOME`
-		// fails before a runtime is downloaded or the install runs, not after minutes of work.
-		if (setup.tools?.bats !== undefined && namedLibraries(setup.tools.bats).length > 0) {
+		// Two checks come before anything is downloaded, in this order whatever the order of the plan's list. A plan that
+		// names BATS libraries needs a place for them: settled first, so a runner without a usable `HOME` fails before a
+		// runtime is downloaded or the install runs, not after minutes of work.
+		const wantsLibraries = (setup.tools ?? []).some((tool) => tool.kind === "bats" && namedLibraries(tool).length > 0);
+		if (wantsLibraries) {
 			yield* libraryRoot(context.environment.HOME).pipe(Effect.mapError((cause) => stopped(cause)));
 		}
 		// A plan that asks for the version its repository declares gets it read now, before anything is downloaded:
 		// it fails here when it cannot be satisfied, and it is the version the checked-out commit holds, not one a
-		// lifecycle script of the install has rewritten. Biome is still installed in its place in the order.
-		const chosenBiome =
-			setup.tools?.biome === undefined
-				? undefined
-				: yield* chooseBiome(setup.tools.biome, context.workspace).pipe(Effect.mapError((cause) => stopped(cause)));
+		// lifecycle script of the install has rewritten. Biome is still installed in its place in the list.
+		const prepared: ReadonlyArray<PreparedTool> = yield* Effect.forEach(
+			setup.tools ?? [],
+			(tool): Effect.Effect<PreparedTool, SetupStepError, FileSystem.FileSystem | Path.Path> =>
+				tool.kind === "bats"
+					? Effect.succeed({ kind: "bats", tool })
+					: chooseBiome(tool, context.workspace).pipe(
+							Effect.map((choice): PreparedTool => ({ kind: "biome", choice })),
+							Effect.mapError((cause) => stopped(cause)),
+						),
+		);
 		for (const runtime of setup.runtimes ?? []) {
 			installed.push(
 				yield* installRuntime(runtime, context.host, context.environment, context.tempDirectory).pipe(
@@ -403,31 +414,27 @@ export const runSetup = (
 			});
 		const afterInstall = setup.install === undefined ? undefined : yield* runInstall(setup.install);
 		const finishedInstall = afterInstall?.finished;
-		const biome =
-			chosenBiome === undefined
-				? undefined
-				: yield* installBiomeAt(chosenBiome, {
-						host: context.host,
-						environment: context.environment,
-						tempDirectory: context.tempDirectory,
-					}).pipe(Effect.mapError((cause) => stopped(cause, { packageManager: manager, install: finishedInstall })));
-		const withBiome: InstalledTools = biome === undefined ? {} : { biome };
-		const bats =
-			setup.tools?.bats === undefined
-				? undefined
-				: yield* installBats(setup.tools.bats, {
-						host: context.host,
-						environment: context.environment,
-						tempDirectory: context.tempDirectory,
-					}).pipe(
-						Effect.mapError((cause) =>
-							stopped(cause, { packageManager: manager, install: finishedInstall, tools: withBiome }),
-						),
-					);
-		const tools: InstalledTools = { ...withBiome, ...(bats === undefined ? {} : { bats }) };
+		const toolContext = {
+			host: context.host,
+			environment: context.environment,
+			tempDirectory: context.tempDirectory,
+		};
+		// The tools one at a time, in the plan's order. The report of a failure is read when the error is made, so it holds
+		// the tools listed before the one that failed and nothing of it.
+		const tools: Array<InstalledTool> = [];
+		for (const step of prepared) {
+			const failedWith = (cause: SetupError) =>
+				stopped(cause, { packageManager: manager, install: finishedInstall, tools });
+			tools.push(
+				step.kind === "biome"
+					? { kind: "biome", ...(yield* installBiomeAt(step.choice, toolContext).pipe(Effect.mapError(failedWith))) }
+					: { kind: "bats", ...(yield* installBats(step.tool, toolContext).pipe(Effect.mapError(failedWith))) },
+			);
+		}
+		const bats = tools.find((tool) => tool.kind === "bats");
 		return {
 			report: reportOf(installed, manager, finishedInstall, tools),
-			pathPrepends: withTools([biome?.binDir, bats?.binDir].filter((directory) => directory !== undefined)),
+			pathPrepends: withTools(tools.map(({ binDir }) => binDir)),
 			environment: { ...afterInstall?.environment, ...bats?.environment },
 		};
 	});

@@ -249,93 +249,102 @@
 							]
 						},
 						"tools": {
-							"type": "object",
-							"properties": {
-								"biome": {
-									"type": "object",
-									"properties": {
-										"version": {
-											"type": "string",
-											"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
-											"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
-										},
-										"source": {
-											"type": "string",
-											"enum": [
-												"plan",
-												"config"
-											],
-											"description": "Where the version came from: the plan named it, or the repository's own configuration did."
-										}
-									},
-									"required": [
-										"version",
-										"source"
-									],
-									"additionalProperties": false,
-									"description": "Biome, set up at this version.",
-									"allOf": [
-										{
-											"description": "Absent when Biome was not named or it did not finish."
-										}
-									]
-								},
-								"bats": {
-									"type": "object",
-									"properties": {
-										"version": {
-											"type": "string",
-											"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
-											"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
-										},
-										"libraries": {
-											"type": "object",
-											"properties": {
-												"bats-support": {
-													"type": "string",
-													"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
-													"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
-												},
-												"bats-assert": {
-													"type": "string",
-													"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
-													"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
-												},
-												"bats-file": {
-													"type": "string",
-													"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
-													"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
-												},
-												"bats-mock": {
-													"type": "string",
-													"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
-													"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
-												}
-											},
-											"additionalProperties": false,
-											"description": "The helper libraries that were installed, each at its exact version. Empty when none was named."
-										}
-									},
-									"required": [
-										"version",
-										"libraries"
-									],
-									"additionalProperties": false,
-									"description": "BATS, set up at this version, with the helper libraries installed beside it.",
-									"allOf": [
-										{
-											"description": "Absent when BATS was not named or it did not finish."
-										}
-									]
-								}
-							},
-							"additionalProperties": false,
-							"description": "The tools that were set up.",
+							"type": "array",
+							"description": "The tools that were set up, in the order they finished, which is the order of the plan's list. A tool that did not finish is not in it.",
+							"minItems": 1,
+							"maxItems": 32,
 							"allOf": [
 								{
 									"description": "Absent when the plan named no tool or none finished."
 								}
-							]
+							],
+							"items": {
+								"anyOf": [
+									{
+										"type": "object",
+										"properties": {
+											"kind": {
+												"type": "string",
+												"enum": [
+													"biome"
+												],
+												"description": "The kind of tool: biome."
+											},
+											"version": {
+												"type": "string",
+												"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+												"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
+											},
+											"source": {
+												"type": "string",
+												"enum": [
+													"plan",
+													"config"
+												],
+												"description": "Where the version came from: the plan named it, or the repository's own configuration did."
+											}
+										},
+										"required": [
+											"kind",
+											"version",
+											"source"
+										],
+										"additionalProperties": false,
+										"description": "Biome, set up at this version."
+									},
+									{
+										"type": "object",
+										"properties": {
+											"kind": {
+												"type": "string",
+												"enum": [
+													"bats"
+												],
+												"description": "The kind of tool: bats."
+											},
+											"version": {
+												"type": "string",
+												"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+												"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
+											},
+											"libraries": {
+												"type": "object",
+												"properties": {
+													"bats-support": {
+														"type": "string",
+														"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+														"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
+													},
+													"bats-assert": {
+														"type": "string",
+														"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+														"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
+													},
+													"bats-file": {
+														"type": "string",
+														"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+														"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
+													},
+													"bats-mock": {
+														"type": "string",
+														"pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+														"description": "An exact version, major.minor.patch with an optional pre-release. A range or a tag is refused."
+													}
+												},
+												"additionalProperties": false,
+												"description": "The helper libraries that were installed, each at its exact version. Empty when none was named."
+											}
+										},
+										"required": [
+											"kind",
+											"version",
+											"libraries"
+										],
+										"additionalProperties": false,
+										"description": "BATS, set up at this version, with the helper libraries installed beside it."
+									}
+								]
+							}
 						}
 					},
 					"required": [

@@ -62,19 +62,18 @@ export const formatCheckedOut = (ref: string, sha: string): string => `Checked o
  * version.
  */
 export const formatSetUp = (report: NonNullable<RunResult["setup"]>): string => {
-	const libraries = Object.entries(report.tools?.bats?.libraries ?? {}).map(([name, version]) => `${name} ${version}`);
 	const parts = [
 		...report.runtimes.map((runtime) => `${runtime.name} ${runtime.version}`),
 		...(report.packageManager === undefined ? [] : [`${report.packageManager.name} ${report.packageManager.version}`]),
 		...(report.install === undefined ? [] : [`install (${report.install.mode})`]),
-		...(report.tools?.biome === undefined
-			? []
-			: [
-					`biome ${report.tools.biome.version}${report.tools.biome.source === "config" ? " (from the repository)" : ""}`,
-				]),
-		...(report.tools?.bats === undefined
-			? []
-			: [`bats ${report.tools.bats.version}${libraries.length === 0 ? "" : ` (${libraries.join(", ")})`}`]),
+		// The tools in the order they finished, which is the order of the plan's list.
+		...(report.tools ?? []).map((tool) => {
+			if (tool.kind === "biome") {
+				return `biome ${tool.version}${tool.source === "config" ? " (from the repository)" : ""}`;
+			}
+			const libraries = Object.entries(tool.libraries).map(([name, version]) => `${name} ${version}`);
+			return `bats ${tool.version}${libraries.length === 0 ? "" : ` (${libraries.join(", ")})`}`;
+		}),
 	];
 	return `Set up ${parts.length === 0 ? "nothing" : parts.join(", ")}`;
 };

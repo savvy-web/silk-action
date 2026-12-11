@@ -13,7 +13,7 @@ import {
 	issuePaths,
 } from "../../../src/contract/plan.js";
 import * as setupContract from "../../../src/contract/setup.js";
-import { EXACT_VERSION, INTEGRITY, NAMESPACE } from "../../../src/contract/setup.js";
+import { EXACT_VERSION, INTEGRITY, MAX_TOOLS, NAMESPACE } from "../../../src/contract/setup.js";
 
 /**
  * The plan contract, spec section 7.1: every rule has a refusal below that
@@ -57,7 +57,7 @@ const withCheckout = (plan: Json, fields: Json): Json => ({
 });
 
 const refusals: ReadonlyArray<readonly [string, (plan: Json) => Json]> = [
-	["an unknown top-level key", (p) => ({ ...p, tools: {} })],
+	["an unknown top-level key", (p) => ({ ...p, tools: [] })],
 	["an unknown key inside an operation", (p) => withOp(p, { output: "tail" })],
 	["an unknown key inside checkout", (p) => ({ ...p, checkout: { ...p.checkout, token: "x" } })],
 	["a $schema that is not PlanIdentity.$id", (p) => ({ ...p, $schema: "https://example.com/plan.json" })],
@@ -164,6 +164,24 @@ describe("setup and cache", () => {
 			assert.strictEqual(plan.setup?.install?.ignoreScripts, true);
 			assert.strictEqual(plan.cache?.write, "deps");
 			assert.deepStrictEqual([...(plan.cache?.read ?? [])], ["deps", "main"]);
+		}),
+	);
+
+	it.effect("decodes tools as a list, each entry its own class, and refuses the object form", () =>
+		Effect.gen(function* () {
+			const plan = yield* decodePlan(
+				withSetup({
+					tools: [
+						{ kind: "bats", version: "1.14.0" },
+						{ kind: "biome", source: "config" },
+					],
+				}),
+			);
+			assert.deepStrictEqual(
+				plan.setup?.tools?.map((tool) => tool.kind),
+				["bats", "biome"],
+			);
+			yield* refusedAt(withSetup({ tools: { biome: { version: "2.3.14" } } }));
 		}),
 	);
 
@@ -286,69 +304,122 @@ describe("setup and cache", () => {
 			withSetup({ ...setupFull, install: { mode: "frozen" } }),
 			[[key("setup"), key("install"), key("ignoreScripts")]],
 		],
-		// The tool names are the contract's own words, so they are shown as fields and not quoted as plan text.
+		// The tool names and `kind` are the contract's own words, so they are shown as fields and not quoted as plan text.
 		[
 			"a Biome below the floor",
-			withSetup({ tools: { biome: { version: "1.9.4" } } }),
-			[[key("setup"), key("tools"), key("biome")]],
+			withSetup({ tools: [{ kind: "biome", version: "1.9.4" }] }),
+			// The version member's rule fails at the entry; the config member, tried too, finds a `version` it does not know.
+			[
+				[key("setup"), key("tools"), index(0)],
+				[key("setup"), key("tools"), index(0), key("version")],
+			],
 		],
 		[
 			"a Biome with a version that is not exact",
-			withSetup({ tools: { biome: { version: "latest" } } }),
-			[[key("setup"), key("tools"), key("biome"), key("version")]],
+			withSetup({ tools: [{ kind: "biome", version: "latest" }] }),
+			[[key("setup"), key("tools"), index(0), key("version")]],
 		],
 		// A union's members hold `version` and `source`; the contract's own names stay fields, never quoted plan text.
 		[
 			"a Biome that names a version and a source",
-			withSetup({ tools: { biome: { version: "2.3.14", source: "config" } } }),
+			withSetup({ tools: [{ kind: "biome", version: "2.3.14", source: "config" }] }),
 			[
-				[key("setup"), key("tools"), key("biome"), key("source")],
-				[key("setup"), key("tools"), key("biome"), key("version")],
+				[key("setup"), key("tools"), index(0), key("source")],
+				[key("setup"), key("tools"), index(0), key("version")],
 			],
 		],
 		[
 			"a Biome that names neither",
-			withSetup({ tools: { biome: {} } }),
-			[[key("setup"), key("tools"), key("biome"), key("version")]],
+			withSetup({ tools: [{ kind: "biome" }] }),
+			[
+				[key("setup"), key("tools"), index(0), key("version")],
+				[key("setup"), key("tools"), index(0), key("source")],
+			],
 		],
 		[
 			"a Biome with a source that is not offered",
-			withSetup({ tools: { biome: { source: "plan" } } }),
-			[[key("setup"), key("tools"), key("biome"), key("source")]],
+			withSetup({ tools: [{ kind: "biome", source: "plan" }] }),
+			[[key("setup"), key("tools"), index(0), key("source")]],
 		],
 		[
 			"bats that names no version",
-			withSetup({ tools: { bats: {} } }),
-			[[key("setup"), key("tools"), key("bats"), key("version")]],
+			withSetup({ tools: [{ kind: "bats" }] }),
+			[[key("setup"), key("tools"), index(0), key("version")]],
 		],
 		[
 			"bats libraries that name none",
-			withSetup({ tools: { bats: { version: "1.14.0", libraries: {} } } }),
-			[[key("setup"), key("tools"), key("bats"), key("libraries")]],
+			withSetup({ tools: [{ kind: "bats", version: "1.14.0", libraries: {} }] }),
+			[[key("setup"), key("tools"), index(0), key("libraries")]],
 		],
 		// A library's name has a `-` in it and is the contract's own word, so it is a field and not quoted plan text.
 		[
 			"a library version that is not exact",
-			withSetup({ tools: { bats: { version: "1.14.0", libraries: { "bats-support": "latest" } } } }),
-			[[key("setup"), key("tools"), key("bats"), key("libraries"), key("bats-support")]],
+			withSetup({ tools: [{ kind: "bats", version: "1.14.0", libraries: { "bats-support": "latest" } }] }),
+			[[key("setup"), key("tools"), index(0), key("libraries"), key("bats-support")]],
 		],
 		[
 			"bats-assert without bats-support",
-			withSetup({ tools: { bats: { version: "1.14.0", libraries: { "bats-assert": "2.2.4" } } } }),
-			[[key("setup"), key("tools"), key("bats"), key("libraries")]],
+			withSetup({ tools: [{ kind: "bats", version: "1.14.0", libraries: { "bats-assert": "2.2.4" } }] }),
+			[[key("setup"), key("tools"), index(0), key("libraries")]],
 		],
 		[
 			"a library the plan does not offer",
 			withSetup({
-				tools: { bats: { version: "1.14.0", libraries: { "bats-support": "0.3.0", "bats-detik": "1.0.0" } } },
+				tools: [{ kind: "bats", version: "1.14.0", libraries: { "bats-support": "0.3.0", "bats-detik": "1.0.0" } }],
 			}),
-			[[key("setup"), key("tools"), key("bats"), key("libraries"), other("bats-detik")]],
+			[[key("setup"), key("tools"), index(0), key("libraries"), other("bats-detik")]],
 		],
-		["tools that name nothing", withSetup({ tools: {} }), [[key("setup"), key("tools")]]],
+		["tools that name nothing", withSetup({ tools: [] }), [[key("setup"), key("tools")]]],
 		[
-			"a tool the plan does not offer",
-			withSetup({ tools: { biome: { version: "2.3.14" }, kcov: { version: "43.0.0" } } }),
-			[[key("setup"), key("tools"), other("kcov")]],
+			"the object form of tools",
+			withSetup({ tools: { biome: { version: "2.3.14" } } }),
+			[[key("setup"), key("tools")]],
+		],
+		["a tool with no kind", withSetup({ tools: [{ version: "2.3.14" }] }), [[key("setup"), key("tools"), index(0)]]],
+		[
+			"a kind the plan does not offer",
+			withSetup({
+				tools: [
+					{ kind: "biome", version: "2.3.14" },
+					{ kind: "kcov", version: "43.0.0" },
+				],
+			}),
+			[[key("setup"), key("tools"), index(1)]],
+		],
+		[
+			"a tool with an unknown key",
+			withSetup({ tools: [{ kind: "biome", version: "2.3.14", kcov: true }] }),
+			// The key the plan wrote is named, as plan text (bounded and quoted by each sink); the config member, tried too, adds `version`.
+			[
+				[key("setup"), key("tools"), index(0), other("kcov")],
+				[key("setup"), key("tools"), index(0), key("version")],
+			],
+		],
+		[
+			"a Biome named twice",
+			withSetup({
+				tools: [
+					{ kind: "biome", version: "2.3.14" },
+					{ kind: "bats", version: "1.14.0" },
+					{ kind: "biome", source: "config" },
+				],
+			}),
+			[[key("setup"), key("tools")]],
+		],
+		[
+			"bats named twice",
+			withSetup({
+				tools: [
+					{ kind: "bats", version: "1.14.0" },
+					{ kind: "bats", version: "1.13.0" },
+				],
+			}),
+			[[key("setup"), key("tools")]],
+		],
+		[
+			"more tools than the list may hold",
+			withSetup({ tools: Array.from({ length: MAX_TOOLS + 1 }, () => ({ kind: "biome", version: "2.3.14" })) }),
+			[[key("setup"), key("tools")]],
 		],
 		["a write namespace in upper case", withCache({ write: "Main", read: [] }), [[key("cache"), key("write")]]],
 		["a namespace read twice", withCache({ read: ["a", "a"] }), [[key("cache"), key("read")]]],
@@ -698,7 +769,6 @@ describe("the keys the contract defines", () => {
 			"SetupBiomeConfig",
 			"SetupBats",
 			"SetupBatsLibraries",
-			"SetupTools",
 			"PlanCache",
 		]) {
 			assert.include(names, expected);

@@ -156,20 +156,19 @@ describe("RunResult setup", () => {
 		}),
 	);
 
-	it.effect("carries the tools that finished, each with where its version came from", () =>
+	it.effect("carries the tools that finished, in plan order, each with where its version came from", () =>
 		Effect.gen(function* () {
 			const withTools = {
 				...example,
-				setup: { runtimes: [], tools: { biome: { version: "2.3.14", source: "plan" } } },
+				setup: { runtimes: [], tools: [{ kind: "biome", version: "2.3.14", source: "plan" }] },
 			};
 			const decoded = yield* decodeStrict(withTools);
-			assert.strictEqual(decoded.setup?.tools?.biome?.version, "2.3.14");
-			assert.strictEqual(decoded.setup?.tools?.biome?.source, "plan");
+			assert.deepStrictEqual(decoded.setup?.tools, [{ kind: "biome", version: "2.3.14", source: "plan" }]);
 			const encoded = yield* Schema.encodeUnknownEffect(RunResult)(decoded);
 			assert.deepStrictEqual(JSON.parse(JSON.stringify(encoded)), withTools);
 			yield* decodeStrict({
 				...example,
-				setup: { runtimes: [], tools: { biome: { version: "2.3.14", source: "config" } } },
+				setup: { runtimes: [], tools: [{ kind: "biome", version: "2.3.14", source: "config" }] },
 			});
 		}),
 	);
@@ -181,47 +180,75 @@ describe("RunResult setup", () => {
 				{ "bats-mock": "1.2.5" },
 				{ "bats-support": "0.3.0", "bats-assert": "2.2.4", "bats-file": "0.4.0", "bats-mock": "1.2.5" },
 			]) {
-				const withBats = { ...example, setup: { runtimes: [], tools: { bats: { version: "1.14.0", libraries } } } };
+				const withBats = {
+					...example,
+					setup: { runtimes: [], tools: [{ kind: "bats", version: "1.14.0", libraries }] },
+				};
 				const decoded = yield* decodeStrict(withBats);
-				assert.strictEqual(decoded.setup?.tools?.bats?.version, "1.14.0");
+				assert.strictEqual(decoded.setup?.tools?.[0]?.kind, "bats");
 				const encoded = yield* Schema.encodeUnknownEffect(RunResult)(decoded);
 				assert.deepStrictEqual(JSON.parse(JSON.stringify(encoded)), withBats);
 			}
-			// Biome and bats are reported side by side.
-			const both = yield* decodeStrict({
-				...example,
-				setup: {
-					runtimes: [],
-					tools: { biome: { version: "2.3.14", source: "plan" }, bats: { version: "1.14.0", libraries: {} } },
-				},
-			});
-			assert.strictEqual(both.setup?.tools?.biome?.version, "2.3.14");
-			assert.deepStrictEqual({ ...both.setup?.tools?.bats?.libraries }, {});
+		}),
+	);
+
+	it.effect("reports Biome and bats side by side, in the order they finished, either way round", () =>
+		Effect.gen(function* () {
+			const biome = { kind: "biome", version: "2.3.14", source: "plan" };
+			const bats = { kind: "bats", version: "1.14.0", libraries: {} };
+			for (const tools of [
+				[biome, bats],
+				[bats, biome],
+			]) {
+				const withBoth = { ...example, setup: { runtimes: [], tools } };
+				const decoded = yield* decodeStrict(withBoth);
+				assert.deepStrictEqual(
+					decoded.setup?.tools?.map((tool) => tool.kind),
+					tools.map((tool) => tool.kind),
+				);
+				const encoded = yield* Schema.encodeUnknownEffect(RunResult)(decoded);
+				assert.deepStrictEqual(JSON.parse(JSON.stringify(encoded)), withBoth);
+			}
+		}),
+	);
+
+	it.effect("refuses the object form of the tools report", () =>
+		Effect.gen(function* () {
+			yield* refuse({ runtimes: [], tools: { biome: { version: "2.3.14", source: "plan" } } });
+			yield* refuse({ runtimes: [], tools: { bats: { version: "1.14.0", libraries: {} } } });
+			yield* refuse({ runtimes: [], tools: {} });
 		}),
 	);
 
 	it.effect("refuses a bats report that says more, less or something else", () =>
 		Effect.gen(function* () {
-			yield* refuse({ runtimes: [], tools: { bats: { version: "1.14.0" } } });
-			yield* refuse({ runtimes: [], tools: { bats: { libraries: {} } } });
-			yield* refuse({ runtimes: [], tools: { bats: { version: "latest", libraries: {} } } });
-			yield* refuse({ runtimes: [], tools: { bats: { version: "1.14.0", libraries: {}, source: "plan" } } });
-			yield* refuse({ runtimes: [], tools: { bats: { version: "1.14.0", libraries: { "bats-detik": "1.0.0" } } } });
-			yield* refuse({ runtimes: [], tools: { bats: { version: "1.14.0", libraries: { "bats-support": "latest" } } } });
-			yield* refuse({ runtimes: [], tools: { bats: { version: "1.14.0", libraries: { "bats-support": 3 } } } });
-			yield* refuse({ runtimes: [], tools: { bats: { version: "1.14.0", libraries: [] } } });
+			const bats = (fields: Record<string, unknown>) => ({ runtimes: [], tools: [{ kind: "bats", ...fields }] });
+			yield* refuse(bats({ version: "1.14.0" }));
+			yield* refuse(bats({ libraries: {} }));
+			yield* refuse(bats({ version: "latest", libraries: {} }));
+			yield* refuse(bats({ version: "1.14.0", libraries: {}, source: "plan" }));
+			yield* refuse(bats({ version: "1.14.0", libraries: { "bats-detik": "1.0.0" } }));
+			yield* refuse(bats({ version: "1.14.0", libraries: { "bats-support": "latest" } }));
+			yield* refuse(bats({ version: "1.14.0", libraries: { "bats-support": 3 } }));
+			yield* refuse(bats({ version: "1.14.0", libraries: [] }));
 		}),
 	);
 
 	it.effect("has no tools when none finished, and refuses a tool report that says more or less", () =>
 		Effect.gen(function* () {
 			assert.isUndefined((yield* decodeStrict({ ...example, setup: setupExample })).setup?.tools);
-			yield* refuse({ runtimes: [], tools: { biome: { version: "2.3.14", source: "auto" } } });
-			yield* refuse({ runtimes: [], tools: { biome: { version: "2.3.14" } } });
-			yield* refuse({ runtimes: [], tools: { biome: { source: "plan" } } });
-			yield* refuse({ runtimes: [], tools: { biome: { version: "latest", source: "plan" } } });
-			yield* refuse({ runtimes: [], tools: { biome: { version: "2.3.14", source: "plan", output: "x" } } });
-			yield* refuse({ runtimes: [], tools: { kcov: { version: "43.0.0", source: "plan" } } });
+			const biome = (fields: Record<string, unknown>) => ({ runtimes: [], tools: [{ kind: "biome", ...fields }] });
+			yield* refuse(biome({ version: "2.3.14", source: "auto" }));
+			yield* refuse(biome({ version: "2.3.14" }));
+			yield* refuse(biome({ source: "plan" }));
+			yield* refuse(biome({ version: "latest", source: "plan" }));
+			yield* refuse(biome({ version: "2.3.14", source: "plan", output: "x" }));
+			// An empty list says nothing finished, which is an absent field.
+			yield* refuse({ runtimes: [], tools: [] });
+			// An entry with no kind, another tool's kind, a kind that is not offered.
+			yield* refuse({ runtimes: [], tools: [{ version: "2.3.14", source: "plan" }] });
+			yield* refuse({ runtimes: [], tools: [{ kind: "kcov", version: "43.0.0", source: "plan" }] });
+			yield* refuse({ runtimes: [], tools: [{ kind: "bats", version: "2.3.14", source: "plan" }] });
 		}),
 	);
 
@@ -321,10 +348,12 @@ describe("RunResult setup", () => {
 			for (const [name, child] of Object.entries<Json>(schema.properties ?? {})) walk(child, `${at}.${name}`);
 			if (schema.items !== undefined) walk(schema.items, `${at}[]`);
 			for (const part of schema.allOf ?? []) walk(part, at);
+			for (const part of [...(schema.anyOf ?? []), ...(schema.oneOf ?? [])]) walk(part, at);
 		};
 		walk(root.properties.setup, "setup");
 		// A control: the walk reached the strings it should have, so it cannot pass by finding none.
-		assert.deepStrictEqual(strings.sort(), [
+		// Each kind of entry has its own `kind` and `version`, so a name can be reached twice.
+		assert.deepStrictEqual([...new Set(strings)].sort(), [
 			"setup.install.cache",
 			"setup.install.mode",
 			"setup.packageManager.integrity",
@@ -332,13 +361,13 @@ describe("RunResult setup", () => {
 			"setup.packageManager.version",
 			"setup.runtimes[].name",
 			"setup.runtimes[].version",
-			"setup.tools.bats.libraries.bats-assert",
-			"setup.tools.bats.libraries.bats-file",
-			"setup.tools.bats.libraries.bats-mock",
-			"setup.tools.bats.libraries.bats-support",
-			"setup.tools.bats.version",
-			"setup.tools.biome.source",
-			"setup.tools.biome.version",
+			"setup.tools[].kind",
+			"setup.tools[].libraries.bats-assert",
+			"setup.tools[].libraries.bats-file",
+			"setup.tools[].libraries.bats-mock",
+			"setup.tools[].libraries.bats-support",
+			"setup.tools[].source",
+			"setup.tools[].version",
 		]);
 		assert.notInclude(root.required, "setup");
 	});

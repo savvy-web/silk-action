@@ -45,7 +45,7 @@ const LINUX = HOSTS[0]?.[0] as Host;
 /** The workspace the version-named tests pass: it is never read for a plan that names the version. */
 const WORKSPACE = "/workspace";
 
-const biomeOf = (version: string = VERSION) => new SetupBiomeVersion({ version });
+const biomeOf = (version: string = VERSION) => new SetupBiomeVersion({ kind: "biome", version });
 
 /** The error an `installBiome` run failed with; fails the test when it did not fail with a `SetupError`. */
 const setupErrorOf = (exit: Exit.Exit<unknown, unknown>): SetupError => {
@@ -822,7 +822,7 @@ describe("detectBiomeVersion: the error", () => {
 });
 
 describe("installBiome: the version the repository declares", () => {
-	const config = new SetupBiomeConfig({ source: "config" });
+	const config = new SetupBiomeConfig({ kind: "biome", source: "config" });
 
 	/** `installBiome` for `{ source: "config" }` over a workspace seeded with `seed`, answering a staged binary printing `script`. */
 	const installFromConfig = (seed: MemoryFileSystemSeed, script?: string) =>

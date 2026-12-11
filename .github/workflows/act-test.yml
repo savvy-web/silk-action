@@ -865,7 +865,7 @@ jobs:
           INPUT_PLAN="$(jq -n --arg version "$FIXTURE_VERSION" '{
             "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
             "id": "local-test-tools-biome-config",
-            "setup": { "tools": { "biome": { "source": "config" } } },
+            "setup": { "tools": [{ "kind": "biome", "source": "config" }] },
             "operations": [
               {
                 "kind": "run",
@@ -924,7 +924,7 @@ jobs:
           INPUT_PLAN="$(jq -n --arg version "$NAMED_VERSION" '{
             "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
             "id": "local-test-tools-biome-version",
-            "setup": { "tools": { "biome": { "version": $version } } },
+            "setup": { "tools": [{ "kind": "biome", "version": $version }] },
             "operations": [
               {
                 "kind": "run",
@@ -953,7 +953,7 @@ jobs:
             {
               "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
               "id": "local-test-tools-biome-empty",
-              "setup": { "tools": { "biome": { "source": "config" } } },
+              "setup": { "tools": [{ "kind": "biome", "source": "config" }] },
               "operations": [
                 { "kind": "run", "id": "version", "name": "Biome prints its version", "command": "biome --version" }
               ]
@@ -992,17 +992,19 @@ jobs:
           }
           phases() { jq -r '[.phases[] | .name + ":" + .conclusion] | join(",")' <<<"$1"; }
           operations() { jq -r '[.operations[] | .id + ":" + .conclusion] | join(",")' <<<"$1"; }
-          tools() { jq -c '.setup.tools // "none"' <<<"$1"; }
+          # The whole list, with its keys sorted, so a plan that names one tool is compared as one entry whatever order the
+          # result wrote its keys in.
+          tools() { jq -cS '.setup.tools // "none"' <<<"$1"; }
 
           assert "config: conclusion" "success" "$CONFIG_CONCLUSION"
           assert "config: phases" "plan:success,setup:success,operations:success" "$(phases "$CONFIG")"
           assert "config: operations" "version:success,which:success,ci:success" "$(operations "$CONFIG")"
-          assert "config: tools" "{\"biome\":{\"version\":\"$FIXTURE_VERSION\",\"source\":\"config\"}}" "$(tools "$CONFIG")"
+          assert "config: tools" "[{\"kind\":\"biome\",\"source\":\"config\",\"version\":\"$FIXTURE_VERSION\"}]" "$(tools "$CONFIG")"
 
           assert "named: conclusion" "success" "$NAMED_CONCLUSION"
           assert "named: phases" "plan:success,setup:success,operations:success" "$(phases "$NAMED")"
           assert "named: operations" "version:success,which:success" "$(operations "$NAMED")"
-          assert "named: tools" "{\"biome\":{\"version\":\"$NAMED_VERSION\",\"source\":\"plan\"}}" "$(tools "$NAMED")"
+          assert "named: tools" "[{\"kind\":\"biome\",\"source\":\"plan\",\"version\":\"$NAMED_VERSION\"}]" "$(tools "$NAMED")"
 
           assert "empty: conclusion" "failure" "$EMPTY_CONCLUSION"
           assert "empty: phases" "plan:success,setup:failure" "$(phases "$EMPTY")"
@@ -1050,8 +1052,9 @@ jobs:
               "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
               "id": "local-test-tools-bats",
               "setup": {
-                "tools": {
-                  "bats": {
+                "tools": [
+                  {
+                    "kind": "bats",
                     "version": "1.14.0",
                     "libraries": {
                       "bats-support": "0.3.0",
@@ -1060,7 +1063,7 @@ jobs:
                       "bats-mock": "1.2.5"
                     }
                   }
-                }
+                ]
               },
               "operations": [
                 {
@@ -1143,7 +1146,7 @@ jobs:
             {
               "$schema": "https://raw.githubusercontent.com/savvy-web/silk-action/main/schemas/1.0.0/silk-plan-1.0.0.json",
               "id": "local-test-tools-bats-no-home",
-              "setup": { "tools": { "bats": { "version": "1.14.0", "libraries": { "bats-mock": "1.2.5" } } } },
+              "setup": { "tools": [{ "kind": "bats", "version": "1.14.0", "libraries": { "bats-mock": "1.2.5" } }] },
               "operations": [
                 { "kind": "run", "id": "version", "name": "bats prints its version", "command": "bats --version" }
               ]
@@ -1179,12 +1182,13 @@ jobs:
           }
           phases() { jq -r '[.phases[] | .name + ":" + .conclusion] | join(",")' <<<"$1"; }
           operations() { jq -r '[.operations[] | .id + ":" + .conclusion] | join(",")' <<<"$1"; }
-          tools() { jq -c '.setup.tools // "none"' <<<"$1"; }
+          # The whole list, with its keys sorted: this plan names one tool, so the list is one entry.
+          tools() { jq -cS '.setup.tools // "none"' <<<"$1"; }
 
           assert "bats: conclusion" "success" "$BATS_CONCLUSION"
           assert "bats: phases" "plan:success,setup:success,operations:success" "$(phases "$BATS_RESULT")"
           assert "bats: operations" "version:success,fixture:success,path:success,loader:success" "$(operations "$BATS_RESULT")"
-          assert "bats: tools" '{"bats":{"version":"1.14.0","libraries":{"bats-support":"0.3.0","bats-assert":"2.2.4","bats-file":"0.4.0","bats-mock":"1.2.5"}}}' "$(tools "$BATS_RESULT")"
+          assert "bats: tools" '[{"kind":"bats","libraries":{"bats-assert":"2.2.4","bats-file":"0.4.0","bats-mock":"1.2.5","bats-support":"0.3.0"},"version":"1.14.0"}]' "$(tools "$BATS_RESULT")"
 
           assert "no HOME: conclusion" "failure" "$NOHOME_CONCLUSION"
           assert "no HOME: phases" "plan:success,setup:failure" "$(phases "$NOHOME")"
@@ -1419,7 +1423,7 @@ jobs:
   # install, so it also fails if a frozen install changed a tracked file, which it should not.
   #
   # The plan also sets up Biome at the version this repository's own configuration declares
-  # (`tools: { biome: { source: "config" } }`), so a checkout, the install and the detection are proved together on a
+  # (`tools: [{ kind: "biome", source: "config" }]`), so a checkout, the install and the detection are proved together on a
   # real repository: the plan's checkout puts the commit's `biome.json` in place, and the version the action detects
   # from it must be the one the file names. The expected version is read from that file once, with `jq`, which refuses
   # a file with a comment in it: a comment could otherwise hold a second `schemas/<version>/schema.json` and fool a
@@ -1474,7 +1478,7 @@ jobs:
                   runtimes: [{ name: "node", version: $node }],
                   packageManager: { name: "pnpm", version: $pnpm },
                   install: { mode: "frozen", ignoreScripts: true },
-                  tools: { biome: { source: "config" } }
+                  tools: [{ kind: "biome", source: "config" }]
                 },
                 cache: { write: $namespace, read: [$namespace] },
                 operations: [
@@ -1529,7 +1533,7 @@ jobs:
           check "package manager" "pnpm $PNPM" "$(echo "$RESULT" | jq -r '.setup.packageManager | .name + " " + .version')"
           check "verified" "false" "$(echo "$RESULT" | jq -c '.setup.packageManager.verified')"
           check "install" '{"cache":"miss","ignoreScripts":true,"mode":"frozen"}' "$(echo "$RESULT" | jq -cS '.setup.install')"
-          check "tools" "{\"biome\":{\"source\":\"config\",\"version\":\"$BIOME\"}}" "$(echo "$RESULT" | jq -cS '.setup.tools')"
+          check "tools" "[{\"kind\":\"biome\",\"source\":\"config\",\"version\":\"$BIOME\"}]" "$(echo "$RESULT" | jq -cS '.setup.tools')"
           check "operations" "workspace:success node:success pnpm:success vitest:success commit:success biome:success biome-path:success" \
             "$(echo "$RESULT" | jq -r '.operations | map(.id + ":" + .conclusion) | join(" ")')"
 

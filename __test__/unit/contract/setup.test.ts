@@ -5,6 +5,7 @@ import {
 	EXACT_VERSION,
 	INTEGRITY,
 	MAX_READ_NAMESPACES,
+	MAX_TOOLS,
 	NAMESPACE,
 	PackageManagerName,
 	PlanCache,
@@ -18,6 +19,7 @@ import {
 	SetupInstall,
 	SetupPackageManager,
 	SetupRuntime,
+	SetupTool,
 	SetupTools,
 } from "../../../src/contract/setup.js";
 
@@ -43,6 +45,10 @@ const refuses = (schema: Schema.Top, input: unknown) =>
 		const error = yield* Effect.flip(decodeStrict(schema, input));
 		assert.isTrue(Schema.isSchemaError(error), `expected a SchemaError, got ${String(error)}`);
 	});
+
+/** An entry of a kind: the input with its `kind` put in front, a value that is not an object left as it is. */
+const ofKind = (kind: "biome" | "bats", input: unknown): unknown =>
+	typeof input === "object" && input !== null && !Array.isArray(input) ? { kind, ...input } : input;
 
 describe("EXACT_VERSION", () => {
 	for (const version of [
@@ -314,7 +320,7 @@ describe("SetupBiome", () => {
 	it.effect("decodes an exact version of major version 2 or later, as the version form", () =>
 		Effect.gen(function* () {
 			for (const version of ["2.0.0", "2.3.14", "3.0.0", "2.0.0-beta.1", "10.1.0"]) {
-				const biome = (yield* decodeStrict(SetupBiome, { version })) as SetupBiome;
+				const biome = (yield* decodeStrict(SetupBiome, ofKind("biome", { version }))) as SetupBiome;
 				assert.instanceOf(biome, SetupBiomeVersion);
 				assert.strictEqual((biome as SetupBiomeVersion).version, version);
 			}
@@ -323,7 +329,7 @@ describe("SetupBiome", () => {
 
 	it.effect("decodes the source config, as the config form", () =>
 		Effect.gen(function* () {
-			const biome = (yield* decodeStrict(SetupBiome, { source: "config" })) as SetupBiome;
+			const biome = (yield* decodeStrict(SetupBiome, ofKind("biome", { source: "config" }))) as SetupBiome;
 			assert.instanceOf(biome, SetupBiomeConfig);
 			assert.strictEqual((biome as SetupBiomeConfig).source, "config");
 		}),
@@ -350,45 +356,136 @@ describe("SetupBiome", () => {
 		["the source config with an unknown key", { source: "config", extra: 1 }],
 		["the source config as a bare string", "config"],
 	] as const) {
-		it.effect(`refuses ${label}`, () => refuses(SetupBiome, input));
+		it.effect(`refuses ${label}`, () => refuses(SetupBiome, ofKind("biome", input)));
 	}
+
+	it.effect("is refused with no kind, a kind of another tool and a kind that is not a string", () =>
+		Effect.gen(function* () {
+			yield* refuses(SetupBiome, { version: "2.3.14" });
+			yield* refuses(SetupBiome, { source: "config" });
+			yield* refuses(SetupBiome, { kind: "bats", version: "2.3.14" });
+			yield* refuses(SetupBiome, { kind: "Biome", version: "2.3.14" });
+			yield* refuses(SetupBiome, { kind: 1, version: "2.3.14" });
+			yield* refuses(SetupBiome, { kind: null, source: "config" });
+		}),
+	);
 
 	it.effect("names the tool, the version and the floor when the version is below it", () =>
 		Effect.gen(function* () {
-			const error = yield* Effect.flip(decodeStrict(SetupBiome, { version: "1.9.4" }));
+			const error = yield* Effect.flip(decodeStrict(SetupBiome, ofKind("biome", { version: "1.9.4" })));
 			assert.include(String(error), "biome 1.9.4 is not supported: Biome is supported from major version 2");
 		}),
 	);
 });
 
 describe("SetupTools", () => {
+	const biome = { kind: "biome", version: "2.3.14" } as const;
+	const bats = { kind: "bats", version: "1.14.0" } as const;
+
+	it("allows at most 32 entries", () => {
+		assert.strictEqual(MAX_TOOLS, 32);
+	});
+
 	it.effect("decodes a Biome", () =>
 		Effect.gen(function* () {
-			const tools = (yield* decodeStrict(SetupTools, { biome: { version: "2.3.14" } })) as SetupTools;
-			assert.strictEqual((tools.biome as SetupBiomeVersion | undefined)?.version, "2.3.14");
+			const tools = (yield* decodeStrict(SetupTools, [biome])) as SetupTools;
+			assert.strictEqual(tools.length, 1);
+			assert.instanceOf(tools[0], SetupBiomeVersion);
+			assert.strictEqual((tools[0] as SetupBiomeVersion).version, "2.3.14");
 		}),
 	);
 
 	it.effect("decodes a Biome that is detected from the repository", () =>
 		Effect.gen(function* () {
-			const tools = (yield* decodeStrict(SetupTools, { biome: { source: "config" } })) as SetupTools;
-			assert.instanceOf(tools.biome, SetupBiomeConfig);
+			const tools = (yield* decodeStrict(SetupTools, [{ kind: "biome", source: "config" }])) as SetupTools;
+			assert.instanceOf(tools[0], SetupBiomeConfig);
 		}),
 	);
+
+	it.effect("decodes each entry as its own class, in the order given", () =>
+		Effect.gen(function* () {
+			const tools = (yield* decodeStrict(SetupTools, [bats, biome])) as SetupTools;
+			assert.instanceOf(tools[0], SetupBats);
+			assert.instanceOf(tools[1], SetupBiomeVersion);
+			const reversed = (yield* decodeStrict(SetupTools, [biome, bats])) as SetupTools;
+			assert.instanceOf(reversed[0], SetupBiomeVersion);
+			assert.instanceOf(reversed[1], SetupBats);
+		}),
+	);
+
+	it.effect("accepts exactly the most entries a list may hold, and refuses one more", () =>
+		Effect.gen(function* () {
+			// Distinct kinds are at most two, so the limit is reached with a kind the rules allow once: it is the length that is refused.
+			const many = (count: number) => Array.from({ length: count }, () => biome);
+			const error = yield* Effect.flip(decodeStrict(SetupTools, many(MAX_TOOLS + 1)));
+			assert.isTrue(Schema.isSchemaError(error));
+			assert.notInclude(String(error), "more than once");
+			// At the limit it is the repeated kind that is refused, not the length.
+			const atLimit = yield* Effect.flip(decodeStrict(SetupTools, many(MAX_TOOLS)));
+			assert.include(String(atLimit), "tools names biome more than once");
+		}),
+	);
+
 	for (const [label, input] of [
-		["no tool", {}],
-		["a tool that is not offered", { kcov: { version: "43.0.0" } }],
-		["a tool that is not offered beside Biome", { biome: { version: "2.3.14" }, kcov: { version: "43.0.0" } }],
-		["a Biome as a string", { biome: "2.3.14" }],
-		["a Biome that is empty", { biome: {} }],
+		["the object form of Biome", { biome: { version: "2.3.14" } }],
+		["the object form of bats", { bats: { version: "1.14.0" } }],
+		["the object form holding nothing", {}],
+		["an empty list", []],
+		["null", null],
+		["a string", "biome"],
+		["an entry that is a string", ["biome"]],
+		["an entry with no kind", [{ version: "2.3.14" }]],
+		["an entry with no kind that names a source", [{ source: "config" }]],
+		["an entry of a kind that is not offered", [{ kind: "kcov", version: "43.0.0" }]],
+		["an entry of a kind that is not offered beside Biome", [biome, { kind: "kcov", version: "43.0.0" }]],
+		["an entry whose kind is in another case", [{ kind: "Biome", version: "2.3.14" }]],
+		["an entry whose kind is not a string", [{ kind: 1, version: "2.3.14" }]],
+		["a kind with the other kind's fields", [{ kind: "bats", source: "config" }]],
+		["bats with the Biome's field", [{ kind: "bats", version: "1.14.0", source: "config" }]],
+		["Biome with a bats field", [{ kind: "biome", version: "2.3.14", libraries: { "bats-mock": "1.2.5" } }]],
+		["a Biome that is empty", [{ kind: "biome" }]],
+		["a Biome below the floor", [{ kind: "biome", version: "1.9.4" }]],
+		["a Biome with a version and a source", [{ kind: "biome", version: "2.3.14", source: "config" }]],
+		["an entry with an unknown key", [{ kind: "biome", version: "2.3.14", extra: 1 }]],
+		["a bats that is empty", [{ kind: "bats" }]],
+		["a bats whose libraries name none", [{ kind: "bats", version: "1.14.0", libraries: {} }]],
+		["bats-assert without bats-support", [{ kind: "bats", version: "1.14.0", libraries: { "bats-assert": "2.2.4" } }]],
 	] as const) {
 		it.effect(`refuses ${label}`, () => refuses(SetupTools, input));
 	}
 
-	it.effect("names the rule when no tool is named", () =>
+	it.effect("names the rule when a Biome is named twice", () =>
 		Effect.gen(function* () {
-			const error = yield* Effect.flip(decodeStrict(SetupTools, {}));
-			assert.include(String(error), "tools names nothing to set up");
+			const error = yield* Effect.flip(decodeStrict(SetupTools, [biome, bats, { kind: "biome", source: "config" }]));
+			assert.include(String(error), "tools names biome more than once");
+			const twice = yield* Effect.flip(decodeStrict(SetupTools, [biome, biome]));
+			assert.include(String(twice), "tools names biome more than once");
+		}),
+	);
+
+	it.effect("names the rule when bats is named twice", () =>
+		Effect.gen(function* () {
+			const error = yield* Effect.flip(decodeStrict(SetupTools, [bats, biome, { kind: "bats", version: "1.13.0" }]));
+			assert.include(String(error), "tools names bats more than once");
+		}),
+	);
+
+	it.effect("a Biome and bats once each is fine in either order", () =>
+		Effect.gen(function* () {
+			yield* decodeStrict(SetupTools, [biome, bats]);
+			yield* decodeStrict(SetupTools, [bats, biome]);
+		}),
+	);
+});
+
+describe("SetupTool", () => {
+	it.effect("decodes an entry of either kind and refuses one with no kind", () =>
+		Effect.gen(function* () {
+			assert.instanceOf(yield* decodeStrict(SetupTool, { kind: "biome", version: "2.3.14" }), SetupBiomeVersion);
+			assert.instanceOf(yield* decodeStrict(SetupTool, { kind: "biome", source: "config" }), SetupBiomeConfig);
+			assert.instanceOf(yield* decodeStrict(SetupTool, { kind: "bats", version: "1.14.0" }), SetupBats);
+			yield* refuses(SetupTool, { version: "2.3.14" });
+			yield* refuses(SetupTool, { kind: "bats", source: "config" });
 		}),
 	);
 });
@@ -401,13 +498,15 @@ describe("SetupBats", () => {
 		"bats-mock": "1.2.5",
 	} as const;
 
+	const decodeBats = (input: unknown) => decodeStrict(SetupBats, ofKind("bats", input));
+
 	it("names the four libraries, in the order they are installed", () => {
 		assert.deepStrictEqual([...BATS_LIBRARIES], ["bats-support", "bats-assert", "bats-file", "bats-mock"]);
 	});
 
 	it.effect("decodes bats alone", () =>
 		Effect.gen(function* () {
-			const bats = (yield* decodeStrict(SetupBats, { version: "1.14.0" })) as SetupBats;
+			const bats = (yield* decodeBats({ version: "1.14.0" })) as SetupBats;
 			assert.strictEqual(bats.version, "1.14.0");
 			assert.isUndefined(bats.libraries);
 		}),
@@ -415,7 +514,7 @@ describe("SetupBats", () => {
 
 	it.effect("decodes bats with all four libraries", () =>
 		Effect.gen(function* () {
-			const bats = (yield* decodeStrict(SetupBats, { version: "1.14.0", libraries: LIBRARY_VERSIONS })) as SetupBats;
+			const bats = (yield* decodeBats({ version: "1.14.0", libraries: LIBRARY_VERSIONS })) as SetupBats;
 			assert.instanceOf(bats.libraries, SetupBatsLibraries);
 			assert.deepStrictEqual({ ...bats.libraries }, LIBRARY_VERSIONS);
 		}),
@@ -423,13 +522,13 @@ describe("SetupBats", () => {
 
 	it.effect("decodes bats with only bats-mock, and with bats-support alone", () =>
 		Effect.gen(function* () {
-			yield* decodeStrict(SetupBats, { version: "1.14.0", libraries: { "bats-mock": "1.2.5" } });
-			yield* decodeStrict(SetupBats, { version: "1.14.0", libraries: { "bats-support": "0.3.0" } });
-			yield* decodeStrict(SetupBats, {
+			yield* decodeBats({ version: "1.14.0", libraries: { "bats-mock": "1.2.5" } });
+			yield* decodeBats({ version: "1.14.0", libraries: { "bats-support": "0.3.0" } });
+			yield* decodeBats({
 				version: "1.14.0",
 				libraries: { "bats-support": "0.3.0", "bats-assert": "2.2.4" },
 			});
-			yield* decodeStrict(SetupBats, {
+			yield* decodeBats({
 				version: "1.14.0",
 				libraries: { "bats-support": "0.3.0", "bats-file": "0.4.0" },
 			});
@@ -438,7 +537,7 @@ describe("SetupBats", () => {
 
 	it.effect("decodes a pre-release version of bats and of a library", () =>
 		Effect.gen(function* () {
-			yield* decodeStrict(SetupBats, { version: "1.15.0-rc.1", libraries: { "bats-mock": "1.2.6-beta.1" } });
+			yield* decodeBats({ version: "1.15.0-rc.1", libraries: { "bats-mock": "1.2.6-beta.1" } });
 		}),
 	);
 
@@ -476,12 +575,21 @@ describe("SetupBats", () => {
 		["a library version that is a number", { version: "1.14.0", libraries: { "bats-support": 3 } }],
 		["a library version that is an object", { version: "1.14.0", libraries: { "bats-support": { version: "0.3.0" } } }],
 	] as const) {
-		it.effect(`refuses ${label}`, () => refuses(SetupBats, input));
+		it.effect(`refuses ${label}`, () => refuses(SetupBats, ofKind("bats", input)));
 	}
+
+	it.effect("is refused with no kind, a kind of another tool and a kind in another case", () =>
+		Effect.gen(function* () {
+			yield* refuses(SetupBats, { version: "1.14.0" });
+			yield* refuses(SetupBats, { kind: "biome", version: "1.14.0" });
+			yield* refuses(SetupBats, { kind: "Bats", version: "1.14.0" });
+			yield* refuses(SetupBats, { kind: ["bats"], version: "1.14.0" });
+		}),
+	);
 
 	it.effect("names the rule when libraries name none", () =>
 		Effect.gen(function* () {
-			const error = yield* Effect.flip(decodeStrict(SetupBats, { version: "1.14.0", libraries: {} }));
+			const error = yield* Effect.flip(decodeBats({ version: "1.14.0", libraries: {} }));
 			assert.include(String(error), "bats libraries names no library");
 		}),
 	);
@@ -490,7 +598,7 @@ describe("SetupBats", () => {
 		it.effect(`names the library that needs bats-support: ${name}`, () =>
 			Effect.gen(function* () {
 				const error = yield* Effect.flip(
-					decodeStrict(SetupBats, { version: "1.14.0", libraries: { [name]: LIBRARY_VERSIONS[name] } }),
+					decodeBats({ version: "1.14.0", libraries: { [name]: LIBRARY_VERSIONS[name] } }),
 				);
 				assert.include(String(error), `${name} needs bats-support`);
 			}),
@@ -501,29 +609,31 @@ describe("SetupBats", () => {
 describe("SetupTools bats", () => {
 	it.effect("decodes bats alone and beside Biome", () =>
 		Effect.gen(function* () {
-			const alone = (yield* decodeStrict(SetupTools, { bats: { version: "1.14.0" } })) as SetupTools;
-			assert.instanceOf(alone.bats, SetupBats);
-			assert.isUndefined(alone.biome);
-			const both = (yield* decodeStrict(SetupTools, {
-				biome: { version: "2.3.14" },
-				bats: { version: "1.14.0", libraries: { "bats-support": "0.3.0" } },
-			})) as SetupTools;
-			assert.strictEqual(both.bats?.version, "1.14.0");
-			assert.strictEqual((both.biome as SetupBiomeVersion | undefined)?.version, "2.3.14");
+			const alone = (yield* decodeStrict(SetupTools, [{ kind: "bats", version: "1.14.0" }])) as SetupTools;
+			assert.instanceOf(alone[0], SetupBats);
+			const both = (yield* decodeStrict(SetupTools, [
+				{ kind: "biome", version: "2.3.14" },
+				{ kind: "bats", version: "1.14.0", libraries: { "bats-support": "0.3.0" } },
+			])) as SetupTools;
+			assert.strictEqual((both[1] as SetupBats).version, "1.14.0");
+			assert.strictEqual((both[0] as SetupBiomeVersion).version, "2.3.14");
 		}),
 	);
 
 	it.effect("refuses bats that is empty, a string, or beside a tool the plan does not offer", () =>
 		Effect.gen(function* () {
-			yield* refuses(SetupTools, { bats: {} });
-			yield* refuses(SetupTools, { bats: "1.14.0" });
-			yield* refuses(SetupTools, { bats: { version: "1.14.0" }, kcov: { version: "43.0.0" } });
+			yield* refuses(SetupTools, [{ kind: "bats" }]);
+			yield* refuses(SetupTools, [{ kind: "bats", version: 1 }]);
+			yield* refuses(SetupTools, [
+				{ kind: "bats", version: "1.14.0" },
+				{ kind: "kcov", version: "43.0.0" },
+			]);
 		}),
 	);
 
 	it.effect("a setup that holds only bats is accepted", () =>
 		Effect.gen(function* () {
-			yield* decodeStrict(PlanSetup, { tools: { bats: { version: "1.14.0" } } });
+			yield* decodeStrict(PlanSetup, { tools: [{ kind: "bats", version: "1.14.0" }] });
 		}),
 	);
 });
@@ -531,8 +641,10 @@ describe("SetupTools bats", () => {
 describe("PlanSetup tools", () => {
 	it.effect("decodes a setup that holds only tools", () =>
 		Effect.gen(function* () {
-			const setup = (yield* decodeStrict(PlanSetup, { tools: { biome: { version: "2.3.14" } } })) as PlanSetup;
-			assert.strictEqual((setup.tools?.biome as SetupBiomeVersion | undefined)?.version, "2.3.14");
+			const setup = (yield* decodeStrict(PlanSetup, {
+				tools: [{ kind: "biome", version: "2.3.14" }],
+			})) as PlanSetup;
+			assert.strictEqual((setup.tools?.[0] as SetupBiomeVersion | undefined)?.version, "2.3.14");
 			assert.isUndefined(setup.runtimes);
 		}),
 	);
@@ -543,18 +655,19 @@ describe("PlanSetup tools", () => {
 				runtimes: [{ name: "node", version: "24.11.0" }],
 				packageManager: { name: "pnpm", version: "12.10.1" },
 				install: { mode: "frozen", ignoreScripts: true },
-				tools: { biome: { version: "2.3.14" } },
+				tools: [{ kind: "biome", version: "2.3.14" }],
 			});
 		}),
 	);
 
-	it.effect("refuses empty tools, and a tool the plan does not offer", () =>
+	it.effect("refuses empty tools, the object form, and a tool the plan does not offer", () =>
 		Effect.gen(function* () {
-			yield* refuses(PlanSetup, { tools: {} });
-			yield* refuses(PlanSetup, { tools: { kcov: { version: "43.0.0" } } });
-			yield* refuses(PlanSetup, { tools: { biome: { version: "1.9.4" } } });
-			yield* refuses(PlanSetup, { tools: { biome: { version: "2.3.14", source: "config" } } });
 			yield* refuses(PlanSetup, { tools: [] });
+			yield* refuses(PlanSetup, { tools: {} });
+			yield* refuses(PlanSetup, { tools: { biome: { version: "2.3.14" } } });
+			yield* refuses(PlanSetup, { tools: [{ kind: "kcov", version: "43.0.0" }] });
+			yield* refuses(PlanSetup, { tools: [{ kind: "biome", version: "1.9.4" }] });
+			yield* refuses(PlanSetup, { tools: [{ kind: "biome", version: "2.3.14", source: "config" }] });
 		}),
 	);
 });
@@ -620,7 +733,7 @@ describe("the generated document", () => {
 		assert.include(document, "bats-assert or bats-file without bats-support, which this document cannot state");
 	});
 
-	it("states that setup, tools and the libraries each name at least one part (minProperties)", () => {
+	it("states that setup and the libraries each name at least one part (minProperties)", () => {
 		const titles: Array<string> = [];
 		const walk = (node: unknown): void => {
 			if (Array.isArray(node)) {
@@ -634,7 +747,7 @@ describe("the generated document", () => {
 			}
 		};
 		walk(JSON.parse(document));
-		assert.deepStrictEqual(titles.sort(), ["Plan setup", "Setup BATS libraries", "Setup tools"]);
+		assert.deepStrictEqual(titles.sort(), ["Plan setup", "Setup BATS libraries"]);
 	});
 
 	it("does not say it cannot state a rule it states", () => {

@@ -6,9 +6,11 @@
  * @remarks
  * A field left out of `setup` means "do not set this up". There is no `auto`:
  * every version comes from the plan, exact, except that a Biome may say
- * `{ source: "config" }` and have its version detected from the repository.
- * The action owns the order (runtimes, then the package manager, then the
- * install, then the tools); the plan never states it.
+ * `{ kind: "biome", source: "config" }` and have its version detected from the repository.
+ * The action owns the order of the components (runtimes, then the package manager, then the
+ * install, then the tools); the plan never states it. Within the tools the plan does: `tools` is one list, each
+ * entry says its `kind`, and the list's order is the order they are set up in and the order of their directories on
+ * the `PATH` of the operations.
  *
  * The patterns carry the `u` flag so the JSON Schema generator emits them. The
  * rules between fields (what a package manager needs, what an install needs,
@@ -61,6 +63,9 @@ export const NAMESPACE = /^[a-z0-9][a-z0-9._]{0,62}$/u;
 
 /** The most namespaces a plan's cache may read. */
 export const MAX_READ_NAMESPACES = 8;
+
+/** The most entries a plan's `tools` list may hold. */
+export const MAX_TOOLS = 32;
 
 /** The runtimes a plan may set up. */
 export const RuntimeName = Schema.Literals(["node", "bun", "deno"]).annotate({
@@ -144,6 +149,7 @@ export const BIOME_MAJOR_FLOOR = 2;
 /** Biome at an exact version the plan names. */
 export class SetupBiomeVersion extends Schema.Class<SetupBiomeVersion>("SetupBiomeVersion")(
 	Schema.Struct({
+		kind: Schema.Literal("biome").annotate({ description: "The kind of tool: biome." }),
 		version: ExactVersion,
 	})
 		.annotate({
@@ -164,6 +170,7 @@ export class SetupBiomeVersion extends Schema.Class<SetupBiomeVersion>("SetupBio
 /** Biome at the version the repository's own configuration declares. */
 export class SetupBiomeConfig extends Schema.Class<SetupBiomeConfig>("SetupBiomeConfig")(
 	Schema.Struct({
+		kind: Schema.Literal("biome").annotate({ description: "The kind of tool: biome." }),
 		source: Schema.Literal("config").annotate({
 			description:
 				"config reads the version from the $schema of the biome.jsonc (or, when there is none, the biome.json) at the root of the workspace.",
@@ -234,6 +241,7 @@ export class SetupBatsLibraries extends Schema.Class<SetupBatsLibraries>("SetupB
 /** BATS at an exact version, and the helper libraries a plan wants beside it. */
 export class SetupBats extends Schema.Class<SetupBats>("SetupBats")(
 	Schema.Struct({
+		kind: Schema.Literal("bats").annotate({ description: "The kind of tool: bats." }),
 		version: ExactVersion,
 		libraries: Schema.optionalKey(SetupBatsLibraries).annotateKey({
 			description:
@@ -246,31 +254,40 @@ export class SetupBats extends Schema.Class<SetupBats>("SetupBats")(
 	}),
 ) {}
 
-/** The tools a plan may set up beside the runtimes, the package manager and the install. */
-export class SetupTools extends Schema.Class<SetupTools>("SetupTools")(
-	Schema.Struct({
-		biome: Schema.optionalKey(SetupBiome).annotateKey({
-			description: "Biome to install. Left out means it is not set up.",
-		}),
-		bats: Schema.optionalKey(SetupBats).annotateKey({
-			description: "BATS to install, with its helper libraries. Left out means it is not set up.",
-		}),
+/** The kinds of tool the plan's list may name, each at most once. */
+const TOOL_KINDS = ["biome", "bats"] as const;
+
+/** One tool to set up. Its `kind` says which. */
+export const SetupTool = Schema.Union([SetupBiomeVersion, SetupBiomeConfig, SetupBats]).annotate({
+	description:
+		"One tool to set up. Its kind says which: biome (at an exact version, or at the version the repository's Biome configuration declares) or bats (BATS, with its helper libraries).",
+});
+
+/** One tool to set up. Its `kind` says which. */
+export type SetupTool = typeof SetupTool.Type;
+
+/** The first kind a list of tools names more than once, as a sentence, or `undefined` when none is. */
+const repeatedKind = (tools: ReadonlyArray<SetupTool>): string | undefined => {
+	for (const kind of TOOL_KINDS) {
+		if (tools.filter((tool) => tool.kind === kind).length > 1) return `tools names ${kind} more than once`;
+	}
+	return undefined;
+};
+
+/** The tools a plan sets up after the runtimes, the package manager and the install, as one list. */
+export const SetupTools = Schema.Array(SetupTool)
+	.annotate({
+		title: "Setup tools",
+		description: `The tools to set up, in this order: the order of the list is the order they are installed and the order of their directories on the PATH of the operations, the first entry first. At least one entry and at most ${MAX_TOOLS}. Each kind (biome, bats) appears at most once, a rule this document cannot state.`,
 	})
-		.annotate({
-			title: "Setup tools",
-			description:
-				"The tools to install, each on the PATH of the operations, in this order: Biome, then BATS. A tool left out is not set up. At least one tool is named.",
-		})
-		.check(
-			Schema.makeFilter(
-				(tools) =>
-					tools.biome === undefined && tools.bats === undefined ? "tools names nothing to set up" : undefined,
-				{ description: "Tools names at least one tool." },
-			),
-			// After the filter, so the filter's own message is the one a decode failure carries; this one is for the document.
-			Schema.isMinProperties(1),
-		),
-) {}
+	.check(
+		Schema.isMinLength(1),
+		Schema.isMaxLength(MAX_TOOLS),
+		Schema.makeFilter(repeatedKind, { description: "Each kind of tool appears at most once." }),
+	);
+
+/** The tools a plan sets up after the runtimes, the package manager and the install, as one list. */
+export type SetupTools = typeof SetupTools.Type;
 
 /**
  * The oldest major version of each package manager the kit's installer supports. `bun` has no floor here.
@@ -344,13 +361,13 @@ export class PlanSetup extends Schema.Class<PlanSetup>("PlanSetup")(
 			description: "Install the dependencies. Needs packageManager. Left out means no install runs.",
 		}),
 		tools: Schema.optionalKey(SetupTools).annotateKey({
-			description: "The tools to install after the dependencies. Left out means none is set up.",
+			description: "The tools to install after the dependencies, as a list. Left out means none is set up.",
 		}),
 	})
 		.annotate({
 			title: "Plan setup",
 			description:
-				"What to set up before the operations run, always in this order: runtimes, package manager, install, tools. A part left out is not set up. Every version is exact. At least one part is named. The action refuses a plan that breaks a rule between fields, which this document cannot state: a Biome has major version 2 or later, bats-assert and bats-file need bats-support, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity.",
+				"What to set up before the operations run, always in this order: runtimes, package manager, install, tools. A part left out is not set up. Every version is exact. At least one part is named. The action refuses a plan that breaks a rule between fields, which this document cannot state: a Biome has major version 2 or later, bats-assert and bats-file need bats-support, a tools list names biome at most once and bats at most once, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity.",
 		})
 		.check(
 			Schema.makeFilter(
