@@ -89,13 +89,15 @@ export const TOOL_VERSION = /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$/u;
 export const SHA256 = /^[0-9a-f]{64}$/u;
 
 /**
- * An address a `download` may name: `https:` and a host with no user or password, no whitespace and no backslash. The
- * host is what stands between the scheme and the first `/`, `?` or `#`, and it holds no `@`, so a user cannot be written
- * there. A backslash is refused because a URL parser reads it as a `/`, which would hide an `@` that belongs to the
- * user behind the end of the host; whitespace is refused because a parser drops a tab or a line break from a URL. An `@`
- * after the host (a path such as `/@scope/pkg`) is the address's own and is fine.
+ * An address a `download` may name: `https:` and a host with no user or password, no whitespace, no control character
+ * and no backslash. The host is what stands between the scheme and the first `/`, `?` or `#`, and it holds no `@`, so a
+ * user cannot be written there. A backslash is refused because a URL parser reads it as a `/`, which would hide an `@`
+ * that belongs to the user behind the end of the host; whitespace and every C0 control character (a NUL and a line break
+ * among them) and DEL are refused because a parser drops or rewrites them. An `@` after the host (a path such as
+ * `/@scope/pkg`) is the address's own and is fine.
  */
-export const DOWNLOAD_URL = /^https:\/\/[^\s\\/?#@]+(?:[/?#][^\s\\]*)?$/u;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: the point of the class is to refuse the control characters.
+export const DOWNLOAD_URL = /^https:\/\/[^\s\\/?#@\u0000-\u001f\u007f]+(?:[/?#][^\s\\\u0000-\u001f\u007f]*)?$/u;
 
 /** The longest `binary` a `download` may name, in characters. */
 export const MAX_BINARY_LENGTH = 255;
@@ -344,7 +346,7 @@ export class SetupDownload extends Schema.Class<SetupDownload>("SetupDownload")(
 		}),
 		version: ToolVersion,
 		url: Schema.String.check(Schema.isPattern(DOWNLOAD_URL), Schema.isMaxLength(MAX_URL_LENGTH)).annotate({
-			description: `Where the tool is downloaded from, on a miss in the runner's tool cache. An https address with no user or password, no whitespace and no backslash, at most ${MAX_URL_LENGTH} characters.`,
+			description: `Where the tool is downloaded from, on a miss in the runner's tool cache. An https address with no user or password, no whitespace, no control character and no backslash, at most ${MAX_URL_LENGTH} characters.`,
 		}),
 		format: DownloadFormat,
 		binary: Schema.String.check(Schema.isPattern(FILE_NAME), Schema.isMaxLength(MAX_BINARY_LENGTH)).annotate({

@@ -866,6 +866,12 @@ describe("SetupDownload", () => {
 		["a leading space", ` ${URL}`],
 		["a trailing line break", `${URL}\n`],
 		["a backslash", "https://github.com/a\\b.tar.gz"],
+		["a NUL in the host", "https://git\u0000hub.com/a.tar.gz"],
+		["a NUL in the path", "https://github.com/a\u0000b.tar.gz"],
+		["a C0 control character in the query", "https://github.com/a.tar.gz?x=\u001fy"],
+		["an escape character in the fragment", "https://github.com/a.tar.gz#\u001bx"],
+		["a DEL in the host", "https://git\u007fhub.com/a.tar.gz"],
+		["a DEL in the path", "https://github.com/a\u007fb.tar.gz"],
 		[
 			"an address one character over the limit",
 			`https://example.test/${"a".repeat(MAX_URL_LENGTH - "https://example.test/".length + 1)}`,
