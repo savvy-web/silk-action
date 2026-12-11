@@ -219,9 +219,6 @@ catalogs:
     '@effected/github':
       specifier: ^0.38.0
       version: 0.38.0
-    '@effected/github-actions':
-      specifier: ^0.43.0
-      version: 0.43.0
     '@effected/jsonc':
       specifier: ^0.27.0
       version: 0.27.0
@@ -293,6 +290,7 @@ overrides:
   '@effected/*>@effect/sql-sqlite-wasm': 4.2.1
   '@effected/*>@effect/vitest': 4.2.1
   '@effected/*>effect': 4.2.1
+  '@effected/github-actions': file:../../spencerbeggs/effected/packages/github-actions/dist/prod/npm/pkg
 
 pnpmfileChecksum: sha256-iM0h76vKAEZH4BziwJ2JniM5xjeP+l6V8FuTkdh7Brg=
 
@@ -310,8 +308,8 @@ importers:
         specifier: catalog:effected
         version: 0.46.0(effect@4.2.1)
       '@effected/github-actions':
-        specifier: catalog:effected
-        version: 0.43.0(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(@effected/jsonc@0.27.0(effect@4.2.1))(@effected/toml@0.24.0(effect@4.2.1))(effect@4.2.1)(supports-color@8.1.1)
+        specifier: file:../../spencerbeggs/effected/packages/github-actions/dist/prod/npm/pkg
+        version: file:../../spencerbeggs/effected/packages/github-actions/dist/prod/npm/pkg(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(@effected/jsonc@0.27.0(effect@4.2.1))(@effected/toml@0.24.0(effect@4.2.1))(effect@4.2.1)(supports-color@8.1.1)
       '@effected/jsonc':
         specifier: catalog:effected
         version: 0.27.0(effect@4.2.1)
@@ -730,8 +728,8 @@ packages:
     peerDependencies:
       effect: ~4.2.0
 
-  '@effected/github-actions@0.43.0':
-    resolution: {integrity: sha512-qvaQEMhDTuW0Nmgm9Zr6+RhTJF7rJzVB8/+xG8HiE1Ylm8NDODMJ0EOX6F1+GOVs0nvP6FfyaeHyUwFNSMuOzA==}
+  '@effected/github-actions@file:../../spencerbeggs/effected/packages/github-actions/dist/prod/npm/pkg':
+    resolution: {directory: ../../spencerbeggs/effected/packages/github-actions/dist/prod/npm/pkg, type: directory}
     engines: {node: '>=24.11.0'}
     peerDependencies:
       '@effect/platform-node': ~4.2.0
@@ -3703,7 +3701,7 @@ snapshots:
       '@effected/files': 0.13.0(effect@4.2.1)
       effect: 4.2.1
 
-  '@effected/github-actions@0.43.0(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(@effected/jsonc@0.27.0(effect@4.2.1))(@effected/toml@0.24.0(effect@4.2.1))(effect@4.2.1)(supports-color@8.1.1)':
+  '@effected/github-actions@file:../../spencerbeggs/effected/packages/github-actions/dist/prod/npm/pkg(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(@effected/jsonc@0.27.0(effect@4.2.1))(@effected/toml@0.24.0(effect@4.2.1))(effect@4.2.1)(supports-color@8.1.1)':
     dependencies:
       '@effect/platform-node': 4.2.1(effect@4.2.1)(redis@6.4.0)
       '@effected/crypto': 0.9.0(effect@4.2.1)

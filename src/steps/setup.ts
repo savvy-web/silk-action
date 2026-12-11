@@ -204,7 +204,7 @@ const reportOfTool = (tool: InstalledTool): NonNullable<SetupReport["tools"]>[nu
 		case "bats":
 			return { kind: "bats", version: tool.version, libraries: tool.libraries };
 		case "download":
-			return { kind: "download", name: tool.name, version: tool.version };
+			return { kind: "download", name: tool.name, version: tool.version, verified: tool.verified };
 	}
 };
 

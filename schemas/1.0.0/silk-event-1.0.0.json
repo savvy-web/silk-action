@@ -362,12 +362,17 @@
 												"type": "string",
 												"pattern": "^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$",
 												"description": "The version of a tool as the plan spells it: letters, digits, dots, pluses, underscores and dashes, 1 to 64 characters, starting with a letter or digit. It names the tool's entry in the runner's tool cache and is not read as a version."
+											},
+											"verified": {
+												"type": "boolean",
+												"description": "True only when the plan gave a sha256 and the download was checked against it: a fresh download that hashed to it, or a tool-cache entry whose record holds it. False when the plan gave none. The record is a note of what was verified when the entry was installed, not a re-hash, and anything that can write the runner's tool cache can forge it."
 											}
 										},
 										"required": [
 											"kind",
 											"name",
-											"version"
+											"version",
+											"verified"
 										],
 										"additionalProperties": false,
 										"description": "A downloaded tool, set up under this name and version."

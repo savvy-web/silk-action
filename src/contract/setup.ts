@@ -330,7 +330,7 @@ export const ToolVersion = Schema.String.check(Schema.isPattern(TOOL_VERSION)).a
 /** The formats a downloaded tool may come in. */
 const DownloadFormat = Schema.Literals(["file", "tar", "zip"]).annotate({
 	description:
-		"How the address serves the tool: file is the executable itself, tar is a gzip-compressed tarball (.tar.gz or .tgz) and zip is a zip archive. Nothing else is unpacked.",
+		"How the address serves the tool: file is the executable itself, tar is a tarball under gzip, xz, bzip2 or no compression (.tar.gz, .tgz, .tar.xz, .tar.bz2 or .tar) and zip is a zip archive. A tarball is extracted with tar xf, which detects the compression. On Linux GNU tar needs the xz or bzip2 program for those two, which the hosted images have, and a runner without it fails the install. No other compression is promised.",
 });
 
 /**
@@ -366,13 +366,13 @@ export class SetupDownload extends Schema.Class<SetupDownload>("SetupDownload")(
 			}),
 		).annotateKey({
 			description:
-				"The digest the downloaded file must hash to, compared when the file is downloaded and before anything is cached. The tool is cached under a name that holds the digest, so a hit is only an entry installed under it: an entry an earlier job left for the same name and version with no digest or with another digest is never used, and the tool is downloaded and checked. A hit is not hashed again: the name is a note of what was checked when the entry was installed, and anything that can write the runner's tool cache can put an entry under it. Left out means no digest is compared and an entry under the name and version is used as it is.",
+				"The digest the downloaded file must hash to, compared when the file is downloaded and before anything is cached. A record of it is written beside the entry, and a hit in the runner's tool cache counts only when that record holds the digest: an entry left with no digest, with another digest or by a release before the record existed is downloaded again, checked and installed over the entry, once. A download that fails the check fails setup and leaves the old entry in place. A hit is not hashed again: the record is a note of what was checked when the entry was installed, not a re-hash, and anything that can write the runner's tool cache can forge it. Left out means no digest is compared, an entry under the name and version is used as it is, and the result says verified is false.",
 		}),
 	})
 		.annotate({
 			title: "Setup download",
 			description:
-				"A tool the plan describes and the runner's tool installer provides: its name, version, address, format and binary. The runner's tool cache is looked in first, and the address is used only on a miss; with a sha256 the entry is looked for under a name that holds the digest. The tool is not run to check its version, and nothing is built. A subdirectory needs format tar or zip, which this document cannot state. The binary's directory goes on the PATH of the operations, in the order of the list.",
+				"A tool the plan describes and the runner's tool installer provides: its name, version, address, format and binary. The runner's tool cache is looked in first, and the address is used only on a miss; with a sha256 a hit counts only when the entry's record holds the digest. The tool is not run to check its version, and nothing is built. A subdirectory needs format tar or zip, which this document cannot state. The binary's directory goes on the PATH of the operations, in the order of the list.",
 		})
 		.check(
 			Schema.makeFilter(

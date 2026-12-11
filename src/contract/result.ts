@@ -132,6 +132,10 @@ const SetupResult = Schema.Struct({
 					kind: toolKind("download"),
 					name: ToolName,
 					version: ToolVersion,
+					verified: Schema.Boolean.annotate({
+						description:
+							"True only when the plan gave a sha256 and the download was checked against it: a fresh download that hashed to it, or a tool-cache entry whose record holds it. False when the plan gave none. The record is a note of what was verified when the entry was installed, not a re-hash, and anything that can write the runner's tool cache can forge it.",
+					}),
 				}).annotate({ description: "A downloaded tool, set up under this name and version." }),
 			]),
 		)

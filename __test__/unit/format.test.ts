@@ -124,7 +124,10 @@ describe("run headlines", () => {
 
 	it("names a download by its name and version, in the order the tools finished", () => {
 		assert.strictEqual(
-			formatSetUp({ runtimes: [], tools: [{ kind: "download", name: "actionlint", version: "1.7.9" }] }),
+			formatSetUp({
+				runtimes: [],
+				tools: [{ kind: "download", name: "actionlint", version: "1.7.9", verified: false }],
+			}),
 			"Set up actionlint 1.7.9",
 		);
 		assert.strictEqual(
@@ -132,7 +135,7 @@ describe("run headlines", () => {
 				runtimes: [],
 				tools: [
 					{ kind: "biome", version: "2.3.14", source: "plan" },
-					{ kind: "download", name: "actionlint", version: "1.7.9" },
+					{ kind: "download", name: "actionlint", version: "1.7.9", verified: false },
 					{ kind: "bats", version: "1.14.0", libraries: {} },
 				],
 			}),

@@ -1047,7 +1047,7 @@ describe("dist/ run as the runner runs it", () => {
 				runtimes: [],
 				tools: [
 					{ kind: "biome", version: "2.3.14", source: "plan" },
-					{ kind: "download", name: "actionlint", version: "1.7.9" },
+					{ kind: "download", name: "actionlint", version: "1.7.9", verified: false },
 					{ kind: "bats", version: "1.14.0", libraries: {} },
 				],
 			});
@@ -1072,10 +1072,10 @@ describe("dist/ run as the runner runs it", () => {
 			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
 		}, 30_000);
 
-		// A digest is part of the cache name: an entry under the plain name, which nothing checked against this digest, is never
-		// a hit for a plan that gave one, and an entry under the digest's name is. The address answers nothing, so a run that
-		// did not hit fails at the download.
-		it("a download with a sha256 hits only the entry under its digest's name", async () => {
+		// A digest is checked against the entry's record: an entry with no record, which nothing checked against this digest, is
+		// never a hit for a plan that gave one, and an entry whose record holds it is. The address answers nothing, so a run
+		// that did not hit fails at the download.
+		it("a download with a sha256 hits only an entry whose record holds it, and says verified", async () => {
 			const sha256 = "ab".repeat(32);
 			const plan = withSetup(
 				{
@@ -1097,36 +1097,44 @@ describe("dist/ run as the runner runs it", () => {
 					{ id: "run", command: "actionlint" },
 				],
 			);
-			const entry = (tool: string) => ({
-				tool,
-				version: "1.7.9",
-				files: { "bin/actionlint": "#!/bin/sh\nprintf 'FAKE-ACTIONLINT-RAN\\n'\n" },
-			});
-			const plainOnly = await runBundleAsync({
+			const files = { "bin/actionlint": "#!/bin/sh\nprintf 'FAKE-ACTIONLINT-RAN\\n'\n" };
+			const record = (digest: string) => JSON.stringify({ package: `sha256.${digest}` });
+			for (const [label, entryFiles] of [
+				["no record", files],
+				["another digest's record", { ...files, ".effected-integrity.json": record("cd".repeat(32)) }],
+			] as const) {
+				const refused = await runBundleAsync({
+					distDir,
+					inputs: runnerInputs({ plan: JSON.stringify(plan) }),
+					toolCache: [{ tool: "silk-tool-actionlint", version: "1.7.9", files: entryFiles }],
+				});
+				assert.strictEqual(refused.main.status, 1, `${label}: ${refused.main.stdout}${refused.main.stderr}`);
+				const failed = await resultOf(refused, `a download with a digest and an entry with ${label}`);
+				assert.deepStrictEqual(phasesOf(failed), ["plan:success", "setup:failure"]);
+				assert.notInclude(refused.main.stdout, "FAKE-ACTIONLINT-RAN");
+			}
+			const held = await runBundleAsync({
 				distDir,
 				inputs: runnerInputs({ plan: JSON.stringify(plan) }),
-				toolCache: [entry("silk-tool-actionlint")],
+				toolCache: [
+					{
+						tool: "silk-tool-actionlint",
+						version: "1.7.9",
+						files: { ...files, ".effected-integrity.json": record(sha256) },
+					},
+				],
 			});
-			assert.strictEqual(plainOnly.main.status, 1, plainOnly.main.stdout + plainOnly.main.stderr);
-			const failed = await resultOf(plainOnly, "a download with a digest and only a plain entry");
-			assert.deepStrictEqual(phasesOf(failed), ["plan:success", "setup:failure"]);
-			assert.notInclude(plainOnly.main.stdout, "FAKE-ACTIONLINT-RAN");
-			const named = await runBundleAsync({
-				distDir,
-				inputs: runnerInputs({ plan: JSON.stringify(plan) }),
-				toolCache: [entry("silk-tool-actionlint"), entry(`silk-tool-actionlint+${sha256}`)],
-			});
-			assert.strictEqual(named.main.status, 0, named.main.stdout + named.main.stderr);
-			const lines = linesOf(named.main.stdout);
+			assert.strictEqual(held.main.status, 0, held.main.stdout + held.main.stderr);
+			const lines = linesOf(held.main.stdout);
 			assert.include(lines, "FAKE-ACTIONLINT-RAN");
 			assert.isTrue(
-				lines.some((line) => line.endsWith(`silk-tool-actionlint+${sha256}/1.7.9/x64/bin/actionlint`)),
-				named.main.stdout,
+				lines.some((line) => line.endsWith("silk-tool-actionlint/1.7.9/x64/bin/actionlint")),
+				held.main.stdout,
 			);
-			const result = await resultOf(named, "a download with a digest and its entry");
+			const result = await resultOf(held, "a download with a digest and its record");
 			assert.deepStrictEqual(result.setup, {
 				runtimes: [],
-				tools: [{ kind: "download", name: "actionlint", version: "1.7.9" }],
+				tools: [{ kind: "download", name: "actionlint", version: "1.7.9", verified: true }],
 			});
 		}, 30_000);
 
@@ -2017,8 +2025,8 @@ describe("dist/ carries no heavy engine", () => {
 		});
 	}
 
-	// `@effected/npm` resolves to two versions in this tree (0.38.1 for this repository and the kit, 0.38.0
-	// inside the development toolchain), and only one of them may reach the bundle. `InvalidPackageManagerPinError` is the class tag of
+	// `@effected/npm` resolves to one version in this tree (0.39.0), but the development toolchain has asked for another
+	// before (0.38.1 under `@savvy-web/silk` 5.1.21), and only one copy may reach the bundle. `InvalidPackageManagerPinError` is the class tag of
 	// the package's pin parser: it survives minification as one string per copy, and the control is that the
 	// installed source of each copy holds it, so a second copy in `main.js` would make the count two.
 	it("carries one copy of @effected/npm: its pin parser's tag appears once in main.js and never in post.js", () => {

@@ -214,7 +214,7 @@ describe("RunResult setup", () => {
 
 	it.effect("reports a download by its name and version, in the order it finished among the other tools", () =>
 		Effect.gen(function* () {
-			const download = { kind: "download", name: "actionlint", version: "1.7.9" };
+			const download = { kind: "download", name: "actionlint", version: "1.7.9", verified: true };
 			const biome = { kind: "biome", version: "2.3.14", source: "plan" };
 			for (const tools of [
 				[download],
@@ -239,17 +239,49 @@ describe("RunResult setup", () => {
 				runtimes: [],
 				tools: [{ kind: "download", ...fields }],
 			});
-			yield* refuse(download({ name: "actionlint" }));
-			yield* refuse(download({ version: "1.7.9" }));
-			yield* refuse(download({ name: "ActionLint", version: "1.7.9" }));
-			yield* refuse(download({ name: "a/b", version: "1.7.9" }));
-			yield* refuse(download({ name: "actionlint", version: "1/9" }));
-			yield* refuse(download({ name: "actionlint", version: "1.7.9\n" }));
-			yield* refuse(download({ name: "actionlint", version: 1 }));
-			yield* refuse(download({ name: "actionlint", version: "1.7.9", url: "https://example.test/a" }));
-			yield* refuse(download({ name: "actionlint", version: "1.7.9", binary: "actionlint" }));
-			yield* refuse(download({ name: "actionlint", version: "1.7.9", source: "plan" }));
-			yield* refuse(download({ name: "actionlint", version: "1.7.9", output: "x" }));
+			yield* refuse(download({ name: "actionlint", verified: false }));
+			yield* refuse(download({ version: "1.7.9", verified: false }));
+			yield* refuse(download({ name: "ActionLint", version: "1.7.9", verified: false }));
+			yield* refuse(download({ name: "a/b", version: "1.7.9", verified: false }));
+			yield* refuse(download({ name: "actionlint", version: "1/9", verified: false }));
+			yield* refuse(download({ name: "actionlint", version: "1.7.9\n", verified: false }));
+			yield* refuse(download({ name: "actionlint", version: 1, verified: false }));
+			yield* refuse(download({ name: "actionlint", version: "1.7.9", verified: false, url: "https://example.test/a" }));
+			yield* refuse(download({ name: "actionlint", version: "1.7.9", verified: false, binary: "actionlint" }));
+			yield* refuse(download({ name: "actionlint", version: "1.7.9", verified: false, source: "plan" }));
+			yield* refuse(download({ name: "actionlint", version: "1.7.9", verified: false, output: "x" }));
+			yield* refuse(download({ name: "actionlint", version: "1.7.9", verified: false, sha256: "ab".repeat(32) }));
+		}),
+	);
+
+	it.effect("says whether a download was verified: a boolean, and nothing else is accepted in its place", () =>
+		Effect.gen(function* () {
+			const download = (fields: Record<string, unknown>) => ({
+				runtimes: [],
+				tools: [{ kind: "download", name: "actionlint", version: "1.7.9", ...fields }],
+			});
+			for (const verified of [true, false]) {
+				const decoded = yield* decodeStrict({ ...example, setup: download({ verified }) });
+				assert.deepStrictEqual(decoded.setup?.tools, [
+					{ kind: "download", name: "actionlint", version: "1.7.9", verified },
+				]);
+			}
+			// Absent says nothing, which is a different statement from `false`: the field is required.
+			yield* refuse(download({}));
+			for (const verified of ["true", "false", 1, 0, null, "verified"]) yield* refuse(download({ verified }));
+		}),
+	);
+
+	it.effect("gives verified to no other kind of tool", () =>
+		Effect.gen(function* () {
+			yield* refuse({
+				runtimes: [],
+				tools: [{ kind: "biome", version: "2.3.14", source: "plan", verified: false }],
+			});
+			yield* refuse({
+				runtimes: [],
+				tools: [{ kind: "bats", version: "1.14.0", libraries: {}, verified: false }],
+			});
 		}),
 	);
 
@@ -328,6 +360,15 @@ describe("RunResult setup", () => {
 	it("describes verified as a note of what the install checked, not a re-hash", () => {
 		const document = JSON.stringify(Schema.toJsonSchemaDocument(RunResult));
 		assert.include(document, "not a re-hash");
+	});
+
+	it("describes a download's verified as checked against the plan's sha256, and as a note, not a re-hash", () => {
+		const document: Json = Schema.toJsonSchemaDocument(RunResult);
+		const text = JSON.stringify(document);
+		// One description for the package manager's field and one for the download's.
+		assert.strictEqual(text.split("not a re-hash").length - 1, 2);
+		assert.include(text, "True only when the plan gave a sha256 and the download was checked against it");
+		assert.include(text, "False when the plan gave none.");
 	});
 
 	it.effect("takes each cache outcome and no other", () =>

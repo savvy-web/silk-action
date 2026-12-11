@@ -1138,6 +1138,23 @@ describe("the generated document", () => {
 		assert.include(document, "a name appears once");
 	});
 
+	it("says what a tar is and what the kit's record does with a sha256, and no longer a digest in the name", () => {
+		// A tarball under any compression the runner's tar reads, with the one thing a runner can lack said.
+		assert.include(document, "tar xf, which detects the compression");
+		assert.include(document, "xz or bzip2 program");
+		assert.notInclude(document, "gzip-compressed");
+		assert.notInclude(document, "zstd");
+		// The record, what a hit under a digest needs, and what happens to an entry without it.
+		assert.include(document, "a hit in the runner's tool cache counts only when that record holds the digest");
+		assert.include(document, "downloaded again, checked and installed over the entry, once");
+		assert.include(document, "leaves the old entry in place");
+		assert.include(document, "not a re-hash");
+		assert.include(document, "the result says verified is false");
+		// The stand-in it replaced is gone from every sentence.
+		assert.notInclude(document, "name that holds the digest");
+		assert.notInclude(document, "under a name that holds");
+	});
+
 	it("says no wall clock and no auto", () => {
 		assert.notMatch(`${document}${cacheDocument}`, /wall[- ]clock/i);
 		assert.notInclude(`${document}${cacheDocument}`, '"auto"');

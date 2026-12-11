@@ -53,12 +53,17 @@ export const versionScript = (name: RuntimeName, version: string): string => pri
 /**
  * What a staged tool is: where its entry is and the directory holding its executable. The kit's `ToolEntry` also
  * carries the binary's path and whether the call hit the cache (a recorder fills those in from the call), and a
- * `ProvisionedFile` whether it replaced an entry (the double sets that itself), so a staged answer is only the two
- * directories.
+ * `ProvisionedFile` whether it replaced an entry (the double sets that itself), so a staged answer is the two
+ * directories, and, for a test that needs the kit's `verified` to differ from what the call implies, that answer.
  */
 export interface StagedTool {
 	readonly directory: string;
 	readonly binDir: string;
+	/**
+	 * What the kit answers for `verified`. Left out, a recorder answers what a fresh install answers: `true` for a call
+	 * that gave a `sha256` (the download was hashed against it) and `false` for one that gave none.
+	 */
+	readonly verified?: boolean;
 }
 
 /**
@@ -95,7 +100,8 @@ export interface FileProvisioning {
 }
 
 /**
- * A `provisionFile` override that records its options and answers `answer(options)`: a fresh install (`hit: false`).
+ * A `provisionFile` override that records its options and answers `answer(options)`: a fresh install (`hit: false`),
+ * `verified` as the kit answers it for one (`true` when the call gave a `sha256`, unless the staged answer says otherwise).
  *
  * @remarks
  * A plain function, which the kit's double accepts (`ToolInstallerTestOverrides`). The double runs a call's `verify`
@@ -110,7 +116,12 @@ const recordingFile =
 			const staged = answer(options);
 			return staged instanceof ToolInstallerError
 				? Effect.fail(staged)
-				: Effect.succeed({ ...staged, binary: `${staged.binDir}/${options.binary}`, hit: false });
+				: Effect.succeed({
+						...staged,
+						binary: `${staged.binDir}/${options.binary}`,
+						hit: false,
+						verified: staged.verified ?? options.sha256 !== undefined,
+					});
 		});
 
 /**
@@ -135,6 +146,7 @@ const recordingArchive =
 						...staged,
 						binary: options.binary === undefined ? undefined : `${staged.binDir}/${options.binary}`,
 						hit: false,
+						verified: staged.verified ?? options.sha256 !== undefined,
 					});
 		});
 

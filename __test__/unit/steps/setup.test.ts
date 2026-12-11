@@ -113,6 +113,8 @@ const setUp = (
 		readonly batsFailing?: { readonly tool: string; readonly error: ToolInstallerError };
 		/** Makes the install of the named download (its tool-cache name) fail with the kit's error. */
 		readonly downloadFailing?: { readonly name: string; readonly error: ToolInstallerError };
+		/** What the kit answers for `verified` on every download. Left out, it answers a fresh install's: true with a `sha256`. */
+		readonly downloadVerified?: boolean;
 		/** Sets `HOME` in the environment to a temp directory the libraries can be installed under. */
 		readonly withHome?: boolean;
 		/** What the kit says about the integrity check on the package manager it answers. */
@@ -179,6 +181,8 @@ const setUp = (
 			const managerCalls: Array<InstallCall> = [];
 			// The kit's double over a scratch root: its `place` copies a library on this disk, as the live one does.
 			const kit = yield* ToolInstaller.pipe(Effect.provide((yield* seededToolCache([])).layer));
+			const downloadAnswer = (download: { readonly directory: string; readonly binDir: string }) =>
+				options.downloadVerified === undefined ? download : { ...download, verified: options.downloadVerified };
 			const answerArchive = (call: ProvisionCall) => {
 				order.push(call.tool);
 				if (call.tool === options.failing) {
@@ -188,7 +192,7 @@ const setUp = (
 				if (call.tool === "bats") return stagedBats;
 				const download = stagedDownloads.get(call.tool);
 				if (download !== undefined) {
-					return options.downloadFailing?.name === call.tool ? options.downloadFailing.error : download;
+					return options.downloadFailing?.name === call.tool ? options.downloadFailing.error : downloadAnswer(download);
 				}
 				return (stagedLibraries.get(call.tool) ?? staged.get(call.tool)) as {
 					readonly directory: string;
@@ -205,7 +209,9 @@ const setUp = (
 							order.push(call.tool);
 							const download = stagedDownloads.get(call.tool);
 							if (download !== undefined) {
-								return options.downloadFailing?.name === call.tool ? options.downloadFailing.error : download;
+								return options.downloadFailing?.name === call.tool
+									? options.downloadFailing.error
+									: downloadAnswer(download);
 							}
 							return options.toolFailing ?? stagedTool;
 						},
@@ -1340,7 +1346,7 @@ describe("runSetup", () => {
 							]);
 							assert.deepStrictEqual(exit.value.report.tools, [
 								{ kind: "biome", version: "2.3.14", source: "plan" },
-								{ kind: "download", name: "actionlint", version: "1.7.9" },
+								{ kind: "download", name: "actionlint", version: "1.7.9", verified: false },
 								{ kind: "bats", version: "1.14.0", libraries: {} },
 							]);
 						}),
@@ -1390,6 +1396,47 @@ describe("runSetup", () => {
 						}),
 					);
 
+					it.live("reports verified as the kit answered it, and only for a download", () =>
+						Effect.gen(function* () {
+							const checked = new SetupDownload({ ...actionlint, sha256: "ab".repeat(32) });
+							const checkedFile = new SetupDownload({
+								...shfmt,
+								name: "shellcheck",
+								binary: "shellcheck",
+								version: "0.11.0",
+								sha256: "cd".repeat(32),
+							});
+							// A fresh install under a digest is checked against it; one under none is not.
+							const fresh = yield* setUp(listed([checked, shfmt, checkedFile, biomeAt]));
+							assert.isTrue(
+								Exit.isSuccess(fresh.exit),
+								Exit.isFailure(fresh.exit) ? Cause.pretty(fresh.exit.cause) : "",
+							);
+							if (!Exit.isSuccess(fresh.exit)) return;
+							assert.deepStrictEqual(fresh.exit.value.report.tools, [
+								{ kind: "download", name: "actionlint", version: "1.7.9", verified: true },
+								{ kind: "download", name: "shfmt", version: "3.12.0", verified: false },
+								{ kind: "download", name: "shellcheck", version: "0.11.0", verified: true },
+								{ kind: "biome", version: "2.3.14", source: "plan" },
+							]);
+							// What the kit answers decides it, not the plan: a digest the kit did not check is `false`, and none can be `true`.
+							const unchecked = yield* setUp(listed([checked]), { downloadVerified: false });
+							assert.isTrue(Exit.isSuccess(unchecked.exit));
+							if (Exit.isSuccess(unchecked.exit)) {
+								assert.deepStrictEqual(unchecked.exit.value.report.tools, [
+									{ kind: "download", name: "actionlint", version: "1.7.9", verified: false },
+								]);
+							}
+							const free = yield* setUp(listed([actionlint]), { downloadVerified: true });
+							assert.isTrue(Exit.isSuccess(free.exit));
+							if (Exit.isSuccess(free.exit)) {
+								assert.deepStrictEqual(free.exit.value.report.tools, [
+									{ kind: "download", name: "actionlint", version: "1.7.9", verified: true },
+								]);
+							}
+						}),
+					);
+
 					it.live("is set up after the install, which never sees it on its PATH", () =>
 						Effect.gen(function* () {
 							const { exit, written, stagedDownloads } = yield* setUp(listed([actionlint]), {
@@ -1434,7 +1481,7 @@ describe("runSetup", () => {
 							assert.deepStrictEqual(first.order, ["silk-tool-actionlint"]);
 							const later = yield* setUp(new PlanSetup({ tools: [actionlint, biomeAt] }), { toolFailing: toolFailure });
 							assert.deepStrictEqual(stepErrorOf(later.exit).report.tools, [
-								{ kind: "download", name: "actionlint", version: "1.7.9" },
+								{ kind: "download", name: "actionlint", version: "1.7.9", verified: false },
 							]);
 						}),
 					);
