@@ -247,6 +247,79 @@
 			"title": "Setup BATS",
 			"description": "BATS (bats-core) installed at an exact version, with the helper libraries the plan names. The action gives the commands BATS_PATH, and BATS_LIB_PATH when it installed a library."
 		},
+		"SetupDownloadEncoded": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"type": "string",
+					"enum": [
+						"download"
+					],
+					"description": "The kind of tool: download."
+				},
+				"name": {
+					"type": "string",
+					"pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+					"description": "The tool's name. It appears once in the plan's tools, and names the entry in the runner's tool cache, under a prefix of the action's own."
+				},
+				"version": {
+					"type": "string",
+					"pattern": "^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$",
+					"description": "The version of a tool as the plan spells it: letters, digits, dots, pluses, underscores and dashes, 1 to 64 characters, starting with a letter or digit. It names the tool's entry in the runner's tool cache and is not read as a version."
+				},
+				"url": {
+					"type": "string",
+					"pattern": "^https:\\/\\/[^\\s\\\\/?#@]+(?:[/?#][^\\s\\\\]*)?$",
+					"maxLength": 2048,
+					"description": "Where the tool is downloaded from, on a miss in the runner's tool cache. An https address with no user or password, no whitespace and no backslash, at most 2048 characters."
+				},
+				"format": {
+					"type": "string",
+					"enum": [
+						"file",
+						"tar",
+						"zip"
+					],
+					"description": "How the address serves the tool: file is the executable itself, tar is a gzip-compressed tarball (.tar.gz or .tgz) and zip is a zip archive. Nothing else is unpacked."
+				},
+				"binary": {
+					"type": "string",
+					"pattern": "^(?!\\.{1,2}$)[^/\\\\\\n\\r\\u2028\\u2029]+$",
+					"description": "The tool's executable: one file name, with no slash or backslash, not . or .., and no line break. It is found in the entry, or in its subdirectory, and must be a regular file there."
+				},
+				"subdirectory": {
+					"type": "string",
+					"pattern": "^(?!\\/)(?![\\s\\S]*[\\n\\r\\u2028\\u2029\\\\])(?![\\s\\S]*(?:^|\\/)\\.\\.(?:\\/|$))[\\s\\S]+$",
+					"description": "The path inside the archive to the directory that holds the binary and goes on the PATH. A relative path with no .. segment, no backslash and no line break, not empty.",
+					"allOf": [
+						{
+							"description": "Only for a tar or a zip: where the binary directory is inside the archive. Its first segment is the archive's wrapper directory and its contents are what is cached, so pkg-1.7.9/bin caches the contents of pkg-1.7.9 and puts the cached bin on the PATH, and pkg-1.7.9 alone puts the cached directory itself on it. Left out means the archive has no wrapper: the binary is at its top."
+						}
+					]
+				},
+				"sha256": {
+					"type": "string",
+					"pattern": "^[0-9a-f]{64}$",
+					"description": "64 lower-case hex characters, with no algorithm in front.",
+					"allOf": [
+						{
+							"description": "The digest the download must hash to, checked before anything is cached. Left out means nothing is checked."
+						}
+					]
+				}
+			},
+			"required": [
+				"kind",
+				"name",
+				"version",
+				"url",
+				"format",
+				"binary"
+			],
+			"additionalProperties": false,
+			"title": "Setup download",
+			"description": "A tool the plan describes and the runner's tool installer provides: its name, version, address, format and binary. The runner's tool cache is looked in first, and the address is used only on a miss. The tool is not run to check its version, and nothing is built. A subdirectory needs format tar or zip, which this document cannot state. The binary's directory goes on the PATH of the operations, in the order of the list."
+		},
 		"PlanSetupEncoded": {
 			"type": "object",
 			"properties": {
@@ -272,7 +345,7 @@
 				"tools": {
 					"type": "array",
 					"title": "Setup tools",
-					"description": "The tools to set up, in this order: the order of the list is the order they are installed and the order of their directories on the PATH of the operations, the first entry first. At least one entry and at most 32. Each kind (biome, bats) appears at most once, a rule this document cannot state.",
+					"description": "The tools to set up, in this order: the order of the list is the order they are installed and the order of their directories on the PATH of the operations, the first entry first. At least one entry and at most 32. A biome appears at most once, a bats appears at most once, and a name appears once among the tools that have one (a download). This document cannot state those rules.",
 					"minItems": 1,
 					"maxItems": 32,
 					"allOf": [
@@ -290,15 +363,18 @@
 							},
 							{
 								"$ref": "#/$defs/SetupBatsEncoded"
+							},
+							{
+								"$ref": "#/$defs/SetupDownloadEncoded"
 							}
 						],
-						"description": "One tool to set up. Its kind says which: biome (at an exact version, or at the version the repository's Biome configuration declares) or bats (BATS, with its helper libraries)."
+						"description": "One tool to set up. Its kind says which: biome (at an exact version, or at the version the repository's Biome configuration declares), bats (BATS, with its helper libraries) or download (a tool the plan describes: name, version, address, format and binary)."
 					}
 				}
 			},
 			"additionalProperties": false,
 			"title": "Plan setup",
-			"description": "What to set up before the operations run, always in this order: runtimes, package manager, install, tools. A part left out is not set up. Every version is exact. At least one part is named. The action refuses a plan that breaks a rule between fields, which this document cannot state: a Biome has major version 2 or later, bats-assert and bats-file need bats-support, a tools list names biome at most once and bats at most once, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity.",
+			"description": "What to set up before the operations run, always in this order: runtimes, package manager, install, tools. A part left out is not set up. Every version is exact, except a download's, which is the plan's own text. At least one part is named. The action refuses a plan that breaks a rule between fields, which this document cannot state: a Biome has major version 2 or later, bats-assert and bats-file need bats-support, a tools list names biome at most once and bats at most once and uses each tool name once, a download's subdirectory needs format tar or zip, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity.",
 			"minProperties": 1
 		},
 		"PlanCacheEncoded": {

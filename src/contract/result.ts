@@ -14,7 +14,16 @@
 
 import { Schema } from "effect";
 import { ResultIdentity } from "./identity.js";
-import { ExactVersion, Integrity, MAX_TOOLS, PackageManagerName, RuntimeName } from "./setup.js";
+import {
+	ExactVersion,
+	Integrity,
+	MAX_TOOLS,
+	PackageManagerName,
+	RuntimeName,
+	ToolName,
+	ToolVersion,
+	toolKind,
+} from "./setup.js";
 
 /** How one operation ended. */
 export const OperationConclusion = Schema.Literals(["success", "failure", "timed_out", "skipped"]).annotate({
@@ -100,14 +109,14 @@ const SetupResult = Schema.Struct({
 		Schema.Array(
 			Schema.Union([
 				Schema.Struct({
-					kind: Schema.Literal("biome").annotate({ description: "The kind of tool: biome." }),
+					kind: toolKind("biome"),
 					version: ExactVersion,
 					source: Schema.Literals(["plan", "config"]).annotate({
 						description: "Where the version came from: the plan named it, or the repository's own configuration did.",
 					}),
 				}).annotate({ description: "Biome, set up at this version." }),
 				Schema.Struct({
-					kind: Schema.Literal("bats").annotate({ description: "The kind of tool: bats." }),
+					kind: toolKind("bats"),
 					version: ExactVersion,
 					libraries: Schema.Struct({
 						"bats-support": Schema.optionalKey(ExactVersion),
@@ -119,6 +128,11 @@ const SetupResult = Schema.Struct({
 							"The helper libraries that were installed, each at its exact version. Empty when none was named.",
 					}),
 				}).annotate({ description: "BATS, set up at this version, with the helper libraries installed beside it." }),
+				Schema.Struct({
+					kind: toolKind("download"),
+					name: ToolName,
+					version: ToolVersion,
+				}).annotate({ description: "A downloaded tool, set up under this name and version." }),
 			]),
 		)
 			.annotate({

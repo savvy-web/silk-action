@@ -342,6 +342,35 @@
 										],
 										"additionalProperties": false,
 										"description": "BATS, set up at this version, with the helper libraries installed beside it."
+									},
+									{
+										"type": "object",
+										"properties": {
+											"kind": {
+												"type": "string",
+												"enum": [
+													"download"
+												],
+												"description": "The kind of tool: download."
+											},
+											"name": {
+												"type": "string",
+												"pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+												"description": "A tool's name: lower-case letters, digits, dots, underscores and dashes, 1 to 63 characters, starting with a letter or digit."
+											},
+											"version": {
+												"type": "string",
+												"pattern": "^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$",
+												"description": "The version of a tool as the plan spells it: letters, digits, dots, pluses, underscores and dashes, 1 to 64 characters, starting with a letter or digit. It names the tool's entry in the runner's tool cache and is not read as a version."
+											}
+										},
+										"required": [
+											"kind",
+											"name",
+											"version"
+										],
+										"additionalProperties": false,
+										"description": "A downloaded tool, set up under this name and version."
 									}
 								]
 							}

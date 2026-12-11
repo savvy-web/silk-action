@@ -57,6 +57,20 @@ export const formatPlanResolved = (planId: string, operations: number): string =
  */
 export const formatCheckedOut = (ref: string, sha: string): string => `Checked out ${ref} at ${sha}`;
 
+/** One finished tool, as the setup headline names it. */
+const formatTool = (tool: NonNullable<NonNullable<RunResult["setup"]>["tools"]>[number]): string => {
+	switch (tool.kind) {
+		case "biome":
+			return `biome ${tool.version}${tool.source === "config" ? " (from the repository)" : ""}`;
+		case "bats": {
+			const libraries = Object.entries(tool.libraries).map(([name, version]) => `${name} ${version}`);
+			return `bats ${tool.version}${libraries.length === 0 ? "" : ` (${libraries.join(", ")})`}`;
+		}
+		case "download":
+			return `${tool.name} ${tool.version}`;
+	}
+};
+
 /**
  * The setup phase's detect-headline: what was set up, by name and exact
  * version.
@@ -67,13 +81,7 @@ export const formatSetUp = (report: NonNullable<RunResult["setup"]>): string => 
 		...(report.packageManager === undefined ? [] : [`${report.packageManager.name} ${report.packageManager.version}`]),
 		...(report.install === undefined ? [] : [`install (${report.install.mode})`]),
 		// The tools in the order they finished, which is the order of the plan's list.
-		...(report.tools ?? []).map((tool) => {
-			if (tool.kind === "biome") {
-				return `biome ${tool.version}${tool.source === "config" ? " (from the repository)" : ""}`;
-			}
-			const libraries = Object.entries(tool.libraries).map(([name, version]) => `${name} ${version}`);
-			return `bats ${tool.version}${libraries.length === 0 ? "" : ` (${libraries.join(", ")})`}`;
-		}),
+		...(report.tools ?? []).map(formatTool),
 	];
 	return `Set up ${parts.length === 0 ? "nothing" : parts.join(", ")}`;
 };

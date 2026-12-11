@@ -25,7 +25,7 @@
  * package manager's store restored first (`setup/dependency-cache.ts`) and the install
  * told where the store is ({@link runSetup}); `post` saves it afterwards. The tools
  * follow the install, one at a time in the plan's order (Biome through `setup/biome.ts`, BATS through
- * `setup/bats.ts`), so a tool is never on the `PATH` of the install itself.
+ * `setup/bats.ts`, a download through `setup/download.ts`), so a tool is never on the `PATH` of the install itself.
  *
  * **The cache degrades to a warning and never fails the phase.** A backend that cannot
  * be reached, a lockfile that cannot be read, a `HOME` that is not set and state that
@@ -49,7 +49,7 @@ import type { FileSystem, Path } from "effect";
 import { Data, Effect, Option, Result } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 import type { RunResult } from "../contract/result.js";
-import type { PlanCache, PlanSetup, SetupBats, SetupInstall } from "../contract/setup.js";
+import type { PlanCache, PlanSetup, SetupBats, SetupDownload, SetupInstall } from "../contract/setup.js";
 import { formatCacheProblem, formatCacheRestored, formatCacheStateUnsaved, formatCacheUnlocated } from "../format.js";
 import type { InstalledBats } from "../setup/bats.js";
 import { installBats, libraryRoot, namedLibraries } from "../setup/bats.js";
@@ -57,6 +57,8 @@ import type { BiomeChoice, InstalledBiome } from "../setup/biome.js";
 import { chooseBiome, installBiomeAt } from "../setup/biome.js";
 import type { CacheOutcome } from "../setup/dependency-cache.js";
 import { DependencyCache, DependencyCacheState, storeDirectory } from "../setup/dependency-cache.js";
+import type { InstalledDownload } from "../setup/download.js";
+import { installDownload } from "../setup/download.js";
 import { SetupError } from "../setup/error.js";
 import type { Host } from "../setup/host.js";
 import { hostOf } from "../setup/host.js";
@@ -183,12 +185,28 @@ interface InstallState {
 }
 
 /** A tool that finished, with its kind. */
-type InstalledTool = ({ readonly kind: "biome" } & InstalledBiome) | ({ readonly kind: "bats" } & InstalledBats);
+type InstalledTool =
+	| ({ readonly kind: "biome" } & InstalledBiome)
+	| ({ readonly kind: "bats" } & InstalledBats)
+	| ({ readonly kind: "download" } & InstalledDownload);
 
 /** A tool of the plan's list with whatever had to be settled before anything was downloaded: Biome's version. */
 type PreparedTool =
 	| { readonly kind: "biome"; readonly choice: BiomeChoice }
-	| { readonly kind: "bats"; readonly tool: SetupBats };
+	| { readonly kind: "bats"; readonly tool: SetupBats }
+	| { readonly kind: "download"; readonly tool: SetupDownload };
+
+/** What a finished tool says in the report: its kind and what the plan can check it by, never where it is. */
+const reportOfTool = (tool: InstalledTool): NonNullable<SetupReport["tools"]>[number] => {
+	switch (tool.kind) {
+		case "biome":
+			return { kind: "biome", version: tool.version, source: tool.source };
+		case "bats":
+			return { kind: "bats", version: tool.version, libraries: tool.libraries };
+		case "download":
+			return { kind: "download", name: tool.name, version: tool.version };
+	}
+};
 
 /** What had finished when a component failed, beyond the runtimes: each part is there only once it finished. */
 interface Progress {
@@ -220,15 +238,7 @@ const reportOf = (
 		: {
 				install: { mode: install.install.mode, ignoreScripts: install.install.ignoreScripts, cache: install.cache },
 			}),
-	...(tools.length === 0
-		? {}
-		: {
-				tools: tools.map((tool) =>
-					tool.kind === "biome"
-						? ({ kind: "biome", version: tool.version, source: tool.source } as const)
-						: ({ kind: "bats", version: tool.version, libraries: tool.libraries } as const),
-				),
-			}),
+	...(tools.length === 0 ? {} : { tools: tools.map(reportOfTool) }),
 });
 
 /** Writes the state `post` saves from. A failure is one warning: without the state nothing is saved. */
@@ -336,13 +346,19 @@ export const runSetup = (
 		// lifecycle script of the install has rewritten. Biome is still installed in its place in the list.
 		const prepared: ReadonlyArray<PreparedTool> = yield* Effect.forEach(
 			setup.tools ?? [],
-			(tool): Effect.Effect<PreparedTool, SetupStepError, FileSystem.FileSystem | Path.Path> =>
-				tool.kind === "bats"
-					? Effect.succeed({ kind: "bats", tool })
-					: chooseBiome(tool, context.workspace).pipe(
+			(tool): Effect.Effect<PreparedTool, SetupStepError, FileSystem.FileSystem | Path.Path> => {
+				switch (tool.kind) {
+					case "bats":
+						return Effect.succeed({ kind: "bats", tool });
+					case "download":
+						return Effect.succeed({ kind: "download", tool });
+					case "biome":
+						return chooseBiome(tool, context.workspace).pipe(
 							Effect.map((choice): PreparedTool => ({ kind: "biome", choice })),
 							Effect.mapError((cause) => stopped(cause)),
-						),
+						);
+				}
+			},
 		);
 		for (const runtime of setup.runtimes ?? []) {
 			installed.push(
@@ -425,11 +441,26 @@ export const runSetup = (
 		for (const step of prepared) {
 			const failedWith = (cause: SetupError) =>
 				stopped(cause, { packageManager: manager, install: finishedInstall, tools });
-			tools.push(
-				step.kind === "biome"
-					? { kind: "biome", ...(yield* installBiomeAt(step.choice, toolContext).pipe(Effect.mapError(failedWith))) }
-					: { kind: "bats", ...(yield* installBats(step.tool, toolContext).pipe(Effect.mapError(failedWith))) },
-			);
+			switch (step.kind) {
+				case "biome":
+					tools.push({
+						kind: "biome",
+						...(yield* installBiomeAt(step.choice, toolContext).pipe(Effect.mapError(failedWith))),
+					});
+					break;
+				case "bats":
+					tools.push({
+						kind: "bats",
+						...(yield* installBats(step.tool, toolContext).pipe(Effect.mapError(failedWith))),
+					});
+					break;
+				case "download":
+					tools.push({
+						kind: "download",
+						...(yield* installDownload(step.tool, toolContext).pipe(Effect.mapError(failedWith))),
+					});
+					break;
+			}
 		}
 		const bats = tools.find((tool) => tool.kind === "bats");
 		return {

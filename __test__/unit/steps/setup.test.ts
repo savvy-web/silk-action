@@ -18,6 +18,7 @@ import {
 	SetupBatsLibraries,
 	SetupBiomeConfig,
 	SetupBiomeVersion,
+	SetupDownload,
 	SetupInstall,
 	SetupPackageManager,
 	SetupRuntime,
@@ -110,6 +111,8 @@ const setUp = (
 		readonly batsScript?: string;
 		/** Makes the install of bats-core, or of the named library, fail with the kit's error. */
 		readonly batsFailing?: { readonly tool: string; readonly error: ToolInstallerError };
+		/** Makes the install of the named download (its tool-cache name) fail with the kit's error. */
+		readonly downloadFailing?: { readonly name: string; readonly error: ToolInstallerError };
 		/** Sets `HOME` in the environment to a temp directory the libraries can be installed under. */
 		readonly withHome?: boolean;
 		/** What the kit says about the integrity check on the package manager it answers. */
@@ -161,6 +164,13 @@ const setUp = (
 			for (const [name, version] of Object.entries(wantedBats?.libraries ?? {})) {
 				stagedLibraries.set(name, yield* stageLibrary(name, version as string));
 			}
+			// A download is staged under the tool-cache name the action gives it, which is how an installer is asked for it.
+			const stagedDownloads = new Map<string, { readonly directory: string; readonly binDir: string }>();
+			for (const tool of setup.tools ?? []) {
+				if (tool.kind === "download") {
+					stagedDownloads.set(`silk-tool-${tool.name}`, yield* stageBinary(tool.name, "#!/bin/sh\n"));
+				}
+			}
 			const home = yield* fs.makeTempDirectoryScoped({ prefix: "silk-setup-home-" });
 			const calls: Array<ProvisionCall> = [];
 			const fileCalls: Array<ProvisionFileCall> = [];
@@ -176,6 +186,10 @@ const setUp = (
 				}
 				if (call.tool === options.batsFailing?.tool) return options.batsFailing.error;
 				if (call.tool === "bats") return stagedBats;
+				const download = stagedDownloads.get(call.tool);
+				if (download !== undefined) {
+					return options.downloadFailing?.name === call.tool ? options.downloadFailing.error : download;
+				}
 				return (stagedLibraries.get(call.tool) ?? staged.get(call.tool)) as {
 					readonly directory: string;
 					readonly binDir: string;
@@ -189,6 +203,10 @@ const setUp = (
 						calls: fileCalls,
 						answer: (call) => {
 							order.push(call.tool);
+							const download = stagedDownloads.get(call.tool);
+							if (download !== undefined) {
+								return options.downloadFailing?.name === call.tool ? options.downloadFailing.error : download;
+							}
 							return options.toolFailing ?? stagedTool;
 						},
 					},
@@ -258,6 +276,7 @@ const setUp = (
 				stagedManager,
 				stagedTool,
 				stagedBats,
+				stagedDownloads,
 				libraryLoaders,
 				home,
 				written,
@@ -1281,6 +1300,153 @@ describe("runSetup", () => {
 						assert.deepStrictEqual(batsError.report.tools, [{ kind: "biome", version: "2.3.14", source: "plan" }]);
 					}),
 				);
+
+				describe("a download in the list", () => {
+					/** `actionlint` as a tar and `shfmt` as a bare file: the two forms of the kit's installer. */
+					const actionlint = new SetupDownload({
+						kind: "download",
+						name: "actionlint",
+						version: "1.7.9",
+						format: "tar",
+						url: "https://example.test/actionlint.tar.gz",
+						binary: "actionlint",
+					});
+					const shfmt = new SetupDownload({
+						kind: "download",
+						name: "shfmt",
+						version: "3.12.0",
+						format: "file",
+						url: "https://example.test/shfmt",
+						binary: "shfmt",
+					});
+					const dirOf = (staged: ReadonlyMap<string, { readonly binDir: string }>, name: string) =>
+						binDirOf(staged, `silk-tool-${name}`);
+
+					it.live("sits between Biome and BATS on PATH, is provisioned between them and is reported between them", () =>
+						Effect.gen(function* () {
+							const { exit, order, staged, stagedManager, stagedTool, stagedBats, stagedDownloads } = yield* setUp(
+								listed([biomeAt, actionlint, batsAlone]),
+								{ managerScript: installScript },
+							);
+							assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+							if (!Exit.isSuccess(exit)) return;
+							assert.deepStrictEqual(order, ["node", "biome", "silk-tool-actionlint", "bats"]);
+							assert.deepStrictEqual(exit.value.pathPrepends, [
+								stagedManager.binDir,
+								binDirOf(staged, "node"),
+								stagedTool.binDir,
+								dirOf(stagedDownloads, "actionlint"),
+								stagedBats.binDir,
+							]);
+							assert.deepStrictEqual(exit.value.report.tools, [
+								{ kind: "biome", version: "2.3.14", source: "plan" },
+								{ kind: "download", name: "actionlint", version: "1.7.9" },
+								{ kind: "bats", version: "1.14.0", libraries: {} },
+							]);
+						}),
+					);
+
+					it.live("goes where the list puts it: first, and the directories follow that order", () =>
+						Effect.gen(function* () {
+							const { exit, order, stagedTool, stagedDownloads } = yield* setUp(listed([actionlint, shfmt, biomeAt]), {
+								managerScript: installScript,
+							});
+							assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+							if (!Exit.isSuccess(exit)) return;
+							assert.deepStrictEqual(order, ["node", "silk-tool-actionlint", "silk-tool-shfmt", "biome"]);
+							assert.deepStrictEqual(exit.value.pathPrepends.slice(-3), [
+								dirOf(stagedDownloads, "actionlint"),
+								dirOf(stagedDownloads, "shfmt"),
+								stagedTool.binDir,
+							]);
+							assert.deepStrictEqual(
+								exit.value.report.tools?.map((tool) => tool.kind),
+								["download", "download", "biome"],
+							);
+						}),
+					);
+
+					it.live("asks the archive form for a tar and the file form for a file, and nothing about a version", () =>
+						Effect.gen(function* () {
+							const { exit, calls, fileCalls } = yield* setUp(new PlanSetup({ tools: [actionlint, shfmt] }));
+							assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+							assert.deepStrictEqual(
+								calls.map((call) => [call.tool, call.format, call.binary]),
+								[["silk-tool-actionlint", "tar", "actionlint"]],
+							);
+							assert.deepStrictEqual(
+								fileCalls.map((call) => [call.tool, call.binary]),
+								[["silk-tool-shfmt", "shfmt"]],
+							);
+						}),
+					);
+
+					it.live("adds nothing to the environment the commands get", () =>
+						Effect.gen(function* () {
+							const { exit } = yield* setUp(new PlanSetup({ tools: [actionlint] }));
+							assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+							if (!Exit.isSuccess(exit)) return;
+							assert.deepStrictEqual(exit.value.environment, {});
+						}),
+					);
+
+					it.live("is set up after the install, which never sees it on its PATH", () =>
+						Effect.gen(function* () {
+							const { exit, written, stagedDownloads } = yield* setUp(listed([actionlint]), {
+								managerScript: installScript,
+								environment: { PATH: "/usr/bin:/bin" },
+							});
+							assert.isTrue(Exit.isSuccess(exit), Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "");
+							assert.isTrue((written.env ?? "").includes("PATH="), "the install recorded its environment");
+							assert.notInclude(written.env ?? "", dirOf(stagedDownloads, "actionlint"));
+						}),
+					);
+
+					it.live("failing leaves the tools before it in the report and the ones after it unasked for", () =>
+						Effect.gen(function* () {
+							const { exit, order } = yield* setUp(listed([biomeAt, actionlint, batsAlone]), {
+								managerScript: installScript,
+								downloadFailing: { name: "silk-tool-actionlint", error: toolFailure },
+							});
+							const error = stepErrorOf(exit);
+							assert.strictEqual(error.cause.component, "tools");
+							assert.strictEqual(
+								error.message,
+								'Cannot install actionlint 1.7.9 on linux x64: the installer failed (downloadFailed: "https://example.test/tool").',
+							);
+							assert.deepStrictEqual(order, ["node", "biome", "silk-tool-actionlint"]);
+							assert.deepStrictEqual(error.report, {
+								runtimes: [{ name: "node", version: "22.11.0" }],
+								packageManager: { name: "pnpm", version: "12.10.1", verified: false },
+								install: { mode: "frozen", ignoreScripts: true, cache: "off" },
+								tools: [{ kind: "biome", version: "2.3.14", source: "plan" }],
+							});
+						}),
+					);
+
+					it.live("failing first leaves no tools in the report, and a later tool failing keeps it", () =>
+						Effect.gen(function* () {
+							const first = yield* setUp(new PlanSetup({ tools: [actionlint, biomeAt] }), {
+								downloadFailing: { name: "silk-tool-actionlint", error: toolFailure },
+							});
+							const firstError = stepErrorOf(first.exit);
+							assert.isFalse("tools" in firstError.report);
+							assert.deepStrictEqual(first.order, ["silk-tool-actionlint"]);
+							const later = yield* setUp(new PlanSetup({ tools: [actionlint, biomeAt] }), { toolFailing: toolFailure });
+							assert.deepStrictEqual(stepErrorOf(later.exit).report.tools, [
+								{ kind: "download", name: "actionlint", version: "1.7.9" },
+							]);
+						}),
+					);
+
+					it.live("is not part of the early checks: a plan whose Biome cannot be detected downloads nothing", () =>
+						Effect.gen(function* () {
+							const { exit, order } = yield* setUp(listed([actionlint, biomeFromConfig]));
+							assert.include(stepErrorOf(exit).message, "Cannot detect the Biome version");
+							assert.deepStrictEqual(order, []);
+						}),
+					);
+				});
 
 				it.live("a first tool failing stops the phase before the second is asked for, in either order", () =>
 					Effect.gen(function* () {

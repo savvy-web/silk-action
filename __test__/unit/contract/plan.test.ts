@@ -151,6 +151,16 @@ const refusedAt = (plan: Json) =>
 
 describe("setup and cache", () => {
 	const withSetup = (setup: Json): Json => ({ ...valid, setup });
+	/** A download entry that decodes, with `fields` laid over it. */
+	const download = (fields: Json): Json => ({
+		kind: "download",
+		name: "tool",
+		version: "1.0.0",
+		format: "tar",
+		url: "https://example.test/tool.tar.gz",
+		binary: "tool",
+		...fields,
+	});
 	const withCache = (cache: Json, setup: Json = setupFull): Json => ({ ...valid, setup, cache });
 	const key = (name: string) => ({ _tag: "Key", name }) as const;
 	const index = (at: number) => ({ _tag: "Index", index: at }) as const;
@@ -416,6 +426,64 @@ describe("setup and cache", () => {
 			}),
 			[[key("setup"), key("tools")]],
 		],
+		// A download, through the whole plan: the path names the entry's field, so the message points at the part that is wrong.
+		[
+			"a download with an http address",
+			withSetup({ tools: [download({ url: "http://example.test/tool.tar.gz" })] }),
+			[[key("setup"), key("tools"), index(0), key("url")]],
+		],
+		[
+			"a download whose address holds a user",
+			withSetup({
+				tools: [{ kind: "bats", version: "1.14.0" }, download({ url: "https://user:secret@example.test/t.tar.gz" })],
+			}),
+			[[key("setup"), key("tools"), index(1), key("url")]],
+		],
+		[
+			"a download with a .. segment in the middle of its subdirectory",
+			withSetup({ tools: [download({ subdirectory: "pkg/../bin" })] }),
+			[[key("setup"), key("tools"), index(0), key("subdirectory")]],
+		],
+		[
+			"a download with a line break in its subdirectory",
+			withSetup({ tools: [download({ subdirectory: "pkg\nbin" })] }),
+			[[key("setup"), key("tools"), index(0), key("subdirectory")]],
+		],
+		[
+			"a download with an absolute subdirectory",
+			withSetup({ tools: [download({ subdirectory: "/usr/bin" })] }),
+			[[key("setup"), key("tools"), index(0), key("subdirectory")]],
+		],
+		[
+			"a download with a subdirectory beside the file format",
+			withSetup({ tools: [download({ format: "file", subdirectory: "bin" })] }),
+			[[key("setup"), key("tools"), index(0), key("subdirectory")]],
+		],
+		[
+			"a download with a binary that is a path",
+			withSetup({ tools: [download({ binary: "bin/tool" })] }),
+			[[key("setup"), key("tools"), index(0), key("binary")]],
+		],
+		[
+			"a download with a format that is not offered",
+			withSetup({ tools: [download({ format: "xz" })] }),
+			[[key("setup"), key("tools"), index(0), key("format")]],
+		],
+		[
+			"a download with a sha256 in the wrong form",
+			withSetup({ tools: [download({ sha256: "ABC" })] }),
+			[[key("setup"), key("tools"), index(0), key("sha256")]],
+		],
+		[
+			"a download with an unknown key",
+			withSetup({ tools: [download({ check: "tool --version" })] }),
+			[[key("setup"), key("tools"), index(0), other("check")]],
+		],
+		[
+			"a download named twice",
+			withSetup({ tools: [download({}), { kind: "biome", version: "2.3.14" }, download({ version: "2.0.0" })] }),
+			[[key("setup"), key("tools")]],
+		],
 		[
 			"more tools than the list may hold",
 			withSetup({ tools: Array.from({ length: MAX_TOOLS + 1 }, () => ({ kind: "biome", version: "2.3.14" })) }),
@@ -478,6 +546,37 @@ describe("setup and cache", () => {
 			}),
 		);
 	}
+
+	it.effect("a plan that names a download twice is refused at setup.tools, with the rule's message and the name", () =>
+		Effect.gen(function* () {
+			const error = yield* Effect.flip(
+				decodePlan(withSetup({ tools: [download({}), download({ version: "2.0.0" })] })),
+			);
+			assert.isTrue(Schema.isSchemaError(error), `expected a SchemaError, got ${String(error)}`);
+			assert.deepStrictEqual(issuePaths(error), [[key("setup"), key("tools")]]);
+			assert.include(String(error), 'tool "tool" appears more than once');
+		}),
+	);
+
+	it.effect("a download beside the file format and a subdirectory says what is wrong", () =>
+		Effect.gen(function* () {
+			const error = yield* Effect.flip(
+				decodePlan(withSetup({ tools: [download({ format: "file", subdirectory: "bin" })] })),
+			);
+			assert.include(String(error), "subdirectory needs format tar or zip");
+		}),
+	);
+
+	it.effect("decodes a plan with a download among the other tools", () =>
+		Effect.gen(function* () {
+			const plan = yield* decodePlan(
+				withSetup({
+					tools: [{ kind: "biome", version: "2.3.14" }, download({ name: "actionlint", binary: "actionlint" })],
+				}),
+			);
+			assert.strictEqual(plan.setup?.tools?.[1]?.kind, "download");
+		}),
+	);
 
 	it.effect("names the fields of the new sections as contract keys, not as plan text", () =>
 		Effect.gen(function* () {

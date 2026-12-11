@@ -212,6 +212,47 @@ describe("RunResult setup", () => {
 		}),
 	);
 
+	it.effect("reports a download by its name and version, in the order it finished among the other tools", () =>
+		Effect.gen(function* () {
+			const download = { kind: "download", name: "actionlint", version: "1.7.9" };
+			const biome = { kind: "biome", version: "2.3.14", source: "plan" };
+			for (const tools of [
+				[download],
+				[biome, download],
+				[download, biome, { kind: "bats", version: "1.14.0", libraries: {} }],
+			]) {
+				const withTools = { ...example, setup: { runtimes: [], tools } };
+				const decoded = yield* decodeStrict(withTools);
+				assert.deepStrictEqual(
+					decoded.setup?.tools?.map((tool) => tool.kind),
+					tools.map((tool) => tool.kind),
+				);
+				const encoded = yield* Schema.encodeUnknownEffect(RunResult)(decoded);
+				assert.deepStrictEqual(JSON.parse(JSON.stringify(encoded)), withTools);
+			}
+		}),
+	);
+
+	it.effect("refuses a download report that says more, less or something else", () =>
+		Effect.gen(function* () {
+			const download = (fields: Record<string, unknown>) => ({
+				runtimes: [],
+				tools: [{ kind: "download", ...fields }],
+			});
+			yield* refuse(download({ name: "actionlint" }));
+			yield* refuse(download({ version: "1.7.9" }));
+			yield* refuse(download({ name: "ActionLint", version: "1.7.9" }));
+			yield* refuse(download({ name: "a/b", version: "1.7.9" }));
+			yield* refuse(download({ name: "actionlint", version: "1/9" }));
+			yield* refuse(download({ name: "actionlint", version: "1.7.9\n" }));
+			yield* refuse(download({ name: "actionlint", version: 1 }));
+			yield* refuse(download({ name: "actionlint", version: "1.7.9", url: "https://example.test/a" }));
+			yield* refuse(download({ name: "actionlint", version: "1.7.9", binary: "actionlint" }));
+			yield* refuse(download({ name: "actionlint", version: "1.7.9", source: "plan" }));
+			yield* refuse(download({ name: "actionlint", version: "1.7.9", output: "x" }));
+		}),
+	);
+
 	it.effect("refuses the object form of the tools report", () =>
 		Effect.gen(function* () {
 			yield* refuse({ runtimes: [], tools: { biome: { version: "2.3.14", source: "plan" } } });
@@ -366,6 +407,7 @@ describe("RunResult setup", () => {
 			"setup.tools[].libraries.bats-file",
 			"setup.tools[].libraries.bats-mock",
 			"setup.tools[].libraries.bats-support",
+			"setup.tools[].name",
 			"setup.tools[].source",
 			"setup.tools[].version",
 		]);

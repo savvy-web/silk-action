@@ -122,6 +122,24 @@ describe("run headlines", () => {
 		);
 	});
 
+	it("names a download by its name and version, in the order the tools finished", () => {
+		assert.strictEqual(
+			formatSetUp({ runtimes: [], tools: [{ kind: "download", name: "actionlint", version: "1.7.9" }] }),
+			"Set up actionlint 1.7.9",
+		);
+		assert.strictEqual(
+			formatSetUp({
+				runtimes: [],
+				tools: [
+					{ kind: "biome", version: "2.3.14", source: "plan" },
+					{ kind: "download", name: "actionlint", version: "1.7.9" },
+					{ kind: "bats", version: "1.14.0", libraries: {} },
+				],
+			}),
+			"Set up biome 2.3.14, actionlint 1.7.9, bats 1.14.0",
+		);
+	});
+
 	it("names bats and the libraries installed with it, in the order the tools finished", () => {
 		assert.strictEqual(
 			formatSetUp({ runtimes: [], tools: [{ kind: "bats", version: "1.14.0", libraries: {} }] }),

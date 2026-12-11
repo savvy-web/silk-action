@@ -1000,6 +1000,97 @@ describe("dist/ run as the runner runs it", () => {
 			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
 		}, 30_000);
 
+		// A download from a seeded tool cache, through the built bundle: the entry is a hit under the action's own cache name
+		// (`silk-tool-<name>`), nothing is downloaded and nothing is run to check a version, and the binary a command finds is
+		// the seeded one, from a directory that sits between Biome's and BATS's, as the list puts it.
+		it("a download seeded in the tool cache is a hit, and a command finds its binary between its neighbours", async () => {
+			const plan = withSetup(
+				{
+					tools: [
+						{ kind: "biome", version: "2.3.14" },
+						{
+							kind: "download",
+							name: "actionlint",
+							version: "1.7.9",
+							format: "tar",
+							// Nothing answers here: a request would fail the plan, which is the proof of the hit.
+							url: "https://127.0.0.1:9/actionlint.tar.gz",
+							subdirectory: "pkg-1.7.9/bin",
+							binary: "actionlint",
+						},
+						{ kind: "bats", version: "1.14.0" },
+					],
+				},
+				[
+					{ id: "found", command: "command -v actionlint" },
+					{ id: "run", command: "actionlint" },
+					{ id: "path", command: `printf '%s\\n' "$PATH" | tr ':' '\\n' | head -3` },
+				],
+			);
+			const run = await runBundleAsync({
+				distDir,
+				inputs: runnerInputs({ plan: JSON.stringify(plan) }),
+				toolCache: [
+					{ tool: "biome", version: "2.3.14", files: { biome: "#!/bin/sh\nprintf 'Version: 2.3.14\\n'\n" } },
+					{
+						tool: "silk-tool-actionlint",
+						version: "1.7.9",
+						files: { "bin/actionlint": "#!/bin/sh\nprintf 'FAKE-ACTIONLINT-RAN\\n'\n" },
+					},
+					{ tool: "bats", version: "1.14.0", files: { "bin/bats": "#!/bin/sh\nprintf 'Bats 1.14.0\\n'\n" } },
+				],
+			});
+			assert.strictEqual(run.main.status, 0, run.main.stdout + run.main.stderr);
+			const result = await resultOf(run, "a download from the tool cache");
+			assert.deepStrictEqual(phasesOf(result), ["plan:success", "setup:success", "operations:success"]);
+			assert.deepStrictEqual(result.setup, {
+				runtimes: [],
+				tools: [
+					{ kind: "biome", version: "2.3.14", source: "plan" },
+					{ kind: "download", name: "actionlint", version: "1.7.9" },
+					{ kind: "bats", version: "1.14.0", libraries: {} },
+				],
+			});
+			assert.include(run.main.stdout, "Set up biome 2.3.14, actionlint 1.7.9, bats 1.14.0");
+			const lines = linesOf(run.main.stdout);
+			assert.include(lines, "FAKE-ACTIONLINT-RAN");
+			// The binary a command finds is the seeded one, inside this run's own tool cache and under the action's cache name.
+			assert.isTrue(
+				lines.some((line) =>
+					/^.*[\\/]toolcache[\\/]silk-tool-actionlint[\\/]1\.7\.9[\\/]x64[\\/]bin[\\/]actionlint$/u.test(line),
+				),
+				run.main.stdout,
+			);
+			const biome = lines.findIndex((line) => /[\\/]toolcache[\\/]biome[\\/]2\.3\.14[\\/]x64$/u.test(line));
+			const download = lines.findIndex((line) =>
+				/[\\/]toolcache[\\/]silk-tool-actionlint[\\/]1\.7\.9[\\/]x64[\\/]bin$/u.test(line),
+			);
+			const bats = lines.findIndex((line) => /[\\/]toolcache[\\/]bats[\\/]1\.14\.0[\\/]x64[\\/]bin$/u.test(line));
+			assert.isAtLeast(biome, 0, run.main.stdout);
+			assert.strictEqual(download, biome + 1, run.main.stdout);
+			assert.strictEqual(bats, download + 1, run.main.stdout);
+			assert.strictEqual(run.post.status, 0, run.post.stdout + run.post.stderr);
+		}, 30_000);
+
+		// The plan's own rules, through the built bundle: an address that is not https, or that names a user, is refused with
+		// the plan, at the entry's own field, and nothing is requested.
+		it("refuses a download whose address is http or holds a user, with the plan", async () => {
+			for (const url of ["http://example.test/a.tar.gz", "https://user:secret@example.test/a.tar.gz"]) {
+				const plan = withSetup(
+					{ tools: [{ kind: "download", name: "a", version: "1.0.0", format: "tar", url, binary: "a" }] },
+					[{ id: "one", command: "echo one" }],
+				);
+				const run = await runBundleAsync({ distDir, inputs: runnerInputs({ plan: JSON.stringify(plan) }) });
+				assert.strictEqual(run.main.status, 1, run.main.stdout + run.main.stderr);
+				const errors = linesOf(run.main.stdout).filter((line) => line.startsWith("::error::"));
+				assert.strictEqual(errors.length, 1, run.main.stdout);
+				assert.include(errors[0] ?? "", "The plan is not valid at setup.tools.0.url.");
+				assert.notInclude(run.main.stdout + run.main.stderr, "secret");
+				const result = await resultOf(run, "a download with a bad address");
+				assert.deepStrictEqual(phasesOf(result), ["plan:failure"]);
+			}
+		}, 30_000);
+
 		// Without a usable HOME the libraries have nowhere to go: the built bundle refuses before any request, and a plan
 		// that names no library needs no HOME at all.
 		it("bats libraries with no HOME fail setup with the fixed message, before anything is requested", async () => {

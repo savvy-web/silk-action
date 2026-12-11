@@ -6,21 +6,26 @@ import {
 	INTEGRITY,
 	MAX_READ_NAMESPACES,
 	MAX_TOOLS,
+	MAX_URL_LENGTH,
 	NAMESPACE,
 	PackageManagerName,
 	PlanCache,
 	PlanSetup,
 	RuntimeName,
+	SHA256,
 	SetupBats,
 	SetupBatsLibraries,
 	SetupBiome,
 	SetupBiomeConfig,
 	SetupBiomeVersion,
+	SetupDownload,
 	SetupInstall,
 	SetupPackageManager,
 	SetupRuntime,
 	SetupTool,
 	SetupTools,
+	TOOL_NAME,
+	TOOL_VERSION,
 } from "../../../src/contract/setup.js";
 
 /**
@@ -47,7 +52,7 @@ const refuses = (schema: Schema.Top, input: unknown) =>
 	});
 
 /** An entry of a kind: the input with its `kind` put in front, a value that is not an object left as it is. */
-const ofKind = (kind: "biome" | "bats", input: unknown): unknown =>
+const ofKind = (kind: "biome" | "bats" | "download", input: unknown): unknown =>
 	typeof input === "object" && input !== null && !Array.isArray(input) ? { kind, ...input } : input;
 
 describe("EXACT_VERSION", () => {
@@ -672,6 +677,333 @@ describe("PlanSetup tools", () => {
 	);
 });
 
+describe("TOOL_NAME, TOOL_VERSION and SHA256", () => {
+	for (const name of ["actionlint", "a", "0", "a.b", "a_b", "a-b", "a1.2_3-4", "a".repeat(63)]) {
+		it(`TOOL_NAME accepts ${JSON.stringify(name)}`, () => {
+			assert.isTrue(TOOL_NAME.test(name));
+		});
+	}
+	for (const name of [
+		"",
+		"A",
+		"Actionlint",
+		".a",
+		"-a",
+		"_a",
+		"..",
+		"a/b",
+		"a\\b",
+		"a b",
+		"a\n",
+		"a\nb",
+		"a".repeat(64),
+		"a%2Fb",
+	]) {
+		it(`TOOL_NAME refuses ${JSON.stringify(name)}`, () => {
+			assert.isFalse(TOOL_NAME.test(name));
+		});
+	}
+	for (const version of [
+		"1.7.9",
+		"v1.7.9",
+		"43",
+		"1.0.0-rc.1",
+		"2024.01.02",
+		"1.2.3+build",
+		"a_b",
+		"0",
+		"1".repeat(64),
+	]) {
+		it(`TOOL_VERSION accepts ${JSON.stringify(version)}`, () => {
+			assert.isTrue(TOOL_VERSION.test(version));
+		});
+	}
+	for (const version of ["", ".1", "-1", "+1", "_1", "1/2", "../1", "1\\2", "1 2", "1\n", "1\n2", "1".repeat(65)]) {
+		it(`TOOL_VERSION refuses ${JSON.stringify(version)}`, () => {
+			assert.isFalse(TOOL_VERSION.test(version));
+		});
+	}
+	it("SHA256 is 64 lower-case hex characters, no more and no less, with no algorithm in front", () => {
+		assert.isTrue(SHA256.test("a".repeat(64)));
+		assert.isTrue(SHA256.test("0123456789abcdef".repeat(4)));
+		for (const value of [
+			"",
+			"a".repeat(63),
+			"a".repeat(65),
+			"A".repeat(64),
+			"g".repeat(64),
+			`sha256:${"a".repeat(64)}`,
+			`${"a".repeat(64)}\n`,
+			` ${"a".repeat(64)}`,
+		]) {
+			assert.isFalse(SHA256.test(value), JSON.stringify(value));
+		}
+	});
+	it("carry the u flag, so the JSON Schema generator emits them", () => {
+		for (const pattern of [TOOL_NAME, TOOL_VERSION, SHA256]) assert.strictEqual(pattern.flags, "u");
+	});
+});
+
+describe("SetupDownload", () => {
+	const URL = "https://github.com/rhysd/actionlint/releases/download/v1.7.9/actionlint_1.7.9_linux_amd64.tar.gz";
+	/** The spec's example entry. */
+	const actionlint = { name: "actionlint", version: "1.7.9", format: "tar", url: URL, binary: "actionlint" } as const;
+	const decodeDownload = (input: unknown) => decodeStrict(SetupDownload, ofKind("download", input));
+
+	it.effect("decodes the spec's actionlint entry, and keeps what it said", () =>
+		Effect.gen(function* () {
+			const download = (yield* decodeDownload(actionlint)) as SetupDownload;
+			assert.instanceOf(download, SetupDownload);
+			assert.deepStrictEqual(
+				{ ...download },
+				{ kind: "download", name: "actionlint", version: "1.7.9", format: "tar", url: URL, binary: "actionlint" },
+			);
+			assert.isUndefined(download.subdirectory);
+			assert.isUndefined(download.sha256);
+		}),
+	);
+
+	it.effect("decodes each format, a subdirectory for an archive and a sha256 for any", () =>
+		Effect.gen(function* () {
+			const digest = "a".repeat(64);
+			const file = (yield* decodeDownload({ ...actionlint, format: "file", sha256: digest })) as SetupDownload;
+			assert.strictEqual(file.format, "file");
+			assert.strictEqual(file.sha256, digest);
+			const zip = (yield* decodeDownload({
+				...actionlint,
+				format: "zip",
+				subdirectory: "bin",
+				sha256: digest,
+			})) as SetupDownload;
+			assert.strictEqual(zip.format, "zip");
+			assert.strictEqual(zip.subdirectory, "bin");
+			const tar = (yield* decodeDownload({ ...actionlint, subdirectory: "pkg-1.7.9/bin" })) as SetupDownload;
+			assert.strictEqual(tar.subdirectory, "pkg-1.7.9/bin");
+		}),
+	);
+
+	it.effect("decodes a subdirectory with dots that are not a segment of their own", () =>
+		Effect.gen(function* () {
+			for (const subdirectory of ["a..b", "..a", "a..", "...", "bin/.hidden", "./bin", "bin/"]) {
+				yield* decodeDownload({ ...actionlint, subdirectory });
+			}
+		}),
+	);
+
+	for (const [label, input] of [
+		["no name", { ...actionlint, name: undefined }],
+		["no version", { ...actionlint, version: undefined }],
+		["no url", { ...actionlint, url: undefined }],
+		["no format", { ...actionlint, format: undefined }],
+		["no binary", { ...actionlint, binary: undefined }],
+		["a name in upper case", { ...actionlint, name: "ActionLint" }],
+		["a name with a slash", { ...actionlint, name: "a/b" }],
+		["a name that is a path segment", { ...actionlint, name: ".." }],
+		["an empty name", { ...actionlint, name: "" }],
+		["a name of 64 characters", { ...actionlint, name: "a".repeat(64) }],
+		["a version with a slash", { ...actionlint, version: "1/2" }],
+		["a version that is a path segment", { ...actionlint, version: ".." }],
+		["an empty version", { ...actionlint, version: "" }],
+		["a version with a line break", { ...actionlint, version: "1.7.9\n" }],
+		["a version that is a number", { ...actionlint, version: 1 }],
+		["a format that is not offered", { ...actionlint, format: "xz" }],
+		["a format of tgz", { ...actionlint, format: "tgz" }],
+		["a format in another case", { ...actionlint, format: "TAR" }],
+		["a binary with a slash", { ...actionlint, binary: "bin/actionlint" }],
+		["a binary with a backslash", { ...actionlint, binary: "bin\\actionlint" }],
+		["a binary that is a dot", { ...actionlint, binary: "." }],
+		["a binary that is two dots", { ...actionlint, binary: ".." }],
+		["an empty binary", { ...actionlint, binary: "" }],
+		["a binary with a line break", { ...actionlint, binary: "action\nlint" }],
+		["a binary with a carriage return", { ...actionlint, binary: "action\rlint" }],
+		["a binary with a line separator", { ...actionlint, binary: "action\u2028lint" }],
+		["a sha256 in upper case", { ...actionlint, sha256: "A".repeat(64) }],
+		["a sha256 of 63 characters", { ...actionlint, sha256: "a".repeat(63) }],
+		["a sha256 with its algorithm", { ...actionlint, sha256: `sha256:${"a".repeat(64)}` }],
+		["a sha256 that is a sha512", { ...actionlint, sha256: "a".repeat(128) }],
+		["an unknown key", { ...actionlint, check: "actionlint -version" }],
+		["an env, which a download never has", { ...actionlint, env: {} }],
+		["a path, which a download never has", { ...actionlint, path: ["bin"] }],
+		["a cache, which a download never has", { ...actionlint, cache: "off" }],
+	] as const) {
+		it.effect(`refuses ${label}`, () => refuses(SetupDownload, ofKind("download", input)));
+	}
+
+	for (const [label, url] of [
+		["an http address", URL.replace("https:", "http:")],
+		["an address with a user", "https://user@github.com/a/b.tar.gz"],
+		["an address with a user and a password", "https://user:secret@github.com/a/b.tar.gz"],
+		["an address with an empty user", "https://@github.com/a/b.tar.gz"],
+		["an address with a password only", "https://:secret@github.com/a/b.tar.gz"],
+		["a userinfo hidden behind a backslash", "https://github.com\\@evil.example/a.tar.gz"],
+		["a file address", "file:///etc/passwd"],
+		["an ftp address", "ftp://example.test/a.tar.gz"],
+		["a scheme in upper case", URL.replace("https:", "HTTPS:")],
+		["a scheme-relative address", "//github.com/a/b.tar.gz"],
+		["a path", "/a/b.tar.gz"],
+		["no host", "https:///a/b.tar.gz"],
+		["only the scheme", "https://"],
+		["an empty string", ""],
+		["a space", "https://github.com/a b.tar.gz"],
+		["a line break", "https://github.com/a\nb.tar.gz"],
+		["a tab, which a URL parser would drop", "https://git\thub.com/a.tar.gz"],
+		["a carriage return", "https://github.com/a\rb.tar.gz"],
+		["a leading space", ` ${URL}`],
+		["a trailing line break", `${URL}\n`],
+		["a backslash", "https://github.com/a\\b.tar.gz"],
+		[
+			"an address one character over the limit",
+			`https://example.test/${"a".repeat(MAX_URL_LENGTH - "https://example.test/".length + 1)}`,
+		],
+	] as const) {
+		it.effect(`refuses ${label}`, () => refuses(SetupDownload, ofKind("download", { ...actionlint, url })));
+	}
+
+	it.effect("takes an address of exactly the limit, and an @ in its path or query", () =>
+		Effect.gen(function* () {
+			const prefix = "https://example.test/";
+			yield* decodeDownload({ ...actionlint, url: `${prefix}${"a".repeat(MAX_URL_LENGTH - prefix.length)}` });
+			yield* decodeDownload({ ...actionlint, url: "https://example.test/@scope/pkg@1.0.0.tar.gz" });
+			yield* decodeDownload({ ...actionlint, url: "https://example.test/a.tar.gz?token=a@b#frag@x" });
+			yield* decodeDownload({ ...actionlint, url: "https://example.test:8443/a.tar.gz" });
+			yield* decodeDownload({ ...actionlint, url: "https://[::1]/a.tar.gz" });
+		}),
+	);
+
+	for (const [label, subdirectory] of [
+		["an empty subdirectory", ""],
+		["an absolute subdirectory", "/usr/bin"],
+		["a subdirectory of two dots", ".."],
+		["a subdirectory that starts with ..", "../bin"],
+		["a subdirectory with a .. segment in the middle", "pkg/../bin"],
+		["a subdirectory that ends in a .. segment", "pkg/.."],
+		["a subdirectory with a .. segment behind a line break", "a\n/../b"],
+		["a subdirectory with a line break", "pkg\nbin"],
+		["a subdirectory with a carriage return", "pkg\rbin"],
+		["a subdirectory with a line separator", "pkg\u2028bin"],
+		["a subdirectory with a paragraph separator", "pkg\u2029bin"],
+		[
+			"a subdirectory whose .. segment is spelled with backslashes, which the installer reads as a separator",
+			"pkg\\..\\bin",
+		],
+		["a subdirectory with a backslash", "pkg\\bin"],
+		["a subdirectory that is not a string", 1],
+	] as const) {
+		it.effect(`refuses ${label}`, () =>
+			refuses(SetupDownload, ofKind("download", { ...actionlint, format: "zip", subdirectory })),
+		);
+	}
+
+	it.effect("refuses a subdirectory beside the file format, and says so", () =>
+		Effect.gen(function* () {
+			const input = ofKind("download", { ...actionlint, format: "file", subdirectory: "bin" });
+			yield* refuses(SetupDownload, input);
+			const error = yield* Effect.flip(decodeStrict(SetupDownload, input));
+			assert.include(String(error), "subdirectory needs format tar or zip");
+		}),
+	);
+
+	it.effect("is refused with no kind, a kind of another tool and a kind in another case", () =>
+		Effect.gen(function* () {
+			yield* refuses(SetupDownload, actionlint);
+			yield* refuses(SetupDownload, { kind: "biome", ...actionlint });
+			yield* refuses(SetupDownload, { kind: "Download", ...actionlint });
+			yield* refuses(SetupDownload, { kind: ["download"], ...actionlint });
+		}),
+	);
+});
+
+describe("SetupTools download", () => {
+	const URL = "https://example.test/tool.tar.gz";
+	const download = (name: string, fields: Record<string, unknown> = {}) =>
+		({ kind: "download", name, version: "1.0.0", format: "tar", url: URL, binary: name, ...fields }) as const;
+	const biome = { kind: "biome", version: "2.3.14" } as const;
+	const bats = { kind: "bats", version: "1.14.0" } as const;
+
+	it.effect("decodes a download among the other kinds, each as its own class, in the order given", () =>
+		Effect.gen(function* () {
+			const tools = (yield* decodeStrict(SetupTools, [biome, download("actionlint"), bats])) as SetupTools;
+			assert.instanceOf(tools[0], SetupBiomeVersion);
+			assert.instanceOf(tools[1], SetupDownload);
+			assert.instanceOf(tools[2], SetupBats);
+			assert.strictEqual((tools[1] as SetupDownload).name, "actionlint");
+			const first = (yield* decodeStrict(SetupTools, [download("actionlint"), biome])) as SetupTools;
+			assert.instanceOf(first[0], SetupDownload);
+		}),
+	);
+
+	it.effect("takes two downloads with different names, even at the same version and address", () =>
+		Effect.gen(function* () {
+			yield* decodeStrict(SetupTools, [download("one"), download("two")]);
+		}),
+	);
+
+	it.effect("names the rule and the name when a name is used twice", () =>
+		Effect.gen(function* () {
+			const error = yield* Effect.flip(
+				decodeStrict(SetupTools, [download("actionlint"), biome, download("actionlint", { version: "2.0.0" })]),
+			);
+			assert.isTrue(Schema.isSchemaError(error));
+			assert.include(String(error), 'tool "actionlint" appears more than once');
+		}),
+	);
+
+	it.effect("refuses a name used twice though everything else differs, and names the first repeat in list order", () =>
+		Effect.gen(function* () {
+			const error = yield* Effect.flip(
+				decodeStrict(SetupTools, [
+					download("one"),
+					download("two"),
+					download("two", { format: "file", url: "https://example.test/other" }),
+					download("one"),
+				]),
+			);
+			// `two` is repeated before `one` is, reading the list from the top.
+			assert.include(String(error), 'tool "two" appears more than once');
+			assert.notInclude(String(error), 'tool "one"');
+		}),
+	);
+
+	it.effect("takes a download named for a kind, since a name is not a kind", () =>
+		Effect.gen(function* () {
+			yield* decodeStrict(SetupTools, [biome, bats, download("biome"), download("bats")]);
+		}),
+	);
+
+	it.effect("accepts as many distinct downloads as a list may hold, and refuses one more by its length", () =>
+		Effect.gen(function* () {
+			const many = (count: number) => Array.from({ length: count }, (_, at) => download(`tool${at}`));
+			yield* decodeStrict(SetupTools, many(MAX_TOOLS));
+			const error = yield* Effect.flip(decodeStrict(SetupTools, many(MAX_TOOLS + 1)));
+			assert.isTrue(Schema.isSchemaError(error));
+			assert.notInclude(String(error), "more than once");
+		}),
+	);
+
+	it.effect("still refuses a Biome or bats named twice beside downloads", () =>
+		Effect.gen(function* () {
+			const error = yield* Effect.flip(decodeStrict(SetupTools, [biome, download("a"), biome]));
+			assert.include(String(error), "tools names biome more than once");
+		}),
+	);
+
+	it.effect("refuses a download with a field of another kind, and a Biome with a download's field", () =>
+		Effect.gen(function* () {
+			yield* refuses(SetupTools, [{ ...download("a"), source: "config" }]);
+			yield* refuses(SetupTools, [{ kind: "biome", version: "2.3.14", url: URL }]);
+			yield* refuses(SetupTools, [{ kind: "bats", version: "1.14.0", name: "bats" }]);
+			yield* refuses(SetupTools, [{ kind: "download", name: "a" }]);
+		}),
+	);
+
+	it.effect("a setup that holds only a download is accepted", () =>
+		Effect.gen(function* () {
+			const setup = (yield* decodeStrict(PlanSetup, { tools: [download("actionlint")] })) as PlanSetup;
+			assert.instanceOf(setup.tools?.[0], SetupDownload);
+		}),
+	);
+});
+
 describe("PlanCache", () => {
 	it.effect("decodes a write namespace with reads, either alone, and reads only", () =>
 		Effect.gen(function* () {
@@ -755,6 +1087,16 @@ describe("the generated document", () => {
 		assert.notInclude(document, "setup names at least one part, tools names at least one tool, a Biome");
 		// What it still cannot state stays in words.
 		assert.include(document, "which this document cannot state: a Biome has major version 2 or later");
+	});
+
+	it("states a download's patterns and bounds, and its rules in words", () => {
+		for (const pattern of [TOOL_NAME, TOOL_VERSION, SHA256]) {
+			assert.include(document, JSON.stringify(pattern.source).slice(1, -1));
+		}
+		assert.include(document, `"maxLength":${MAX_URL_LENGTH}`);
+		// What the document cannot state is said in the description of the part it belongs to.
+		assert.include(document, "subdirectory needs format tar or zip");
+		assert.include(document, "a name appears once");
 	});
 
 	it("says no wall clock and no auto", () => {

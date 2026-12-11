@@ -10,7 +10,8 @@
  * The action owns the order of the components (runtimes, then the package manager, then the
  * install, then the tools); the plan never states it. Within the tools the plan does: `tools` is one list, each
  * entry says its `kind`, and the list's order is the order they are set up in and the order of their directories on
- * the `PATH` of the operations.
+ * the `PATH` of the operations. A `download` entry is the plan's own description of a tool (a name, a version, an
+ * address, a format and a binary) handed to the kit's tool installer: the action learns no tool's name.
  *
  * The patterns carry the `u` flag so the JSON Schema generator emits them. The
  * rules between fields (what a package manager needs, what an install needs,
@@ -66,6 +67,50 @@ export const MAX_READ_NAMESPACES = 8;
 
 /** The most entries a plan's `tools` list may hold. */
 export const MAX_TOOLS = 32;
+
+/** The longest address a `download` may name, in characters. */
+export const MAX_URL_LENGTH = 2048;
+
+/**
+ * A tool's name: lower-case letters, digits, dots, underscores and dashes, 1 to 63 characters, starting with a letter or
+ * a digit. It is a path segment of the runner's tool cache (under a prefix of the action's own) and a word in the log, so
+ * it holds no slash, no space and no line break.
+ */
+export const TOOL_NAME = /^[a-z0-9][a-z0-9._-]{0,62}$/u;
+
+/**
+ * A tool's version as the plan spells it: letters, digits, dots, pluses, underscores and dashes, 1 to 64 characters,
+ * starting with a letter or a digit. It is a path segment of the runner's tool cache, so it holds no slash, and the
+ * action never reads it as a version: it only names the entry.
+ */
+export const TOOL_VERSION = /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$/u;
+
+/** A SHA-256 digest: 64 lower-case hex characters, with no algorithm in front of it. */
+export const SHA256 = /^[0-9a-f]{64}$/u;
+
+/**
+ * An address a `download` may name: `https:` and a host with no user or password, no whitespace and no backslash. The
+ * host is what stands between the scheme and the first `/`, `?` or `#`, and it holds no `@`, so a user cannot be written
+ * there. A backslash is refused because a URL parser reads it as a `/`, which would hide an `@` that belongs to the
+ * user behind the end of the host; whitespace is refused because a parser drops a tab or a line break from a URL. An `@`
+ * after the host (a path such as `/@scope/pkg`) is the address's own and is fine.
+ */
+export const DOWNLOAD_URL = /^https:\/\/[^\s\\/?#@]+(?:[/?#][^\s\\]*)?$/u;
+
+/**
+ * A relative directory inside an archive, and the rule a command's `cwd` has: not absolute, no line terminator (never a
+ * real directory name, and `.` stops at one, which would hide a `..` segment behind it) and no `..` segment, so the path
+ * stays inside. A backslash is refused too: the installer reads it as a separator, so `a\..\b` would otherwise slip a
+ * `..` segment past a check written for `/`.
+ */
+const RELATIVE_DIRECTORY = /^(?!\/)(?![\s\S]*[\n\r\u2028\u2029\\])(?![\s\S]*(?:^|\/)\.\.(?:\/|$))[\s\S]+$/u;
+
+/** A file name inside a directory: one segment, not `.` or `..`, with no slash, backslash or line terminator. */
+const FILE_NAME = /^(?!\.{1,2}$)[^/\\\n\r\u2028\u2029]+$/u;
+
+/** The `kind` literal of a tool entry: the word that says which tool the entry is. */
+export const toolKind = <const Kind extends string>(kind: Kind) =>
+	Schema.Literal(kind).annotate({ description: `The kind of tool: ${kind}.` });
 
 /** The runtimes a plan may set up. */
 export const RuntimeName = Schema.Literals(["node", "bun", "deno"]).annotate({
@@ -149,7 +194,7 @@ export const BIOME_MAJOR_FLOOR = 2;
 /** Biome at an exact version the plan names. */
 export class SetupBiomeVersion extends Schema.Class<SetupBiomeVersion>("SetupBiomeVersion")(
 	Schema.Struct({
-		kind: Schema.Literal("biome").annotate({ description: "The kind of tool: biome." }),
+		kind: toolKind("biome"),
 		version: ExactVersion,
 	})
 		.annotate({
@@ -170,7 +215,7 @@ export class SetupBiomeVersion extends Schema.Class<SetupBiomeVersion>("SetupBio
 /** Biome at the version the repository's own configuration declares. */
 export class SetupBiomeConfig extends Schema.Class<SetupBiomeConfig>("SetupBiomeConfig")(
 	Schema.Struct({
-		kind: Schema.Literal("biome").annotate({ description: "The kind of tool: biome." }),
+		kind: toolKind("biome"),
 		source: Schema.Literal("config").annotate({
 			description:
 				"config reads the version from the $schema of the biome.jsonc (or, when there is none, the biome.json) at the root of the workspace.",
@@ -241,7 +286,7 @@ export class SetupBatsLibraries extends Schema.Class<SetupBatsLibraries>("SetupB
 /** BATS at an exact version, and the helper libraries a plan wants beside it. */
 export class SetupBats extends Schema.Class<SetupBats>("SetupBats")(
 	Schema.Struct({
-		kind: Schema.Literal("bats").annotate({ description: "The kind of tool: bats." }),
+		kind: toolKind("bats"),
 		version: ExactVersion,
 		libraries: Schema.optionalKey(SetupBatsLibraries).annotateKey({
 			description:
@@ -254,22 +299,104 @@ export class SetupBats extends Schema.Class<SetupBats>("SetupBats")(
 	}),
 ) {}
 
+/** A tool's name as a schema: the one the plan, the result and the document share. */
+export const ToolName = Schema.String.check(Schema.isPattern(TOOL_NAME)).annotate({
+	description:
+		"A tool's name: lower-case letters, digits, dots, underscores and dashes, 1 to 63 characters, starting with a letter or digit.",
+});
+
+/** A tool's version as the plan spells it, as a schema: the one the plan, the result and the document share. */
+export const ToolVersion = Schema.String.check(Schema.isPattern(TOOL_VERSION)).annotate({
+	description:
+		"The version of a tool as the plan spells it: letters, digits, dots, pluses, underscores and dashes, 1 to 64 characters, starting with a letter or digit. It names the tool's entry in the runner's tool cache and is not read as a version.",
+});
+
+/** The formats a downloaded tool may come in. */
+const DownloadFormat = Schema.Literals(["file", "tar", "zip"]).annotate({
+	description:
+		"How the address serves the tool: file is the executable itself, tar is a gzip-compressed tarball (.tar.gz or .tgz) and zip is a zip archive. Nothing else is unpacked.",
+});
+
+/**
+ * A tool the plan describes and the kit's tool installer provides: the plan's name, version, address, format and binary,
+ * and nothing the action knows about the tool.
+ */
+export class SetupDownload extends Schema.Class<SetupDownload>("SetupDownload")(
+	Schema.Struct({
+		kind: toolKind("download"),
+		name: ToolName.annotate({
+			description:
+				"The tool's name. It appears once in the plan's tools, and names the entry in the runner's tool cache, under a prefix of the action's own.",
+		}),
+		version: ToolVersion,
+		url: Schema.String.check(Schema.isPattern(DOWNLOAD_URL), Schema.isMaxLength(MAX_URL_LENGTH)).annotate({
+			description: `Where the tool is downloaded from, on a miss in the runner's tool cache. An https address with no user or password, no whitespace and no backslash, at most ${MAX_URL_LENGTH} characters.`,
+		}),
+		format: DownloadFormat,
+		binary: Schema.String.check(Schema.isPattern(FILE_NAME)).annotate({
+			description:
+				"The tool's executable: one file name, with no slash or backslash, not . or .., and no line break. It is found in the entry, or in its subdirectory, and must be a regular file there.",
+		}),
+		subdirectory: Schema.optionalKey(
+			Schema.String.check(Schema.isPattern(RELATIVE_DIRECTORY)).annotate({
+				description:
+					"The path inside the archive to the directory that holds the binary and goes on the PATH. A relative path with no .. segment, no backslash and no line break, not empty.",
+			}),
+		).annotateKey({
+			description:
+				"Only for a tar or a zip: where the binary directory is inside the archive. Its first segment is the archive's wrapper directory and its contents are what is cached, so pkg-1.7.9/bin caches the contents of pkg-1.7.9 and puts the cached bin on the PATH, and pkg-1.7.9 alone puts the cached directory itself on it. Left out means the archive has no wrapper: the binary is at its top.",
+		}),
+		sha256: Schema.optionalKey(
+			Schema.String.check(Schema.isPattern(SHA256)).annotate({
+				description: "64 lower-case hex characters, with no algorithm in front.",
+			}),
+		).annotateKey({
+			description:
+				"The digest the download must hash to, checked before anything is cached. Left out means nothing is checked.",
+		}),
+	})
+		.annotate({
+			title: "Setup download",
+			description:
+				"A tool the plan describes and the runner's tool installer provides: its name, version, address, format and binary. The runner's tool cache is looked in first, and the address is used only on a miss. The tool is not run to check its version, and nothing is built. A subdirectory needs format tar or zip, which this document cannot state. The binary's directory goes on the PATH of the operations, in the order of the list.",
+		})
+		.check(
+			Schema.makeFilter(
+				(download) =>
+					download.format === "file" && download.subdirectory !== undefined
+						? { path: ["subdirectory"], issue: "subdirectory needs format tar or zip" }
+						: undefined,
+				{ description: "A subdirectory needs format tar or zip." },
+			),
+		),
+) {}
+
 /** The kinds of tool the plan's list may name, each at most once. */
 const TOOL_KINDS = ["biome", "bats"] as const;
 
 /** One tool to set up. Its `kind` says which. */
-export const SetupTool = Schema.Union([SetupBiomeVersion, SetupBiomeConfig, SetupBats]).annotate({
+export const SetupTool = Schema.Union([SetupBiomeVersion, SetupBiomeConfig, SetupBats, SetupDownload]).annotate({
 	description:
-		"One tool to set up. Its kind says which: biome (at an exact version, or at the version the repository's Biome configuration declares) or bats (BATS, with its helper libraries).",
+		"One tool to set up. Its kind says which: biome (at an exact version, or at the version the repository's Biome configuration declares), bats (BATS, with its helper libraries) or download (a tool the plan describes: name, version, address, format and binary).",
 });
 
 /** One tool to set up. Its `kind` says which. */
 export type SetupTool = typeof SetupTool.Type;
 
-/** The first kind a list of tools names more than once, as a sentence, or `undefined` when none is. */
-const repeatedKind = (tools: ReadonlyArray<SetupTool>): string | undefined => {
+/**
+ * Why a list of tools is refused for repeating itself, or `undefined` when it does not: a kind named twice (a Biome or
+ * BATS), or a name used by two entries that have one. The first repeat in list order, kinds before names.
+ */
+const repeated = (tools: ReadonlyArray<SetupTool>): string | undefined => {
 	for (const kind of TOOL_KINDS) {
 		if (tools.filter((tool) => tool.kind === kind).length > 1) return `tools names ${kind} more than once`;
+	}
+	// Every entry that has a name, not a download alone: a kind that is added with one joins the rule as it stands.
+	const seen = new Set<string>();
+	for (const tool of tools) {
+		if (!("name" in tool)) continue;
+		if (seen.has(tool.name)) return `tool "${tool.name}" appears more than once`;
+		seen.add(tool.name);
 	}
 	return undefined;
 };
@@ -278,12 +405,14 @@ const repeatedKind = (tools: ReadonlyArray<SetupTool>): string | undefined => {
 export const SetupTools = Schema.Array(SetupTool)
 	.annotate({
 		title: "Setup tools",
-		description: `The tools to set up, in this order: the order of the list is the order they are installed and the order of their directories on the PATH of the operations, the first entry first. At least one entry and at most ${MAX_TOOLS}. Each kind (biome, bats) appears at most once, a rule this document cannot state.`,
+		description: `The tools to set up, in this order: the order of the list is the order they are installed and the order of their directories on the PATH of the operations, the first entry first. At least one entry and at most ${MAX_TOOLS}. A biome appears at most once, a bats appears at most once, and a name appears once among the tools that have one (a download). This document cannot state those rules.`,
 	})
 	.check(
 		Schema.isMinLength(1),
 		Schema.isMaxLength(MAX_TOOLS),
-		Schema.makeFilter(repeatedKind, { description: "Each kind of tool appears at most once." }),
+		Schema.makeFilter(repeated, {
+			description: "A biome or bats appears at most once, and a tool's name appears once.",
+		}),
 	);
 
 /** The tools a plan sets up after the runtimes, the package manager and the install, as one list. */
@@ -367,7 +496,7 @@ export class PlanSetup extends Schema.Class<PlanSetup>("PlanSetup")(
 		.annotate({
 			title: "Plan setup",
 			description:
-				"What to set up before the operations run, always in this order: runtimes, package manager, install, tools. A part left out is not set up. Every version is exact. At least one part is named. The action refuses a plan that breaks a rule between fields, which this document cannot state: a Biome has major version 2 or later, bats-assert and bats-file need bats-support, a tools list names biome at most once and bats at most once, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity.",
+				"What to set up before the operations run, always in this order: runtimes, package manager, install, tools. A part left out is not set up. Every version is exact, except a download's, which is the plan's own text. At least one part is named. The action refuses a plan that breaks a rule between fields, which this document cannot state: a Biome has major version 2 or later, bats-assert and bats-file need bats-support, a tools list names biome at most once and bats at most once and uses each tool name once, a download's subdirectory needs format tar or zip, an install needs a packageManager, a pnpm package manager has major version 12 or later and an npm one major version 11 or later (a pre-release of that major is accepted), an npm or pnpm package manager needs the node runtime, a bun package manager needs the bun runtime at the same version, and a bun package manager takes no integrity.",
 		})
 		.check(
 			Schema.makeFilter(
