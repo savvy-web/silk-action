@@ -5,8 +5,9 @@
  * @remarks
  * The plan carries the instructions (`build`, `check`, `path`, `env`) and the action knows no tool by name. One tool is
  * one tree, its **prefix**: `<RUNNER_TOOL_CACHE>/silk-build/<name>/<version>/<arch>`, with the completeness mark
- * `<arch>.complete` beside it (the tool cache's own convention, which `@actions/tool-cache` writes the same way). It is
- * the same absolute path on every run of a runner image, so a tree that is compiled against it still works where it is
+ * `<arch>.complete` beside it. The layout and the mark are this module's own, modelled on the convention
+ * `@actions/tool-cache` uses; the installed kit writes no such mark and no kit call reads them. The path is
+ * the same on every run of a runner image, so a tree that is compiled against it still works where it is
  * found. The whole sequence for one tool, in this order:
  *
  * 1. **A tree already on the runner comes first.** A prefix that is a real directory with its mark beside it is
@@ -16,6 +17,9 @@
  *    stop loading when the image moves. A prefix with no mark (a build that failed, was cancelled or was killed on a
  *    runner whose tool cache persists) is never checked and never used: it is removed before anything is built, so no
  *    file of it survives into the new tree.
+ *    A `check` that could not even be started on a found tree (no scratch directory, no `bash`) is not a failed check:
+ *    setup fails with `Checking <name> <version> failed: its check command could not be run.` and the tree and its mark
+ *    stay.
  * 2. **Otherwise the tree is built** (`origin: "build"`): the prefix is made, empty, `build` runs, then `check` runs, and
  *    only then is the mark written. A `build` that exits non-zero, is ended by a signal, runs past `timeoutSeconds` or
  *    cannot be started fails setup; so does a `check` that fails after a fresh build. None of them leaves a mark, and a
@@ -38,9 +42,15 @@
  * segment `silk-build`: no download, runtime, package manager, Biome or BATS entry can have it as its tool name, and an
  * entry of the kit's own layout (`<tool>/<version>/<arch>`) is one level shallower than the prefix, so the kit's `find`
  * can never answer a prefix as its own hit. The kit's installer is not used for the tree, deliberately: `cacheDir`
- * takes a finished directory and renames it into the tool cache, but a build must run against its final path (kcov's
- * install prefix and rustup's home are written into what they build), so the tree has to be built in place, and
- * `cacheDir` writes no `<arch>.complete` mark either. The layout is the kit's, written here by hand.
+ * takes a finished directory and renames it into the tool cache, but a build must run against its final path (a
+ * tool's install prefix and home directory are often written into what it builds), so the tree has to be built in place, and
+ * `cacheDir` writes no `<arch>.complete` mark either. The layout is written here by hand.
+ *
+ * **Two limits, stated as facts.** (a) Two jobs that share one persisted tool cache and build the same name, version and
+ * architecture at once are not supported: the second removes the first's unfinished prefix, and both then build into
+ * one path. A hosted runner's tool cache is the job's own. (b) A tree found on the runner is found by name, version and
+ * architecture alone, so a plan that changes `build` under the same `version` uses the old tree on a runner whose tool
+ * cache persists: a changed `build` gets a new `version`.
  *
  * **What a failure says.** Fixed text, the tool's name and version, and the exit code, the signal or the word
  * `timeoutSeconds`: never the commands' output and never a path the plan chose. The prefix is the runner's own path and
@@ -278,6 +288,13 @@ export const installBuild = (
 			if (passed(checked)) {
 				yield* logWay(tool, "found on the runner and its check passed, so it is used as it is", prefix);
 				return { name: tool.name, version: tool.version, origin: "runner", cache: "off", ...own };
+			}
+			// A check that could not even be started (no scratch directory, no bash) says nothing about the tree: setup
+			// fails with that, and the tree and its mark stay as they were.
+			if (checked._tag === "CouldNotRun") {
+				return yield* Effect.fail(
+					failed(`Checking ${label} failed: its check command ${describeEnding(checked, tool.timeoutSeconds)}.`),
+				);
 			}
 			yield* Effect.logWarning(
 				`Build tool ${label}: the tree on the runner failed its check (its check command ${describeEnding(checked, tool.timeoutSeconds)}), so it is deleted and built again.`,

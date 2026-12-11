@@ -1799,6 +1799,7 @@ describe("runSetup", () => {
 						withToolCache: true,
 						environment: base,
 					});
+					assert.isTrue(Exit.isSuccess(reversed.exit));
 					if (Exit.isSuccess(reversed.exit)) {
 						assert.strictEqual(reversed.exit.value.environment.SHARED, "earlier");
 					}

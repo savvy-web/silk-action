@@ -368,7 +368,7 @@
 						"type": "string",
 						"pattern": "^(?![A-Za-z]:)(?!\\.{1,2}(?:\\/|$))[^/\\\\\\u0000-\\u001f\\u007f\\u2028\\u2029]+(?:\\/(?!\\.{1,2}(?:\\/|$))[^/\\\\\\u0000-\\u001f\\u007f\\u2028\\u2029]+)*$",
 						"maxLength": 1024,
-						"description": "A directory inside the tool's own directory that goes on the PATH of the operations. Relative: segments joined by a slash, none empty, not . or .., and holding no backslash, no control character (a NUL or a line break among them), no DEL and no line or paragraph separator, and no drive prefix such as C:. At most 1024 characters."
+						"description": "A directory inside the tool's own directory that goes on the PATH of the operations. It names a subdirectory of the tool's own directory, never the directory itself: . is refused, so the tool must build into a subdirectory such as bin. Relative: segments joined by a slash, none empty, not . or .., and holding no backslash, no control character (a NUL or a line break among them), no DEL and no line or paragraph separator, and no drive prefix such as C:. At most 1024 characters."
 					}
 				},
 				"env": {
@@ -383,7 +383,7 @@
 											"type": "string",
 											"pattern": "^(?![A-Za-z]:)(?!\\.{1,2}(?:\\/|$))[^/\\\\\\u0000-\\u001f\\u007f\\u2028\\u2029]+(?:\\/(?!\\.{1,2}(?:\\/|$))[^/\\\\\\u0000-\\u001f\\u007f\\u2028\\u2029]+)*$",
 											"maxLength": 1024,
-											"description": "A path inside the tool's own directory, joined under it by the action and given to the commands as the variable's value. Relative, at most 1024 characters: segments joined by a slash, none empty, not . or .., and holding no backslash, no control character (a NUL or a line break among them), no DEL and no line or paragraph separator, and no drive prefix such as C:."
+											"description": "A path inside the tool's own directory, joined under it by the action and given to the commands as the variable's value. It names a subdirectory of the tool's own directory, never the directory itself: . is refused, so the tool must build into a subdirectory such as bin. Relative, at most 1024 characters: segments joined by a slash, none empty, not . or .., and holding no backslash, no control character (a NUL or a line break among them), no DEL and no line or paragraph separator, and no drive prefix such as C:."
 										}
 									},
 									"required": [
@@ -415,7 +415,7 @@
 						}
 					},
 					"additionalProperties": false,
-					"description": "Variables the operations get, beside the build and the check, each a path inside the tool's own directory or a literal value. At most 64. No name is PATH or SILK_TOOL_PREFIX in any case, and no two names differ only by case. This document cannot state those two rules.",
+					"description": "Variables the operations get, beside the build and the check, each a path inside the tool's own directory or a literal value. At most 64. No name is PATH or SILK_TOOL_PREFIX in any case, no name is __proto__, and no two names differ only by case. This document cannot state those three rules.",
 					"maxProperties": 64,
 					"allOf": [
 						{

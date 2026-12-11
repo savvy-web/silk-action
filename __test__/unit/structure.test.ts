@@ -363,3 +363,41 @@ describe("setup confinement", () => {
 		assert.deepStrictEqual(relative, []);
 	});
 });
+
+describe("no tool's name in src", () => {
+	/** The tools the plans of this design name as examples: the action learns none of them, comments included. */
+	const TOOL_NAMES = /\b(?:kcov|rust(?:up|c)?|cargo|zig|actionlint)\b/iu;
+
+	it("recognises each name and not a word that holds one (the control)", () => {
+		for (const name of [
+			"kcov",
+			"rust",
+			"rustup",
+			"rustc",
+			"cargo",
+			"zig",
+			"actionlint",
+			"Rustup's home",
+			"a zig build",
+		]) {
+			assert.isTrue(TOOL_NAMES.test(name), name);
+		}
+		for (const text of ["trusted", "distrust", "zigzag", "cargoes", "a tool", "SILK_TOOL_PREFIX"]) {
+			assert.isFalse(TOOL_NAMES.test(text), text);
+		}
+	});
+
+	it("no TypeScript file under src/ names kcov, rust, cargo, zig or actionlint, in code or in a comment", () => {
+		const sources = walk(join(repoRoot, "src"), (name) => name.endsWith(".ts"));
+		assert.isAbove(sources.length, 0, "found no sources to check");
+		const offenders: Array<string> = [];
+		for (const file of sources) {
+			readFileSync(file, "utf8")
+				.split("\n")
+				.forEach((line, index) => {
+					if (TOOL_NAMES.test(line)) offenders.push(`${file.slice(repoRoot.length)}:${index + 1}`);
+				});
+		}
+		assert.deepStrictEqual(offenders, []);
+	});
+});

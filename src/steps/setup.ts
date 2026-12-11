@@ -62,7 +62,7 @@ import type { CacheOutcome } from "../setup/dependency-cache.js";
 import { DependencyCache, DependencyCacheState, storeDirectory } from "../setup/dependency-cache.js";
 import type { InstalledDownload } from "../setup/download.js";
 import { installDownload } from "../setup/download.js";
-import { SetupError, toolsFailed } from "../setup/error.js";
+import { SetupError } from "../setup/error.js";
 import type { Host } from "../setup/host.js";
 import { hostOf } from "../setup/host.js";
 import { installDependencies } from "../setup/install.js";
@@ -199,6 +199,11 @@ type PreparedTool =
 	| { readonly kind: "biome"; readonly choice: BiomeChoice }
 	| { readonly kind: "bats"; readonly tool: SetupBats }
 	| { readonly kind: "download"; readonly tool: SetupDownload }
+	| { readonly kind: "build"; readonly tool: SetupBuild; readonly root: string };
+
+/** A tool of the list before the place a build tool is built in has been settled. */
+type UnrootedTool =
+	| Exclude<PreparedTool, { readonly kind: "build" }>
 	| { readonly kind: "build"; readonly tool: SetupBuild };
 
 /** The directories a finished tool puts on the `PATH` of the commands, in its own order: its `binDir`, or each `path` a build tool declared. */
@@ -355,9 +360,9 @@ export const runSetup = (
 		// A plan that asks for the version its repository declares gets it read now, before anything is downloaded:
 		// it fails here when it cannot be satisfied, and it is the version the checked-out commit holds, not one a
 		// lifecycle script of the install has rewritten. Biome is still installed in its place in the list.
-		const prepared: ReadonlyArray<PreparedTool> = yield* Effect.forEach(
+		const unrooted: ReadonlyArray<UnrootedTool> = yield* Effect.forEach(
 			setup.tools ?? [],
-			(tool): Effect.Effect<PreparedTool, SetupStepError, FileSystem.FileSystem | Path.Path> => {
+			(tool): Effect.Effect<UnrootedTool, SetupStepError, FileSystem.FileSystem | Path.Path> => {
 				switch (tool.kind) {
 					case "bats":
 						return Effect.succeed({ kind: "bats", tool });
@@ -367,17 +372,22 @@ export const runSetup = (
 						return Effect.succeed({ kind: "build", tool });
 					case "biome":
 						return chooseBiome(tool, context.workspace).pipe(
-							Effect.map((choice): PreparedTool => ({ kind: "biome", choice })),
+							Effect.map((choice): UnrootedTool => ({ kind: "biome", choice })),
 							Effect.mapError((cause) => stopped(cause)),
 						);
 				}
 			},
 		);
 		// The third and last of the early checks: a plan that builds a tool needs a tool cache to build it in, settled
-		// before a runtime is downloaded.
-		const buildRootPath = (setup.tools ?? []).some((tool) => tool.kind === "build")
-			? yield* Effect.fromResult(buildRoot(context.environment)).pipe(Effect.mapError((cause) => stopped(cause)))
-			: undefined;
+		// before a runtime is downloaded, and carried on each build entry.
+		const prepared: ReadonlyArray<PreparedTool> = yield* Effect.forEach(unrooted, (step) =>
+			step.kind === "build"
+				? Effect.fromResult(buildRoot(context.environment)).pipe(
+						Effect.map((root): PreparedTool => ({ ...step, root })),
+						Effect.mapError((cause) => stopped(cause)),
+					)
+				: Effect.succeed<PreparedTool>(step),
+		);
 		for (const runtime of setup.runtimes ?? []) {
 			installed.push(
 				yield* installRuntime(runtime, context.host, context.environment, context.tempDirectory).pipe(
@@ -479,17 +489,9 @@ export const runSetup = (
 					});
 					break;
 				case "build":
-					// The early check settled the root for every plan that has a build tool; this is the invariant.
-					if (buildRootPath === undefined) {
-						return yield* Effect.fail(
-							failedWith(toolsFailed("Cannot build the plan's tools: no place to build them was settled.")),
-						);
-					}
 					tools.push({
 						kind: "build",
-						...(yield* installBuild(step.tool, { ...toolContext, root: buildRootPath }).pipe(
-							Effect.mapError(failedWith),
-						)),
+						...(yield* installBuild(step.tool, { ...toolContext, root: step.root }).pipe(Effect.mapError(failedWith))),
 					});
 					break;
 			}

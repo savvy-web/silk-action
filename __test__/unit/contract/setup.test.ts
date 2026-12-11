@@ -1295,6 +1295,24 @@ describe("SetupBuild", () => {
 			}),
 		);
 
+		it.effect("refuses __proto__ as a name, from JSON text where it is an own key, and says why in the message", () =>
+			Effect.gen(function* () {
+				// An object literal would set the prototype and not a key, so the input is parsed from text.
+				const text = (name: string) =>
+					JSON.parse(`{"${name}":{"value":"x"},"OTHER":{"value":"y"}}`) as Record<string, unknown>;
+				assert.deepStrictEqual(Object.keys(text("__proto__")), ["__proto__", "OTHER"]);
+				const error = yield* Effect.flip(
+					decodeStrict(SetupBuild, ofKind("build", { ...least, env: text("__proto__") })),
+				);
+				assert.isTrue(Schema.isSchemaError(error));
+				assert.include(String(error), "env may not name __proto__");
+				// Only that exact name: the others that look like it are ordinary variables.
+				for (const name of ["__PROTO__", "__proto", "proto__", "constructor", "prototype"]) {
+					yield* decodeBuild({ ...least, env: text(name) });
+				}
+			}),
+		);
+
 		it.effect("takes the most variables a tool may name, and refuses one more", () =>
 			Effect.gen(function* () {
 				const many = (count: number) =>
@@ -1531,7 +1549,11 @@ describe("the generated document", () => {
 		assert.include(document, `{1,${MAX_ENV_NAME_LENGTH}}`);
 		assert.include(document, "differ only by case");
 		assert.include(document, `No name is PATH or ${TOOL_PREFIX_VARIABLE} in any case`);
-		assert.include(document, "This document cannot state those two rules.");
+		assert.include(document, "no name is __proto__");
+		assert.include(document, "This document cannot state those three rules.");
+		// A path names a subdirectory of the tool's own directory, never the directory itself.
+		assert.include(document, "never the directory itself");
+		assert.include(document, "must build into a subdirectory");
 		// A build's name is a name among the tools that have one.
 		assert.include(document, "a name appears once among the tools that have one (a download or a build)");
 	});

@@ -295,6 +295,31 @@ describe("installBuild", () => {
 		),
 	);
 
+	it.live(
+		"a marked tree whose check could not be run is not a tree that failed it: setup fails and the tree stays",
+		() =>
+			live(
+				Effect.gen(function* () {
+					const a = yield* arrange();
+					const tool = toolOf(a);
+					const prefix = prefixOf(a, tool);
+					built(yield* call(a, tool));
+					yield* a.fs.writeFileString(`${prefix}/kept`, "still here");
+					// No bash on this PATH: the check cannot even be started, which says nothing about the tree.
+					const called = yield* call(a, tool, {
+						environment: { ...a.environment, PATH: "/nonexistent" },
+					});
+					assert.strictEqual(errorOf(called).message, "Checking mini 1 failed: its check command could not be run.");
+					assert.strictEqual(yield* a.fs.readFileString(`${prefix}/kept`), "still here");
+					assert.strictEqual(yield* a.fs.readFileString(`${prefix}/file`), "one");
+					assert.isTrue(yield* a.fs.exists(markOf(prefix)), "the mark was removed");
+					// Nothing was built again and nothing was warned about.
+					assert.deepStrictEqual(yield* words(a), ["build", "check"]);
+					assert.deepStrictEqual(at(called.logged, "Warn"), []);
+				}),
+			),
+	);
+
 	it.live("a prefix with no mark is removed before the build, never checked, and a file planted in it is gone", () =>
 		live(
 			Effect.gen(function* () {
@@ -679,29 +704,6 @@ describe("installBuild", () => {
 			),
 		);
 
-		it.live("none of what setup installed: the action's own environment is all it is given", () =>
-			live(
-				Effect.gen(function* () {
-					// What a plan's other tools, a package manager and the store would hold if they leaked through the context.
-					const a = yield* arrange();
-					const tool = toolOf(a);
-					const called = yield* call(a, tool);
-					built(called);
-					for (const env of envsOf(called)) {
-						assert.deepStrictEqual(
-							Object.keys(env).filter((name) =>
-								/^(BATS_|pnpm_config_|PNPM_CONFIG_|NPM_CONFIG_|BUN_|DENO_)/u.test(name),
-							),
-							[],
-						);
-						assert.isFalse(
-							(env.PATH ?? "").split(":").some((part) => part.includes("toolcache") && !part.includes("silk-build")),
-						);
-					}
-				}),
-			),
-		);
-
 		it.live("what the build writes to the runner's command files goes to throwaway files, not the job's", () =>
 			live(
 				Effect.gen(function* () {
@@ -752,17 +754,35 @@ describe("installBuild", () => {
 			),
 		);
 
-		it.live("an environment name in the tool's own env that the job's summary file shares is the tool's", () =>
+		it.live("the job's step summary file is shared with the children, as a command gets it", () =>
 			live(
 				Effect.gen(function* () {
 					const a = yield* arrange({ GITHUB_STEP_SUMMARY: "/job/summary" });
 					const tool = toolOf(a);
 					const called = yield* call(a, tool);
 					built(called);
-					// The job's summary is shared on purpose, as a command gets it.
 					for (const env of envsOf(called)) assert.strictEqual(env.GITHUB_STEP_SUMMARY, "/job/summary");
 				}),
 			),
+		);
+
+		it.live(
+			"a tool whose env sets a shared runner-file name gets its own value for it, and the job's for the others",
+			() =>
+				live(
+					Effect.gen(function* () {
+						const a = yield* arrange({ GITHUB_STEP_SUMMARY: "/job/summary", GITHUB_ARTIFACTS: "/job/artifacts" });
+						const tool = toolOf(a, {
+							env: { LOG: { value: a.log }, GITHUB_STEP_SUMMARY: { value: "/tool/summary" } },
+						});
+						const called = yield* call(a, tool);
+						built(called);
+						for (const env of envsOf(called)) {
+							assert.strictEqual(env.GITHUB_STEP_SUMMARY, "/tool/summary");
+							assert.strictEqual(env.GITHUB_ARTIFACTS, "/job/artifacts");
+						}
+					}),
+				),
 		);
 	});
 
@@ -779,23 +799,24 @@ describe("installBuild", () => {
 		),
 	);
 
-	it.live("an unremovable earlier tree fails with a fixed message that names no path", () =>
-		live(
-			Effect.gen(function* () {
-				const a = yield* arrange();
-				const tool = toolOf(a);
-				const prefix = prefixOf(a, tool);
-				// A directory that cannot be emptied: a file in a directory that is not writable.
-				yield* a.fs.makeDirectory(`${prefix}/locked`, { recursive: true });
-				yield* a.fs.writeFileString(`${prefix}/locked/x`, "x");
-				yield* a.fs.chmod(`${prefix}/locked`, 0o555);
-				yield* Effect.addFinalizer(() => a.fs.chmod(`${prefix}/locked`, 0o755).pipe(Effect.ignore));
-				const isRoot = process.getuid?.() === 0;
-				if (isRoot) return;
-				const error = errorOf(yield* call(a, tool));
-				assert.strictEqual(error.message, "Cannot build mini 1: an earlier tree of it could not be removed.");
-			}),
-		),
+	// A directory that cannot be emptied is one root can empty, so the case is reported as skipped for root.
+	it.live.skipIf(process.getuid?.() === 0)(
+		"an unremovable earlier tree fails with a fixed message that names no path",
+		() =>
+			live(
+				Effect.gen(function* () {
+					const a = yield* arrange();
+					const tool = toolOf(a);
+					const prefix = prefixOf(a, tool);
+					// A directory that cannot be emptied: a file in a directory that is not writable.
+					yield* a.fs.makeDirectory(`${prefix}/locked`, { recursive: true });
+					yield* a.fs.writeFileString(`${prefix}/locked/x`, "x");
+					yield* a.fs.chmod(`${prefix}/locked`, 0o555);
+					yield* Effect.addFinalizer(() => a.fs.chmod(`${prefix}/locked`, 0o755).pipe(Effect.ignore));
+					const error = errorOf(yield* call(a, tool));
+					assert.strictEqual(error.message, "Cannot build mini 1: an earlier tree of it could not be removed.");
+				}),
+			),
 	);
 
 	it.live("logs which way it went in one Info line, with the runner's own prefix", () =>

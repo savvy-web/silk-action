@@ -152,8 +152,9 @@ const relativeDirectory = (description: string) =>
 
 /**
  * A variable name in a `build` tool's `env`: 1 to {@link MAX_ENV_NAME_LENGTH} characters, none of them `=` or a NUL, which
- * no environment can carry. Two further rules (not `PATH` or the prefix variable in any case, and no two names equal
- * ignoring case) need the whole record and are a check on it.
+ * no environment can carry. Three further rules (not `PATH` or the prefix variable in any case, not `__proto__`, which
+ * a plain assignment would drop without a word, and no two names equal ignoring case) need the whole record and are a
+ * check on it.
  */
 const ENV_NAME = new RegExp(`^[^=\\u0000]{1,${MAX_ENV_NAME_LENGTH}}$`, "u");
 
@@ -425,7 +426,7 @@ export class SetupDownload extends Schema.Class<SetupDownload>("SetupDownload")(
 /** The two forms of an `env` value that name a place inside the tool's own directory and a literal. */
 export const BuildEnvPath = Schema.Struct({
 	path: relativeDirectory(
-		`A path inside the tool's own directory, joined under it by the action and given to the commands as the variable's value. Relative, at most ${MAX_SUBDIRECTORY_LENGTH} characters: segments joined by a slash, none empty, not . or .., and holding no backslash, no control character (a NUL or a line break among them), no DEL and no line or paragraph separator, and no drive prefix such as C:.`,
+		`A path inside the tool's own directory, joined under it by the action and given to the commands as the variable's value. It names a subdirectory of the tool's own directory, never the directory itself: . is refused, so the tool must build into a subdirectory such as bin. Relative, at most ${MAX_SUBDIRECTORY_LENGTH} characters: segments joined by a slash, none empty, not . or .., and holding no backslash, no control character (a NUL or a line break among them), no DEL and no line or paragraph separator, and no drive prefix such as C:.`,
 	),
 }).annotate({
 	title: "Build env path",
@@ -458,6 +459,7 @@ const unusableEnv = (
 	const seen = new Map<string, string>();
 	for (const name of Object.keys(env)) {
 		const folded = name.toUpperCase();
+		if (name === "__proto__") return { path: [name], issue: "env may not name __proto__" };
 		if (folded === "PATH") return { path: [name], issue: "env may not name PATH, in any case" };
 		if (folded === TOOL_PREFIX_VARIABLE) {
 			return { path: [name], issue: `env may not name ${TOOL_PREFIX_VARIABLE}, in any case: it is the action's own` };
@@ -495,7 +497,7 @@ export class SetupBuild extends Schema.Class<SetupBuild>("SetupBuild")(
 		path: Schema.optionalKey(
 			Schema.Array(
 				relativeDirectory(
-					`A directory inside the tool's own directory that goes on the PATH of the operations. Relative: segments joined by a slash, none empty, not . or .., and holding no backslash, no control character (a NUL or a line break among them), no DEL and no line or paragraph separator, and no drive prefix such as C:. At most ${MAX_SUBDIRECTORY_LENGTH} characters.`,
+					`A directory inside the tool's own directory that goes on the PATH of the operations. It names a subdirectory of the tool's own directory, never the directory itself: . is refused, so the tool must build into a subdirectory such as bin. Relative: segments joined by a slash, none empty, not . or .., and holding no backslash, no control character (a NUL or a line break among them), no DEL and no line or paragraph separator, and no drive prefix such as C:. At most ${MAX_SUBDIRECTORY_LENGTH} characters.`,
 				),
 			)
 				.annotate({
@@ -513,12 +515,12 @@ export class SetupBuild extends Schema.Class<SetupBuild>("SetupBuild")(
 				BuildEnvValue,
 			)
 				.annotate({
-					description: `Variables the operations get, beside the build and the check, each a path inside the tool's own directory or a literal value. At most ${MAX_ENV_VARIABLES}. No name is PATH or ${TOOL_PREFIX_VARIABLE} in any case, and no two names differ only by case. This document cannot state those two rules.`,
+					description: `Variables the operations get, beside the build and the check, each a path inside the tool's own directory or a literal value. At most ${MAX_ENV_VARIABLES}. No name is PATH or ${TOOL_PREFIX_VARIABLE} in any case, no name is __proto__, and no two names differ only by case. This document cannot state those three rules.`,
 				})
 				.check(
 					Schema.isMaxProperties(MAX_ENV_VARIABLES),
 					Schema.makeFilter(unusableEnv, {
-						description: `No name is PATH or ${TOOL_PREFIX_VARIABLE} in any case, and no two names differ only by case.`,
+						description: `No name is PATH or ${TOOL_PREFIX_VARIABLE} in any case, no name is __proto__, and no two names differ only by case.`,
 					}),
 				),
 		).annotateKey({

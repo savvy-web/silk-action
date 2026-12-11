@@ -538,6 +538,11 @@ describe("setup and cache", () => {
 			[[key("setup"), key("tools"), index(0), key("env"), other("PATH")]],
 		],
 		[
+			"a build whose env names __proto__ (an own key, parsed from text)",
+			withSetup({ tools: [build({ env: JSON.parse('{"__proto__":{"value":"x"}}') })] }),
+			[[key("setup"), key("tools"), index(0), key("env"), other("__proto__")]],
+		],
+		[
 			"a build whose env names path in lower case",
 			withSetup({ tools: [build({ env: { path: { value: "/x" } } })] }),
 			[[key("setup"), key("tools"), index(0), key("env"), key("path")]],
